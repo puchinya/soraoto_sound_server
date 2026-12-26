@@ -1,0 +1,436 @@
+{
+ "abi_major": 1,
+ "abi_minor": 0,
+ "id": "voicevox",
+ "vendor": "VOICEVOX",
+ "name": "VOICEVOX",
+ "license": {
+  "copyright": "Copyright (c) 2026 puchinya",
+  "license": "MIT",
+  "source": "../../LICENSE"
+ },
+ "third_party": [
+  {
+   "name": "VOICEVOX CORE",
+   "version": "0.17.2",
+   "copyright": "Copyright (c) 2021 Hiroshiba Kazuyuki",
+   "license": "MIT",
+   "url": "https://github.com/VOICEVOX/voicevox_core",
+   "source": "licenses-voicevox_core.txt"
+  }
+ ],
+ "kinds": [
+  "instrument"
+ ],
+ "max_instances": null,
+ "compatible_plugin_ids": [],
+ "required_wasm_features": [
+  "simd128",
+  "shared-memory"
+ ],
+ "required_host_features": [],
+ "optional_host_features": [],
+ "process_context_requirements": [],
+ "supports_f64": false,
+ "supports_in_place": false,
+ "deterministic_dsp": true,
+ "distributable": true,
+ "process_modes": [
+  "realtime",
+  "offline"
+ ],
+ "io_modes": [
+  "simple",
+  "advanced",
+  "offline"
+ ],
+ "units": [
+  {
+   "id": 0,
+   "parent_id": null,
+   "name": "Root",
+   "program_list_id": null
+  }
+ ],
+ "audio_buses": [
+  {
+   "id": 2,
+   "name": "Main Out",
+   "unit_id": 0,
+   "direction": "output",
+   "role": "main",
+   "sample_semantics": "audio",
+   "default_active": true,
+   "required": true,
+   "supported_layouts": [
+    {
+     "kind": "speakers",
+     "channels": [
+      "L",
+      "R"
+     ]
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "name": "Voice",
+   "unit_id": 0,
+   "direction": "input",
+   "role": "rendered",
+   "sample_semantics": "audio",
+   "default_active": true,
+   "required": true,
+   "supported_layouts": [
+    {
+     "kind": "speakers",
+     "channels": [
+      "L",
+      "R"
+     ]
+    }
+   ]
+  }
+ ],
+ "event_buses": [
+  {
+   "id": 1,
+   "name": "Notes",
+   "direction": "input",
+   "unit_id": 0,
+   "channel_count": 1,
+   "channel_unit_overrides": [],
+   "dialects": [
+    "soraoto-vocal-v1"
+   ]
+  }
+ ],
+ "routing_hints": [],
+ "parameters": [
+  {
+   "id": 1,
+   "path": "key_range",
+   "name": "音域",
+   "unit_id": 0,
+   "type": "float",
+   "unit": "semitone",
+   "default": 0.0,
+   "min": -24.0,
+   "max": 24.0,
+   "enum_values": null,
+   "scale": {
+    "kind": "linear"
+   },
+   "interpolation": "step",
+   "automation": "sample_accurate",
+   "modulation": {
+    "kind": "none"
+   },
+   "read_only": false,
+   "hidden": false,
+   "meter": false,
+   "bypass": false,
+   "program_selector": false,
+   "wrap_around": false,
+   "list": false,
+   "function": null,
+   "display_precision": null,
+   "description": "歌い方の手本が歌う高さを、この半音だけずらす。声の得意な高さに合わせる。歌の高さは変わらない。"
+  },
+  {
+   "id": 2,
+   "path": "intonation",
+   "name": "抑揚",
+   "unit_id": 0,
+   "type": "float",
+   "unit": "percent",
+   "default": 100.0,
+   "min": 0.0,
+   "max": 200.0,
+   "enum_values": null,
+   "scale": {
+    "kind": "linear"
+   },
+   "interpolation": "step",
+   "automation": "sample_accurate",
+   "modulation": {
+    "kind": "none"
+   },
+   "read_only": false,
+   "hidden": false,
+   "meter": false,
+   "bypass": false,
+   "program_selector": false,
+   "wrap_around": false,
+   "list": false,
+   "function": null,
+   "display_precision": null,
+   "description": "音符の高さからの揺れの大きさ。0で平らになる。"
+  },
+  {
+   "id": 3,
+   "path": "dynamics",
+   "name": "強弱",
+   "unit_id": 0,
+   "type": "float",
+   "unit": "percent",
+   "default": 100.0,
+   "min": 0.0,
+   "max": 200.0,
+   "enum_values": null,
+   "scale": {
+    "kind": "linear"
+   },
+   "interpolation": "step",
+   "automation": "sample_accurate",
+   "modulation": {
+    "kind": "none"
+   },
+   "read_only": false,
+   "hidden": false,
+   "meter": false,
+   "bypass": false,
+   "program_selector": false,
+   "wrap_around": false,
+   "list": false,
+   "function": null,
+   "display_precision": null,
+   "description": "音の大きさの変化と、ベロシティの効き方。0で一定になる。"
+  },
+  {
+   "id": 4,
+   "path": "volume",
+   "name": "音量",
+   "unit_id": 0,
+   "type": "float",
+   "unit": "db",
+   "default": 0.0,
+   "min": -24.0,
+   "max": 12.0,
+   "enum_values": null,
+   "scale": {
+    "kind": "linear"
+   },
+   "interpolation": "step",
+   "automation": "sample_accurate",
+   "modulation": {
+    "kind": "none"
+   },
+   "read_only": false,
+   "hidden": false,
+   "meter": false,
+   "bypass": false,
+   "program_selector": false,
+   "wrap_around": false,
+   "list": false,
+   "function": null,
+   "display_precision": null,
+   "description": "歌の音量。"
+  }
+ ],
+ "controllers": [],
+ "note_expressions": [],
+ "articulations": [],
+ "key_switches": [],
+ "physical_ui_mappings": [],
+ "orchestral_articulations": [],
+ "controller_mappings": [],
+ "remote_representations": [],
+ "data_exchange_queues": [],
+ "parameter_aliases": [],
+ "prefetch_support": "never",
+ "max_event_output_per_block": 0,
+ "max_host_requests_per_block": 0,
+ "max_asset_requests_per_block": 0,
+ "max_data_exchange_packets_per_block": 0,
+ "renderer": {
+  "bus_id": 3,
+  "parameters": [
+   1,
+   2,
+   3,
+   4
+  ],
+  "control_hz": 50,
+  "timeout_ms": 120000,
+  "repeatable": false
+ },
+ "state_targets": [
+  "song"
+ ],
+ "state_schema": {
+  "song": [
+   {
+    "path": "model",
+    "type": "file",
+    "description": "音声モデルのファイル名。枠modelsのもの。",
+    "min": null,
+    "max": null,
+    "values": null,
+    "required": true
+   },
+   {
+    "path": "style",
+    "type": "int",
+    "description": "歌う声のスタイルID。コマンドvoicesで調べる。",
+    "min": 0,
+    "max": 4294967295,
+    "values": null,
+    "required": true
+   },
+   {
+    "path": "teacher",
+    "type": "int",
+    "description": "歌い方の手本のスタイルID。コマンドteachersで調べる。",
+    "min": 0,
+    "max": 4294967295,
+    "values": null,
+    "required": true
+   }
+  ],
+  "user": []
+ },
+ "file_slots": [
+  {
+   "id": "models",
+   "name": "音声モデル",
+   "description": "歌う声(.vvm)。すべての曲で使える。",
+   "extensions": [
+    "vvm"
+   ],
+   "max_count": 32,
+   "max_bytes": 1073741824,
+   "required": true,
+   "terms_url": "https://voicevox.hiroshiba.jp/term/",
+   "downloads": [
+    {
+     "name": "s0.vvm",
+     "title": "ソング s0",
+     "description": "歌う声と歌い方の手本。四国めたん、ずんだもん、春日部つむぎ、雨晴はう、波音リツ、玄野武宏、白上虎太郎、青山龍星、冥鳴ひまり、九州そら、もち子さん、剣崎雌雄、WhiteCUL、後鬼、No.7ほか",
+     "url": "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1/s0.vvm",
+     "size": 130412376,
+     "sha256": "e97971e3d9c0feaf7a373a5b13b905a885731ce61eef489857055a6631030038",
+     "entry": null,
+     "terms": [
+      {
+       "title": "VOICEVOX 音声モデル 利用規約",
+       "file": "docs/terms/voice-models.txt",
+       "url": "https://github.com/VOICEVOX/voicevox_vvm/blob/main/TERMS.txt"
+      }
+     ],
+     "credits": [
+      "VOICEVOX:(歌わせたキャラクターの名前)"
+     ],
+     "unavailable": null
+    }
+   ]
+  },
+  {
+   "id": "runtime",
+   "name": "歌を作る部品",
+   "description": "声を動かすVOICEVOX ONNX Runtime。初めに1回だけ入れる。",
+   "extensions": [
+    "dylib",
+    "so",
+    "dll"
+   ],
+   "max_count": 1,
+   "max_bytes": 268435456,
+   "required": true,
+   "terms_url": null,
+   "downloads": [
+    {
+     "name": "libvoicevox_onnxruntime.dylib",
+     "title": "VOICEVOX ONNX Runtime 1.23.2",
+     "description": "macOS (Apple silicon)",
+     "url": "https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-osx-arm64-1.23.2.tgz",
+     "size": 5697683,
+     "sha256": "010bdb42fefb4ca73429c0d8d3df2cb20a3b6ca0affebac3c05dc450b9fe338d",
+     "entry": "voicevox_onnxruntime-osx-arm64-1.23.2/lib/libvoicevox_onnxruntime.1.23.2.dylib",
+     "terms": [
+      {
+       "title": "VOICEVOX ONNX Runtime 利用規約",
+       "file": "docs/terms/onnxruntime.txt",
+       "url": "https://github.com/VOICEVOX/onnxruntime-builder/releases/tag/voicevox_onnxruntime-1.23.2"
+      }
+     ],
+     "credits": [],
+     "unavailable": null
+    }
+   ]
+  }
+ ],
+ "commands": [
+  {
+   "id": "voices",
+   "name": "歌う声の一覧",
+   "description": "歌える声。valueはスタイルID。",
+   "parameters": [
+    {
+     "name": "models",
+     "type": "files"
+    }
+   ],
+   "result": "choices",
+   "timeout_ms": 5000
+  },
+  {
+   "id": "teachers",
+   "name": "歌い方の手本の一覧",
+   "description": "歌い方の手本。valueはスタイルID。",
+   "parameters": [
+    {
+     "name": "models",
+     "type": "files"
+    }
+   ],
+   "result": "choices",
+   "timeout_ms": 5000
+  },
+  {
+   "id": "choose",
+   "name": "声を選ぶ",
+   "description": "歌う声と歌い方の手本を、スタイルIDで選ぶ。",
+   "parameters": [
+    {
+     "name": "models",
+     "type": "files"
+    },
+    {
+     "name": "style",
+     "type": "int"
+    },
+    {
+     "name": "teacher",
+     "type": "int"
+    }
+   ],
+   "result": "none",
+   "timeout_ms": 5000
+  },
+  {
+   "id": "credit",
+   "name": "クレジット",
+   "description": "作品に載せるクレジット。",
+   "parameters": [],
+   "result": "string",
+   "timeout_ms": 1000
+  }
+ ],
+ "canvases": [
+  {
+   "id": "voice",
+   "description": "歌う声と歌い方の手本。押すと選べる。",
+   "parameters": [],
+   "queues": []
+  },
+  {
+   "id": "credit_text",
+   "description": "作品に載せるクレジット",
+   "parameters": [],
+   "queues": []
+  }
+ ],
+ "description": "日本語の歌声。このPCの音源サーバーで歌う。歌詞は、かなで書くか読みを付ける。",
+ "homepage": "https://voicevox.hiroshiba.jp/"
+}

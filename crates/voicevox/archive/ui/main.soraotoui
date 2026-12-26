@@ -1,0 +1,39 @@
+ui VOICEVOX {
+  use plugin
+  size { min_width: 320  width: 560 }
+  text {
+    ja {
+      sing: "歌い方"  voices: "声と規約"  voice: "声"  tune: "調整"
+      first: "まず「声と規約」で、歌を作る部品と音声モデルを入れてください。"
+      teacher: "手本は、音の高さの動きと強弱を作ります。声の質は「歌う声」で決まります。"
+      notes: "音符ごとの歌詞とピッチは、ピアノロールの歌の編集モードで直します。"
+      changes: "公式の声は、作り直すたびに少し変わります。同じ内容の音は、このPCに残して使います。"
+      credit: "作品に載せるクレジット"  copy: "コピー"
+    }
+    en {
+      sing: "Singing"  voices: "Voices and terms"  voice: "Voice"  tune: "Tuning"
+      first: "First get the engine and a voice model in Voices and terms."
+      teacher: "The teacher makes the movement of the pitch and the loudness. The singer decides the timbre."
+      notes: "Change the words and the pitch of each note in the singing mode of the piano roll."
+      changes: "An official voice sounds a little different each time it is made. This computer keeps the sound and uses it again."
+      credit: "Credit for your work"  copy: "Copy"
+    }
+  }
+  state page: [sing, voices]
+  tabs $page {
+    sing {
+      title: @sing  gap: 12
+      when missing(models) or missing(runtime) { note @first { kind: warning } }
+      group { title: @voice  canvas voice { height: 64 }  note @teacher }
+      group { title: @tune
+        grid { columns: 4  knob key_range  knob intonation  knob dynamics  knob volume }
+        note @notes
+      }
+      group { title: @credit
+        row { canvas credit_text { height: 28 }  button { label: @copy  run: copy(credit()) } }
+        note @changes
+      }
+    }
+    voices { title: @voices  gap: 12  files models  files runtime }
+  }
+}

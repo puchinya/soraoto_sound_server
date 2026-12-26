@@ -1,0 +1,14 @@
+[package]
+name = "tone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+plugin.workspace = true
+protocol.workspace = true
+soraoto-dsp = { git = "https://github.com/puchinya/soraoto_dsl.git", rev = "81b13d5" }
+
+[build-dependencies]
+soraoto-plugin-build = { git = "https://github.com/puchinya/soraoto_dsl.git", rev = "81b13d5" }

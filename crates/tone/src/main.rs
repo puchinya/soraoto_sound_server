@@ -1,0 +1,167 @@
+//! The instrument of the tests. `process` is Example Tone of soraotoDSL, so its sound can be compared. `render` is a
+//! simple voice, and some words let the tests see what a faulty program does.
+use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event, invalid};
+use protocol::{Value, map};
+use soraoto_dsp::{math, simd::F32x4};
+use std::{f64::consts::TAU, thread::sleep, time::Duration};
+
+#[derive(Copy, Clone)]
+struct Voice {
+    id: u64,
+    step: f32,
+    phase: f32,
+    amplitude: f32,
+    held: bool,
+}
+const IDLE: Voice = Voice { id: 0, step: 0.0, phase: 0.0, amplitude: 0.0, held: false };
+
+struct Tone {
+    rate: f32,
+    level: f32,
+    decay: f32,
+    square: bool,
+    voices: [Voice; 16],
+    file: Option<SlotFile>,
+    result: Value,
+    changed: bool,
+}
+
+fn main() {
+    plugin::main(plugin::program!(|b: &Begin| Ok(Box::new(Tone { rate: b.sample_rate as f32, level: 0.25, decay: 0.0, square: false, voices: [IDLE; 16], file: None, result: Value::Null, changed: false }))));
+}
+
+impl Instrument for Tone {
+    fn set_parameter(&mut self, id: u32, value: f64) {
+        match id {
+            1 => self.level = value as f32,
+            // From 0.005 to 5 s, as the descriptor says.
+            2 => self.decay = math::exp(-6.9 / (0.005 * math::exp2((5.0f64 / 0.005).log2() as f32 * value as f32) * self.rate)),
+            3 => self.square = value >= 0.5,
+            _ => {}
+        }
+    }
+    fn event(&mut self, event: &Event) {
+        match *event {
+            Event::NoteOn { id, pitch, velocity } => {
+                let quietest = (0..16).fold(0, |a, b| if self.voices[b].amplitude < self.voices[a].amplitude { b } else { a });
+                self.voices[quietest] = Voice { id, step: math::pitch_to_hz(pitch as f32) / self.rate, phase: 0.0, amplitude: velocity, held: true };
+            }
+            Event::NoteOff { id } => self.voices.iter_mut().filter(|v| v.id == id).for_each(|v| v.held = false),
+        }
+    }
+    fn process(&mut self, outputs: &mut [&mut [f32]]) {
+        let Some((first, others)) = outputs.split_first_mut() else { return };
+        first.fill(0.0);
+        let partials = F32x4::new([1.0, 3.0, 5.0, 7.0]) * F32x4::splat(std::f32::consts::TAU);
+        let weights = F32x4::new(if self.square { [1.0, 0.333, 0.2, 0.143] } else { [1.0, 0.0, 0.0, 0.0] });
+        for v in self.voices.iter_mut().filter(|v| v.amplitude != 0.0) {
+            for out in first.iter_mut() {
+                *out += (math::sinx4(partials * F32x4::splat(v.phase)) * weights).sum() * v.amplitude;
+                v.phase += v.step;
+                if v.phase >= 1.0 {
+                    v.phase -= 1.0;
+                }
+                if !v.held {
+                    v.amplitude *= self.decay;
+                    if v.amplitude < 1e-5 {
+                        v.amplitude = 0.0;
+                    }
+                }
+            }
+            if v.amplitude == 0.0 {
+                *v = IDLE;
+            }
+        }
+        first.iter_mut().for_each(|s| *s *= self.level);
+        others.iter_mut().for_each(|c| c.copy_from_slice(first));
+    }
+    fn reset(&mut self) {
+        self.voices = [IDLE; 16];
+    }
+
+    fn check_state(&self, _: &str, state: &Value) -> Vec<(String, String)> {
+        let Value::Map(m) = state else { return Vec::new() };
+        m.iter().filter(|(k, v)| k != "voice" || v.text().is_none()).map(|(k, _)| (k.clone(), "is not known".into())).collect()
+    }
+    fn set_state(&mut self, _: &str, state: &Value) -> Answer {
+        match state.get("voice").text() {
+            None => self.file = None,
+            Some(name) if self.file.as_ref().is_some_and(|f| f.name == name) => {}
+            Some(name) => return Err(plugin::missing(name)),
+        }
+        Ok(())
+    }
+    fn state(&self, _: &str) -> Value {
+        self.file.as_ref().map_or(map! {}, |f| map! { "voice" => f.name.as_str() })
+    }
+    fn set_file(&mut self, file: SlotFile) -> Answer {
+        self.file = Some(file);
+        Ok(())
+    }
+    fn files(&self) -> Vec<SlotFile> {
+        self.file.iter().cloned().collect()
+    }
+    fn command(&mut self, id: &str, arguments: &[Value], call: &Call) -> Answer {
+        (self.result, self.changed) = (Value::Null, false);
+        match id {
+            "choose" => {
+                self.file = Some(SlotFile::read(arguments[0].list().first().ok_or_else(|| invalid("no voice"))?)?);
+                self.changed = true;
+            }
+            "credit" => self.result = "TEST: Good".into(),
+            _ => {
+                for i in 0..40 {
+                    call.progress(i as f64 / 40.0, "Waiting")?;
+                    sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn ui_events(&mut self, _: &[Value]) -> Answer {
+        (self.result, self.changed) = (Value::Null, false);
+        Ok(())
+    }
+    fn ui_output(&self) -> Value {
+        let name = self.file.as_ref().map_or("no voice", |f| &f.name);
+        let drawing = map! {
+            "canvas" => "face", "cursor" => "default",
+            "commands" => vec![Value::List(vec!["fill".into(), 0x808080ffu32.into()]), Value::List(vec!["text".into(), name.into(), 4.0.into(), 24.0.into(), 14.0.into(), 400u32.into(), "left".into()])],
+            "regions" => vec![map! { "id" => "name", "role" => "button", "label" => name, "x" => 0.0, "y" => 0.0, "width" => 100.0, "height" => 40.0 }],
+        };
+        let actions: Vec<Value> = if self.changed { vec![map! { "kind" => "state_changed", "target" => "song" }] } else { Vec::new() };
+        map! { "result" => self.result.clone(), "actions" => actions, "drawings" => vec![drawing], "next_timer_ms" => Value::Null }
+    }
+
+    fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
+        let whole = |v: &Value| v.int().unwrap_or(0) as usize;
+        let (rate, length, notes) = (request.get("sample_rate").number().unwrap_or(48000.0), whole(request.get("length")), request.get("notes").list());
+        let said = |text: &str| notes.iter().any(|n| n.get("lyric").get("reading").text() == Some(text));
+        if said("fail") {
+            return Err(invalid("this word cannot be sung"));
+        }
+        if said("crash") {
+            panic!("the test asked for it");
+        }
+        if said("hang") {
+            sleep(Duration::from_secs(3600));
+        }
+        // "endless" is there to be taken back, however busy the computer is.
+        let steps = if said("endless") { 1200 } else if said("slow") { 20 } else { 0 };
+        if steps > 0 {
+            for i in 0..steps {
+                call.progress(i as f64 / steps as f64, "")?;
+                sleep(Duration::from_millis(50));
+            }
+        }
+        let cents = self.file.as_ref().and_then(|f| std::fs::read(&f.path).ok()).and_then(|b| b.first().copied()).unwrap_or(0) as f64;
+        let mut out = vec![0f32; length + if said("long") { rate as usize * 20 } else { 0 }];
+        for n in notes {
+            let step = 440.0 * 2f64.powf((n.get("pitch").number().unwrap_or(60.0) + cents / 100.0 - 69.0) / 12.0) / rate;
+            let (from, to) = (whole(n.get("start")), whole(n.get("end")).min(length));
+            out.iter_mut().enumerate().take(to).skip(from).for_each(|(i, s)| *s += 0.2 * (TAU * step * i as f64).sin() as f32);
+        }
+        call.progress(1.0, "")?;
+        Ok(Sound { lead: 0, audio: vec![out] })
+    }
+}
