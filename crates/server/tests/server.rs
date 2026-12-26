@@ -211,7 +211,7 @@ async fn instruments_answer_side_by_side_and_can_be_cancelled() {
     let (x, y) = (a.create("processor").await, a.create("processor").await);
     // A long phrase takes 4 MB. The answers of the other instance come between its parts.
     let long = a.render(x, "long", 60.0).await;
-    let slow = a.render(y, "slow", 60.0).await;
+    let slow = a.render(y, "endless", 60.0).await;
     let short = a.render(y, "la", 61.0).await;
     let body = a.answer(long).await.unwrap();
     assert_eq!(body.len(), 16 + 48000 * 21 * 4);

@@ -184,7 +184,10 @@ impl Shelf {
     }
     pub fn list(&self) -> Value {
         let index = self.index.lock().unwrap();
-        let files = index.iter().map(|(path, e)| {
+        // The map itself may keep the order in which files came.
+        let mut all: Vec<_> = index.iter().collect();
+        all.sort_by_key(|(path, _)| *path);
+        let files = all.into_iter().map(|(path, e)| {
             let consent = &e["consent"];
             let consent = if consent.is_null() { Value::Null } else { of_json(consent) };
             map! { "path" => path.as_str(), "size" => e["size"].as_u64().unwrap_or(0), "sha256" => e["sha256"].as_str().unwrap_or_default(), "consent" => consent }

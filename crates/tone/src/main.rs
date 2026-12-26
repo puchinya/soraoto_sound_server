@@ -146,9 +146,11 @@ impl Instrument for Tone {
         if said("hang") {
             sleep(Duration::from_secs(3600));
         }
-        if said("slow") {
-            for i in 0..20 {
-                call.progress(i as f64 / 20.0, "")?;
+        // "endless" is there to be taken back, however busy the computer is.
+        let steps = if said("endless") { 1200 } else if said("slow") { 20 } else { 0 };
+        if steps > 0 {
+            for i in 0..steps {
+                call.progress(i as f64 / steps as f64, "")?;
                 sleep(Duration::from_millis(50));
             }
         }
