@@ -1,0 +1,9 @@
+[package]
+name = "sound-server-voicevox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+voicevox_core = { git = "https://github.com/VOICEVOX/voicevox_core.git", tag = "0.17.2", features = ["load-onnxruntime"] }
+serde_json = "1"
