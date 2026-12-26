@@ -61,6 +61,7 @@ impl Voicevox {
     fn choose(&mut self, path: PathBuf, style: u32, teacher: u32) -> Answer {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let file = SlotFile { slot: MODELS.into(), name, size: std::fs::metadata(&path)?.len(), path };
+        voice::warm(&self.home, &file.path);
         self.chosen = Some(Chosen { file, style, teacher });
         self.actions.push(map! { "kind" => "state_changed", "target" => "song" });
         Ok(())
@@ -245,6 +246,10 @@ impl Instrument for Voicevox {
                     self.english = !e.get("language").text().unwrap_or("ja").starts_with("ja");
                     if voice {
                         self.width = e.get("width").number().unwrap_or(0.0);
+                        // Someone who opens the screen will sing soon.
+                        if let Some(model) = self.chosen.as_ref().map(|c| c.file.path.clone()).or_else(|| self.models().into_iter().next()) {
+                            voice::warm(&self.home, &model);
+                        }
                     }
                 }
                 "pointer_up" if voice => {
@@ -267,7 +272,9 @@ impl Instrument for Voicevox {
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
         let phrase = Phrase::read(request)?;
-        let chosen = self.named(request.get("state"))?.ok_or_else(|| invalid("歌う声が選ばれていません"))?;
+        let chosen = self.named(request.get("state"))?.ok_or_else(|| {
+            invalid(if self.models().is_empty() { "まだ声がありません。音源の画面の「声と規約」で、音声モデルと歌を作る部品を入れてください" } else { "歌う声が選ばれていません。音源の画面で選んでください" })
+        })?;
         let made = voice::sing(&self.home, &chosen.file.path, chosen.style, chosen.teacher, &phrase, request, call)?;
         // Each sample of the song from the sound of the engine.
         let lead = (BEFORE as f64 / FRAMES * phrase.rate).round() as usize;

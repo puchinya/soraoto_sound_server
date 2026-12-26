@@ -3,14 +3,82 @@
 [soraotoDSL](https://github.com/puchinya/soraoto_dsl)のWeb Playerから、このPCの音源を使うためのサーバー。Rustで書く。
 
 - 音源は、WASM Pluginと同じIFを持つ。WebSocketは、その呼び出しを運ぶ。
-- 最初の音源はVOICEVOXの歌。VST3とAUは後で加える。
+- 今ある音源は、VOICEVOXの歌である。VST3とAUは後で加える。
 - `127.0.0.1`だけで待ち受け、利用者が許可したサイトだけが接続できる。
 
-作っている途中で、まだ使えない。要件と設計は[soraoto_dslのIssue 85](https://github.com/puchinya/soraoto_dsl/issues/85)にある。
+確かめたのはmacOS(Apple silicon)だけである。Windowsは後で対応する。
 
-## 声と実行に要る部品
+## 作って動かす
 
-VOICEVOXの音声モデルと`voicevox_onnxruntime`は、このリポジトリに含めない。利用者が規約に同意したときに、公式の配布元からダウンロードする。作品には「VOICEVOX:キャラクター名」のクレジットが要る。
+Rust 1.100.1以上が要る。
+
+```bash
+cargo build --release
+```
+
+```bash
+./target/release/soraoto-sound-server
+```
+
+止めるときはCtrl+Cを押す。
+
+| 引数 | 意味 |
+|---|---|
+| `--port 番号` | 待ち受けるポート。書かなければ`config.yaml`の番号で、初めは47810 |
+| `--home フォルダ` | 設定とデータの場所。書かなければ`~/.soraoto_sound_server` |
+| `--plugin プログラム` | 使う音源のプログラム。何度でも書ける。書かなければ、サーバーの隣にある`soraoto-voicevox` |
+
+## Web Playerから使う
+
+1. エクスプローラーのプラグインタブで、「音源サーバー」の「接続」を押す。ポートを変えたときは、先に番号を合わせる。
+
+   ![接続を待つWeb Player](docs/gui/1-connect.png)
+
+2. 「許可の画面を開く」を押し、同じ番号が出ていれば「許可する」を押す。次からは自動で接続する。
+
+   ![許可の画面](docs/gui/2-allow.png)
+
+3. 「VOICEVOX」を開き、「声と規約」で音声モデルと歌を作る部品を入れる。規約を読んで同意すると、公式の配布元からダウンロードする。
+
+   ![VOICEVOXの画面](docs/gui/3-voicevox.png)
+
+4. 「歌い方」で声を選び、音符に歌詞を付けて再生する。
+
+ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への接続を止める。
+
+## 保存する場所
+
+| 場所 | 中身 |
+|---|---|
+| `~/.soraoto_sound_server/config.yaml` | ポートと、許可したサイト |
+| `~/.soraoto_sound_server/resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約 |
+| `~/.soraoto_sound_server/resources/sounds` | 作った音。1 GBを超えると古いものから消す |
+
+Web Playerの「音源サーバー」の設定でも、場所の確認と、許可の取り消しができる。
+
+## 中の作り
+
+| フォルダ | 内容 |
+|---|---|
+| `crates/protocol` | メッセージとCBOR |
+| `crates/server` | WebSocket、許可、ダウンロード、音の保存、音源のプロセスの管理 |
+| `crates/plugin` | 音源のプログラムを書くための部品 |
+| `crates/voicevox` | VOICEVOXの音源 |
+| `crates/tone` | 試験用の音源 |
+
+通信の決まりは、soraotoDSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)にある。
+
+試験:
+
+```bash
+cargo test
+```
+
+Web Playerとつないだ試験は、`soraoto_dsl`の`engine/host/remote.test.ts`と`web-player/tests/browser/server.spec.ts`にある。2つのリポジトリを同じフォルダに並べ、`cargo build`と`cargo build --release`をしてから動かす。歌う試験は、`local/`に公式の声と部品があるときだけ動く。
+
+## 声と、歌を作る部品
+
+VOICEVOXの音声モデルと`voicevox_onnxruntime`は、このリポジトリに含めない。利用者が規約に同意したときに、公式の配布元からダウンロードする。作品には「VOICEVOX:キャラクター名」のクレジットが要る。画面の「作品に載せるクレジット」からコピーできる。
 
 ## ライセンス
 

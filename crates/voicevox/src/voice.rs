@@ -91,6 +91,12 @@ fn engine(home: &Path, model: &Path) -> Answer<Arc<Synthesizer<()>>> {
     Ok(e.synth.clone())
 }
 
+/// Reads the engine and the model on another thread, so that the first phrase need not wait for them. `sing` says what is wrong.
+pub fn warm(home: &Path, model: &Path) {
+    let (home, model) = (home.to_owned(), model.to_owned());
+    std::thread::spawn(move || drop(engine(&home, &model)));
+}
+
 pub fn sing(home: &Path, model: &Path, singer: u32, teacher: u32, phrase: &Phrase, request: &Value, call: &Call) -> Answer<Made> {
     let key = {
         let Value::Map(m) = request else { return Err(invalid("no request")) };

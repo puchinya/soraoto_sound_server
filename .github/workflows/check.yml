@@ -1,0 +1,20 @@
+name: check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # Only builds. Singing needs the files of VOICEVOX, whose terms the user has to accept, so it is tested by hand.
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # VOICEVOX CORE needs a new compiler.
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --release --locked

@@ -5,7 +5,7 @@ use voicevox_core::{Score, StyleId, blocking::{Onnxruntime, Synthesizer, VoiceMo
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [_, runtime, model, singer, teacher] = std::env::args().collect::<Vec<_>>().try_into().map_err(|_| "runtime, model, singer and teacher")?;
     let t = Instant::now();
-    let synth = Synthesizer::builder(Onnxruntime::load_once().filename(runtime).perform()?).build()?;
+    let synth = Synthesizer::builder(Onnxruntime::load_once().filename(runtime).perform()?).cpu_num_threads(std::env::var("THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or(0)).build()?;
     synth.load_voice_model(&VoiceModelFile::open(&model)?).perform()?;
     println!("loaded in {:.2} s", t.elapsed().as_secs_f64());
     let mut notes = vec![serde_json::json!({ "key": null, "frame_length": 15, "lyric": "" })];
@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     notes.push(serde_json::json!({ "key": null, "frame_length": 15, "lyric": "" }));
     let score: Score = serde_json::from_value(serde_json::json!({ "notes": notes }))?;
     let (singer, teacher) = (StyleId::new(singer.parse()?), StyleId::new(teacher.parse()?));
-    for _ in 0..2 {
+    for _ in 0..3 {
         let t = Instant::now();
         let query = synth.create_sing_frame_audio_query(&score, teacher)?;
         let asked = t.elapsed().as_secs_f64();
