@@ -1,0 +1,416 @@
+//! One WebSocket of a site.
+use crate::{
+    App, News, VERSION, door, download, program,
+    program::{Place, Program},
+    shelf::{Answer, Shelf, hex, invalid},
+};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use protocol::{Failure, Kind, LAST, Message, Value, event, flow::Inbox, flow::Outbox, instance, map, server, status};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, mpsc, oneshot},
+    time::{Instant, interval, sleep, timeout},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message as Frame, protocol::Role, protocol::WebSocketConfig},
+};
+
+type Socket = WebSocketStream<TcpStream>;
+/// The largest content of a call. Files come in pieces.
+const MOST_CONTENT: usize = 16 << 20;
+/// The most bytes of a file in one call.
+const PIECE: usize = 1 << 20;
+const ALIVE: Duration = Duration::from_secs(15);
+const DEAD: Duration = Duration::from_secs(45);
+const WAITS: Duration = Duration::from_secs(300);
+const SET_FILE: i32 = 41;
+const RUN_COMMAND: i32 = 42;
+
+struct Out {
+    box_: Mutex<Outbox>,
+    more: Notify,
+}
+impl Out {
+    fn send(&self, m: Message) {
+        self.box_.lock().unwrap().push(m);
+        self.more.notify_one();
+    }
+}
+
+/// A call that works.
+#[derive(Default)]
+struct Job {
+    stop: AtomicBool,
+    /// Where it is in a program, and its number there.
+    at: Mutex<Option<(Arc<Program>, Place, u32)>>,
+}
+impl Job {
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some((p, place, call)) = &*self.at.lock().unwrap() {
+            p.cancel(*place, *call);
+        }
+    }
+}
+struct Instance {
+    program: Arc<Program>,
+    place: Place,
+    calls: mpsc::UnboundedSender<(Message, Arc<Job>)>,
+}
+struct Line {
+    app: Arc<App>,
+    origin: String,
+    out: Arc<Out>,
+    instances: Mutex<HashMap<u32, Instance>>,
+    jobs: Mutex<HashMap<(u32, u32), Arc<Job>>>,
+}
+
+pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
+    let config = WebSocketConfig::default().max_message_size(Some(protocol::HEAD + protocol::PART)).max_frame_size(Some(protocol::HEAD + protocol::PART));
+    let (mut to, mut from) = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await.split();
+    let mut news = app.news.subscribe();
+    if !hello(&app, &origin, &mut to, &mut from).await {
+        let _ = to.close().await;
+        return;
+    }
+    let out = Arc::new(Out { box_: Mutex::default(), more: Notify::new() });
+    let line = Arc::new(Line { app, origin, out: out.clone(), instances: Mutex::default(), jobs: Mutex::default() });
+    let write = async {
+        let mut alive = interval(ALIVE);
+        loop {
+            let next = out.box_.lock().unwrap().pop();
+            let sent = match next {
+                Some(m) => to.send(Frame::Binary(m.encode().into())).await,
+                None => tokio::select! {
+                    _ = out.more.notified() => Ok(()),
+                    _ = alive.tick() => to.send(Frame::Ping(Vec::new().into())).await,
+                },
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    };
+    let read = async {
+        let mut into = Inbox::new(MOST_CONTENT);
+        while let Ok(Some(Ok(frame))) = timeout(DEAD, from.next()).await {
+            let bytes = match frame {
+                Frame::Binary(b) => b,
+                Frame::Ping(_) | Frame::Pong(_) => continue,
+                _ => return,
+            };
+            let Some(m) = Message::decode(&bytes) else { return };
+            // Too much in one content ends the line, as nothing on it is right any more.
+            let Ok((whole, back)) = into.take(m) else { return };
+            back.into_iter().for_each(|b| line.out.send(b));
+            if let Some(m) = whole {
+                line.take(m);
+            }
+        }
+    };
+    let hear = async {
+        while let Ok(n) = news.recv().await {
+            match n {
+                News::Files(plugin) => line.out.send(Message::event(event::FILES, 0, 0, &map! { "plugin" => plugin })),
+                News::Plugins => line.out.send(Message::event(event::PLUGINS, 0, 0, &Value::Null)),
+                News::Revoked(origin) if origin == line.origin => return,
+                News::Revoked(_) => {}
+            }
+        }
+    };
+    tokio::select! { _ = write => {}, _ = read => {}, _ = hear => {} }
+    line.end();
+}
+
+/// Lets a site in that the user allowed. Another one waits for the user.
+async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, from: &mut SplitStream<Socket>) -> bool {
+    let Ok(Some(Ok(Frame::Binary(b)))) = timeout(ALIVE, from.next()).await else { return false };
+    let Some(m) = Message::decode(&b).filter(|m| m.kind == Kind::Call && m.function == server::HELLO && m.flags & LAST != 0) else { return false };
+    let Ok(v) = Value::decode(&m.body) else { return false };
+    let mut key = None;
+    let answer = async {
+        if v.get("version").int() != Some(protocol::VERSION as i128) {
+            return Err(Failure::new(status::UNSUPPORTED, format!("the server speaks version {} of the messages", protocol::VERSION)));
+        }
+        if !v.get("key").text().is_some_and(|k| app.config.knows(origin, k)) {
+            let (done, answered) = oneshot::channel();
+            let waiting = {
+                let mut w = app.waiting.lock().unwrap();
+                if w.as_ref().is_some_and(|w| !w.done.is_closed()) {
+                    return Err(Failure::new(status::BAD_STATE, "another site waits for the user"));
+                }
+                let made = door::Waiting::new(origin.into(), done);
+                let body = map! { "code" => made.code.as_str(), "url" => format!("http://127.0.0.1:{}/allow", app.port) };
+                eprintln!("{origin} waits: http://127.0.0.1:{}/allow  {}", app.port, made.code);
+                *w = Some(made);
+                Message::event(event::WAITING, 0, m.call, &body)
+            };
+            let _ = to.send(Frame::Binary(waiting.encode().into())).await;
+            // Whoever goes away does not wait any more.
+            let gone = async { while let Some(Ok(_)) = from.next().await {} };
+            let yes = tokio::select! { yes = answered => yes.unwrap_or(false), _ = sleep(WAITS) => false, _ = gone => false };
+            if !yes {
+                return Err(Failure::new(status::CANCELLED, "the user did not allow this site"));
+            }
+            key = Some(app.config.allow(origin)?);
+        }
+        Ok(map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "key" => key.take(), "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode())
+    }
+    .await;
+    let good = answer.is_ok();
+    to.send(Frame::Binary(Message::answer(0, m.call, answer).encode().into())).await.is_ok() && good
+}
+
+impl Line {
+    fn end(&self) {
+        self.jobs.lock().unwrap().values().for_each(|j| j.cancel());
+        for (_, i) in self.instances.lock().unwrap().drain() {
+            i.program.destroy(i.place);
+        }
+    }
+    fn take(self: &Arc<Self>, m: Message) {
+        match m.kind {
+            Kind::Call => {
+                let job = Arc::new(Job::default());
+                self.jobs.lock().unwrap().insert((m.instance, m.call), job.clone());
+                if m.instance == 0 {
+                    let own = self.clone();
+                    tokio::spawn(async move {
+                        let answer = own.own(&m, &job).await;
+                        own.answer(&m, answer);
+                    });
+                    return;
+                }
+                let (id, call) = (m.instance, m.call);
+                if self.instances.lock().unwrap().get(&id).is_none_or(|i| i.calls.send((m, job)).is_err()) {
+                    self.answer(&Message::call(0, id, call, Vec::new()), Err(Failure::new(status::BAD_STATE, "there is no such instance")));
+                }
+            }
+            Kind::Cancel => {
+                if let Some(j) = self.jobs.lock().unwrap().get(&(m.instance, m.call)) {
+                    j.cancel();
+                }
+            }
+            Kind::Credit => {
+                if let Ok(n) = m.body.try_into() {
+                    self.out.box_.lock().unwrap().credit(m.instance, u32::from_le_bytes(n) as usize);
+                    self.out.more.notify_one();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn answer(&self, m: &Message, answer: Answer<Vec<u8>>) {
+        self.jobs.lock().unwrap().remove(&(m.instance, m.call));
+        self.out.send(Message::answer(m.instance, m.call, answer));
+    }
+    fn progress(&self, m: &Message) -> impl Fn(Value) + Send + Sync + 'static {
+        let (out, instance, call) = (self.out.clone(), m.instance, m.call);
+        move |v| out.send(Message::event(event::PROGRESS, instance, call, &v))
+    }
+
+    // The server itself
+
+    async fn own(self: &Arc<Self>, m: &Message, job: &Arc<Job>) -> Answer<Vec<u8>> {
+        use server::*;
+        let v = if m.body.is_empty() { Value::Null } else { Value::decode(&m.body).map_err(|_| invalid("no CBOR"))? };
+        let text = |key: &str| v.get(key).text().map(str::to_string).ok_or_else(|| invalid(format!("no {key}")));
+        let program = || self.app.program(&text("plugin")?);
+        let done = |v: Value| Ok(v.encode());
+        // What changes files runs beside the messages.
+        async fn work<T: Send + 'static>(f: impl FnOnce() -> Answer<T> + Send + 'static) -> Answer<T> {
+            tokio::task::spawn_blocking(f).await?
+        }
+        let changed = |p: &Program| self.app.tell(News::Files(p.id.clone()));
+        match m.function {
+            PING => Ok(Vec::new()),
+            LIST_PLUGINS => done(self.app.list()),
+            RESCAN => {
+                self.app.scan().await;
+                done(self.app.list())
+            }
+            GET_ARCHIVE => Ok(program()?.archive.clone()),
+            RESTART => {
+                program()?.restart();
+                Ok(Vec::new())
+            }
+            CREATE => {
+                let p = program()?;
+                let place = p.create().await?;
+                self.begin(p, place);
+                done(map! { "instance" => place.instance })
+            }
+            DESTROY => {
+                let id = v.get("instance").int().unwrap_or(0) as u32;
+                if let Some(i) = self.instances.lock().unwrap().remove(&id) {
+                    i.program.destroy(i.place);
+                }
+                self.jobs.lock().unwrap().iter().filter(|(k, _)| k.0 == id).for_each(|(_, j)| j.cancel());
+                self.out.box_.lock().unwrap().forget(id);
+                Ok(Vec::new())
+            }
+            LIST_FILES => {
+                let p = program()?;
+                done(work(move || Ok(p.shelf.list())).await?)
+            }
+            READ_FILE => {
+                let (p, path) = (program()?, text("path")?);
+                work(move || p.shelf.read_preset(&path)).await
+            }
+            WRITE_FILE => {
+                let (p, path) = (program()?, text("path")?);
+                let number = |key: &str| v.get(key).int().and_then(|n| u64::try_from(n).ok()).ok_or_else(|| invalid(format!("no {key}")));
+                let (offset, size, data) = (number("offset")?, number("size")?, v.get("data").bytes().unwrap_or_default().to_vec());
+                let q = p.clone();
+                let whole = work(move || write(&q.shelf, &path, offset, size, &data)).await?;
+                if whole {
+                    changed(&p);
+                }
+                Ok(Vec::new())
+            }
+            RENAME_FILE => {
+                let (p, path, to) = (program()?, text("path")?, text("to")?);
+                p.shelf.rename(&path, &to)?;
+                changed(&p);
+                Ok(Vec::new())
+            }
+            REMOVE_FILE => {
+                let (p, path) = (program()?, text("path")?);
+                p.shelf.remove(&path)?;
+                changed(&p);
+                Ok(Vec::new())
+            }
+            DOWNLOAD => {
+                let (p, slot, name) = (program()?, text("slot")?, text("name")?);
+                if !v.get("agreed").bool() {
+                    return Err(invalid("the user has to agree to the terms first"));
+                }
+                // The same file does not come twice at once.
+                let _one = self.app.downloads.lock().await;
+                let (q, job, say) = (p.clone(), job.clone(), self.progress(m));
+                let title = name.clone();
+                let told = Mutex::new(Instant::now() - ALIVE);
+                work(move || {
+                    let read = |file: &str| crate::zip::read(&q.archive, file).and_then(|b| String::from_utf8(b).ok());
+                    download::get(&q.shelf, &slot, &name, read, &job.stop, |share| {
+                        let mut last = told.lock().unwrap();
+                        if last.elapsed() > Duration::from_millis(100) || share >= 1.0 {
+                            *last = Instant::now();
+                            say(map! { "share" => share, "title" => title.as_str() });
+                        }
+                    })
+                })
+                .await?;
+                changed(&p);
+                Ok(Vec::new())
+            }
+            LIST_GRANTS => {
+                let mut all: Vec<(String, u64)> = Vec::new();
+                for s in self.app.config.sites() {
+                    if all.iter().all(|a| a.0 != s.origin) {
+                        all.push((s.origin, s.added));
+                    }
+                }
+                done(map! { "sites" => all.into_iter().map(|(origin, added)| { let own = origin == self.origin; map! { "origin" => origin, "added" => added, "own" => own } }).collect::<Vec<_>>() })
+            }
+            REVOKE_GRANT => {
+                let origin = text("origin")?;
+                self.app.config.revoke(&origin)?;
+                self.app.tell(News::Revoked(origin));
+                Ok(Vec::new())
+            }
+            _ => Err(Failure::new(status::UNSUPPORTED, "the server does not have this function")),
+        }
+    }
+
+    // Instances
+
+    fn begin(self: &Arc<Self>, program: Arc<Program>, place: Place) {
+        let (calls, mut next) = mpsc::unbounded_channel::<(Message, Arc<Job>)>();
+        self.instances.lock().unwrap().insert(place.instance, Instance { program: program.clone(), place, calls });
+        let line = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut files: Vec<String> = Vec::new();
+            while let Some((m, job)) = next.recv().await {
+                let Some(line) = line.upgrade() else { return };
+                let answer = line.call(&program, place, &m, &job, &mut files).await;
+                line.answer(&m, answer);
+            }
+        });
+    }
+    async fn call(&self, p: &Arc<Program>, place: Place, m: &Message, job: &Job, files: &mut Vec<String>) -> Answer<Vec<u8>> {
+        if job.stop.load(Ordering::Relaxed) {
+            return Err(Failure::new(status::CANCELLED, "not needed any more"));
+        }
+        let mut body = m.body.clone();
+        if m.function == instance::CONTROL {
+            let op = i32::from_le_bytes(body.get(..4).ok_or_else(|| invalid("no opcode"))?.try_into().unwrap());
+            if matches!(op, SET_FILE | RUN_COMMAND) {
+                let v = Value::decode(&body[4..]).map_err(|_| invalid("no CBOR"))?;
+                let paths = program::with_paths(&v, &p.shelf)?;
+                if op == SET_FILE {
+                    files.push(format!("{:?} {:?} {:?}", v.get("slot").text(), v.get("name").text(), v.get("uri").text()));
+                    files.sort();
+                    files.dedup();
+                }
+                body.truncate(4);
+                body.extend(paths.encode());
+            }
+        }
+        let key = (m.function == instance::RENDER).then(|| {
+            let mut h = Sha256::new();
+            for part in [p.id.as_bytes(), p.text("version").as_bytes(), files.join("\n").as_bytes(), &body] {
+                h.update((part.len() as u64).to_le_bytes());
+                h.update(part);
+            }
+            hex(&h.finalize())
+        });
+        if let Some(sound) = key.as_ref().and_then(|k| self.app.sounds.get(k)) {
+            return Ok(sound);
+        }
+        let call = program::number();
+        *job.at.lock().unwrap() = Some((p.clone(), place, call));
+        let answer = p.call(place, call, m.function, body, Box::new(self.progress(m))).await?;
+        if let Some(k) = key {
+            p.works();
+            self.app.sounds.put(&k, &answer);
+        }
+        Ok(answer)
+    }
+}
+
+/// A piece of a file from the site. True when it was the last one.
+fn write(shelf: &Shelf, path: &str, offset: u64, size: u64, data: &[u8]) -> Answer<bool> {
+    shelf.may(path, size)?;
+    let part = shelf.part(&format!("{}.upload", hex(&Sha256::digest(path))));
+    if data.len() > PIECE || offset.checked_add(data.len() as u64).is_none_or(|end| end > size) {
+        return Err(invalid("the piece is too large"));
+    }
+    let mut f = fs::File::options().create(offset == 0).truncate(offset == 0).write(true).append(offset > 0).open(&part)?;
+    if offset > 0 && f.metadata()?.len() != offset {
+        return Err(invalid("a piece is missing"));
+    }
+    f.write_all(data)?;
+    if offset + (data.len() as u64) < size {
+        return Ok(false);
+    }
+    drop(f);
+    let sha256 = crate::shelf::hash_file(&part)?;
+    shelf.put(path, &part, sha256, None)?;
+    Ok(true)
+}

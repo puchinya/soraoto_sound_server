@@ -1,0 +1,14 @@
+ui Tone {
+  use plugin
+  size { min_width: 320  width: 480 }
+  column {
+    gap: 12  padding: 12
+    canvas face { height: 40 }
+    knob bright
+    files voices
+    files parts
+    when not empty(voices) { button { label: "Choose"  run: choose(voices) } }
+    button { label: "Slow"  run: slow() }
+    progress slow
+  }
+}

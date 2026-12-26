@@ -1,0 +1,341 @@
+//! The whole server with the test instrument, over a real WebSocket. Nothing sounds, and nothing leaves the computer.
+use futures_util::{SinkExt, StreamExt};
+use protocol::{Kind, Message, Value, event, flow::Inbox, flow::Outbox, instance::*, map, server::*, status};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{Message as Frame, client::IntoClientRequest};
+
+const SITE: &str = "https://example.com";
+
+struct Server {
+    child: Child,
+    port: u16,
+    home: PathBuf,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+fn run(home: &PathBuf) -> (Child, u16) {
+    let own = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"));
+    let mut child = Command::new(&own).args(["--port", "0", "--home"]).arg(home).arg("--plugin").arg(own.with_file_name("tone")).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().rsplit(':').next().and_then(|p| p.strip_suffix("/v1")).and_then(|p| p.parse().ok()).expect("cargo build first, so that the program tone is there");
+    (child, port)
+}
+fn start(name: &str) -> Server {
+    let home = std::env::temp_dir().join(format!("sound-server-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let (child, port) = run(&home);
+    Server { child, port, home }
+}
+impl Server {
+    fn http(&self, head: &str, body: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let head = head.replace("PORT", &self.port.to_string());
+        write!(s, "{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+    fn form(&self) -> (String, String) {
+        let page = self.http("GET /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT", "");
+        let nonce = page.split("value=\"").nth(1).map(|t| t[..32].to_string()).unwrap_or_default();
+        (page, nonce)
+    }
+    fn say(&self, nonce: &str, answer: &str) -> String {
+        self.http("POST /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT\r\norigin: http://127.0.0.1:PORT", &format!("nonce={nonce}&answer={answer}"))
+    }
+    async fn socket(&self, origin: &str) -> Result<Site, String> {
+        let mut r = format!("ws://127.0.0.1:{}/v1", self.port).into_client_request().unwrap();
+        r.headers_mut().insert("origin", origin.parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(r).await.map_err(|e| e.to_string())?;
+        Ok(Site { ws, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, events: Vec::new(), answers: Vec::new() })
+    }
+    /// A site that the user allows.
+    async fn open(&self) -> (Site, String) {
+        let mut s = self.socket(SITE).await.unwrap();
+        let hello = s.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
+        let e = s.event(event::WAITING).await;
+        let (page, nonce) = self.form();
+        assert!(page.contains(e.get("code").text().unwrap()) && page.contains(SITE));
+        assert!(self.say(&nonce, "yes").starts_with("HTTP/1.1 200"));
+        let v = Value::decode(&s.answer(hello).await.unwrap()).unwrap();
+        (s, v.get("key").text().unwrap().to_string())
+    }
+}
+struct Site {
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    out: Outbox,
+    into: Inbox,
+    next: u32,
+    events: Vec<Message>,
+    answers: Vec<Message>,
+}
+impl Site {
+    async fn flush(&mut self) {
+        while let Some(m) = self.out.pop() {
+            self.ws.send(Frame::Binary(m.encode().into())).await.unwrap();
+        }
+    }
+    async fn send(&mut self, function: u16, instance: u32, body: Vec<u8>) -> u32 {
+        self.next += 1;
+        self.out.push(Message::call(function, instance, self.next, body));
+        self.flush().await;
+        self.next
+    }
+    /// False when the line is closed.
+    async fn step(&mut self) -> bool {
+        match timeout(Duration::from_secs(20), self.ws.next()).await.expect("nothing came") {
+            Some(Ok(Frame::Binary(b))) => {
+                let (whole, back) = self.into.take(Message::decode(&b).unwrap()).unwrap();
+                back.into_iter().for_each(|m| self.out.push(m));
+                match whole {
+                    Some(m) if m.kind == Kind::Credit => self.out.credit(m.instance, u32::from_le_bytes(m.body.try_into().unwrap()) as usize),
+                    Some(m) if m.kind == Kind::Event => self.events.push(m),
+                    Some(m) => self.answers.push(m),
+                    None => {}
+                }
+                self.flush().await;
+                true
+            }
+            Some(Ok(Frame::Ping(_))) => true,
+            _ => false,
+        }
+    }
+    async fn answer(&mut self, call: u32) -> Result<Vec<u8>, (i32, String)> {
+        loop {
+            if let Some(i) = self.answers.iter().position(|m| m.call == call) {
+                let m = self.answers.remove(i);
+                return if m.status < 0 { Err((m.status, String::from_utf8(m.body).unwrap())) } else { Ok(m.body) };
+            }
+            assert!(self.step().await, "the line was closed");
+        }
+    }
+    async fn event(&mut self, function: u16) -> Value {
+        loop {
+            if let Some(i) = self.events.iter().position(|m| m.function == function) {
+                return Value::decode(&self.events.remove(i).body).unwrap();
+            }
+            assert!(self.step().await, "the line was closed");
+        }
+    }
+    async fn ask(&mut self, function: u16, v: Value) -> Result<Value, (i32, String)> {
+        let call = self.send(function, 0, v.encode()).await;
+        self.answer(call).await.map(|b| if b.is_empty() { Value::Null } else { Value::decode(&b).unwrap() })
+    }
+    async fn control(&mut self, instance: u32, op: i32, v: Value) -> Result<Vec<u8>, (i32, String)> {
+        let call = self.send(CONTROL, instance, [&op.to_le_bytes()[..], &v.encode()].concat()).await;
+        self.answer(call).await
+    }
+    async fn create(&mut self, role: &str) -> u32 {
+        let v = self.ask(CREATE, map! { "plugin" => "tone" }).await.unwrap();
+        let id = v.get("instance").int().unwrap() as u32;
+        self.control(id, 2, map! { "sample_rate" => 48000.0, "role" => role }).await.unwrap();
+        id
+    }
+    async fn render(&mut self, instance: u32, word: &str, pitch: f64) -> u32 {
+        let note = map! { "start" => 0u32, "end" => 48000u32, "pitch" => pitch, "velocity" => 1.0, "lyric" => map! { "reading" => word } };
+        self.send(RENDER, instance, map! { "sample_rate" => 48000.0, "length" => 48000u32, "notes" => vec![note] }.encode()).await
+    }
+    async fn files(&mut self) -> Vec<String> {
+        let v = self.ask(LIST_FILES, map! { "plugin" => "tone" }).await.unwrap();
+        v.get("files").list().iter().map(|f| f.get("path").text().unwrap().to_string()).collect()
+    }
+}
+
+#[tokio::test]
+async fn only_an_allowed_site_comes_in() {
+    let s = start("door");
+    for head in ["GET /v1 HTTP/1.1\r\nhost: 127.0.0.1:PORT", "GET /allow HTTP/1.1\r\nhost: evil.example:PORT", "POST /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT\r\norigin: https://evil.example", "POST /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT"] {
+        assert!(s.http(head, "").starts_with("HTTP/1.1 403"), "{head}");
+    }
+    assert!(s.socket("null").await.is_err());
+    let (page, _) = s.form();
+    assert!(page.contains("frame-ancestors 'none'") && page.contains("x-frame-options: DENY"));
+
+    let (_a, key) = s.open().await;
+    let config = fs::read_to_string(s.home.join("config.yaml")).unwrap();
+    assert!(config.contains(SITE) && !config.contains(&key));
+    // The key is only good for its own site, and only one site waits at a time.
+    let mut b = s.socket("https://other.example").await.unwrap();
+    let first = b.send(HELLO, 0, map! { "version" => 1u32, "key" => key.as_str() }.encode()).await;
+    b.event(event::WAITING).await;
+    let mut c = s.socket("https://third.example").await.unwrap();
+    let call = c.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
+    assert_eq!(c.answer(call).await.unwrap_err().0, status::BAD_STATE);
+    let (_, old) = s.form();
+    let (_, nonce) = s.form();
+    assert!(s.say(&old, "yes").starts_with("HTTP/1.1 409"));
+    assert!(s.say(&nonce, "no").starts_with("HTTP/1.1 200"));
+    assert!(s.say(&nonce, "yes").starts_with("HTTP/1.1 409"));
+    assert_eq!(b.answer(first).await.unwrap_err().0, status::CANCELLED);
+
+    // With its key a site needs nobody, until the user takes the permission back.
+    let mut d = s.socket(SITE).await.unwrap();
+    let call = d.send(HELLO, 0, map! { "version" => 1u32, "key" => key.as_str() }.encode()).await;
+    let v = Value::decode(&d.answer(call).await.unwrap()).unwrap();
+    assert!(v.get("resources").text().unwrap().ends_with("/resources") && *v.get("key") == Value::Null);
+    d.send(REVOKE_GRANT, 0, map! { "origin" => SITE }.encode()).await;
+    while d.step().await {}
+    let mut e = s.socket(SITE).await.unwrap();
+    e.send(HELLO, 0, map! { "version" => 1u32, "key" => key }.encode()).await;
+    e.event(event::WAITING).await;
+
+    let mut f = s.socket(SITE).await.unwrap();
+    let call = f.send(HELLO, 0, map! { "version" => 2u32 }.encode()).await;
+    assert_eq!(f.answer(call).await.unwrap_err().0, status::UNSUPPORTED);
+}
+
+#[tokio::test]
+async fn instruments_answer_side_by_side_and_can_be_cancelled() {
+    let s = start("side");
+    let (mut a, _) = s.open().await;
+    let list = a.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    let plugin = &list.get("plugins").list()[0];
+    assert_eq!(Value::decode(plugin.get("descriptor").bytes().unwrap()).unwrap().get("id").text(), Some("tone"));
+    let call = a.send(GET_ARCHIVE, 0, map! { "plugin" => "tone" }.encode()).await;
+    assert!(a.answer(call).await.unwrap().starts_with(b"PK"));
+
+    let (x, y) = (a.create("processor").await, a.create("processor").await);
+    // A long phrase takes 4 MB. The answers of the other instance come between its parts.
+    let long = a.render(x, "long", 60.0).await;
+    let slow = a.render(y, "slow", 60.0).await;
+    let short = a.render(y, "la", 61.0).await;
+    let body = a.answer(long).await.unwrap();
+    assert_eq!(body.len(), 16 + 48000 * 21 * 4);
+    // The one that waits and the one that works are both taken back.
+    for call in [slow, short] {
+        a.out.push(Message { kind: Kind::Cancel, ..Message::call(0, y, call, Vec::new()) });
+    }
+    a.flush().await;
+    assert_eq!(a.answer(slow).await.unwrap_err().0, status::CANCELLED);
+    assert_eq!(a.answer(short).await.unwrap_err().0, status::CANCELLED);
+    assert!(a.events.iter().any(|e| e.function == event::PROGRESS && e.call == slow));
+    let call = a.render(y, "fail", 60.0).await;
+    assert_eq!(a.answer(call).await.unwrap_err().1, "this word cannot be sung");
+    // The screen answers while another instance sings.
+    let e = a.create("editor").await;
+    let slow = a.render(y, "slow", 62.0).await;
+    a.control(e, 43, map! { "events" => Vec::<Value>::new() }).await.unwrap();
+    assert!(!a.answers.iter().any(|m| m.call == slow));
+    a.answer(slow).await.unwrap();
+    assert_eq!(a.control(y, 42, map! { "id" => "credit", "arguments" => Vec::<Value>::new() }).await.unwrap_err().0, status::BAD_STATE);
+}
+
+#[tokio::test]
+async fn a_program_that_ends_harms_nobody() {
+    let s = start("ends");
+    let (mut a, _) = s.open().await;
+    let x = a.create("processor").await;
+    let call = a.render(x, "la", 60.0).await;
+    let first = a.answer(call).await.unwrap();
+    for _ in 0..2 {
+        let x = a.create("processor").await;
+        let call = a.render(x, "crash", 60.0).await;
+        assert_eq!(a.answer(call).await.unwrap_err().0, status::BAD_STATE);
+    }
+    // After the second time it stays stopped, until the user starts it again.
+    assert_eq!(a.ask(CREATE, map! { "plugin" => "tone" }).await.unwrap_err().0, status::BAD_STATE);
+    let list = a.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    assert_eq!(list.get("plugins").list()[0].get("state").text(), Some("stopped"));
+    a.ask(RESTART, map! { "plugin" => "tone" }).await.unwrap();
+    let x = a.create("processor").await;
+    // What was made before comes from the disk.
+    let call = a.render(x, "la", 60.0).await;
+    assert!(a.answer(call).await.unwrap() == first);
+}
+
+/// Serves the files of the downloads. `broken` is a file whose hash is wrong.
+fn shop() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (list, l) = (asked.clone(), TcpListener::bind("127.0.0.1:47819").unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                s.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            let head = String::from_utf8(head).unwrap().to_lowercase();
+            let first = head.lines().next().unwrap().to_string();
+            let body: Vec<u8> = if first.contains("part.tgz") { include_bytes!("part.tgz").to_vec() } else { (0..300_000usize).map(|i| (i * 7 + i / 251) as u8).collect() };
+            let from: usize = head.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+            // The first time the line breaks in the middle.
+            let cut = first.contains("good") && !list.lock().unwrap().iter().any(|a: &String| a.contains("good"));
+            list.lock().unwrap().push(format!("{first} {from}"));
+            let end = if cut { 100_000 } else { body.len() };
+            let _ = write!(s, "HTTP/1.1 {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", if from > 0 { "206 Partial Content" } else { "200 OK" }, body.len() - from);
+            let _ = s.write_all(&body[from..end]);
+        }
+    });
+    asked
+}
+
+#[tokio::test]
+async fn files_need_consent_and_stay_on_the_server() {
+    let (mut s, asked) = (start("files"), shop());
+    let (mut a, key) = s.open().await;
+    let get = |slot: &str, name: &str, agreed: bool| map! { "plugin" => "tone", "slot" => slot, "name" => name, "agreed" => agreed };
+    assert!(a.ask(DOWNLOAD, get("voices", "good.voice", false)).await.is_err());
+    assert!(asked.lock().unwrap().is_empty() && a.files().await.is_empty());
+    // One that broke off is not used, and goes on where it was.
+    assert!(a.ask(DOWNLOAD, get("voices", "good.voice", true)).await.is_err());
+    assert!(a.files().await.is_empty());
+    a.ask(DOWNLOAD, get("voices", "good.voice", true)).await.unwrap();
+    assert_eq!(asked.lock().unwrap().last().unwrap(), "get /good.voice http/1.1 100000");
+    assert!(a.ask(DOWNLOAD, get("voices", "broken.voice", true)).await.unwrap_err().1.contains("not the one"));
+    assert!(a.ask(DOWNLOAD, get("voices", "other.voice", true)).await.is_err());
+    a.ask(DOWNLOAD, get("parts", "engine.part", true)).await.unwrap();
+    assert_eq!(a.files().await, ["parts/engine.part", "voices/good.voice"]);
+    assert_eq!(fs::read(s.home.join("resources/plugins/tone/parts/engine.part")).unwrap(), b"the part ".repeat(1000));
+    a.event(event::FILES).await;
+
+    // From the site, in pieces.
+    let body: Vec<u8> = (0..1_000_000u32).map(|i| (i * 3) as u8).collect();
+    let piece = |path: &str, offset: usize, data: &[u8]| map! { "plugin" => "tone", "path" => path, "offset" => offset, "size" => body.len(), "data" => data.to_vec() };
+    assert!(a.ask(WRITE_FILE, piece("voices/../x.voice", 0, &body)).await.is_err());
+    a.ask(WRITE_FILE, piece("voices/own.voice", 0, &body[..600_000])).await.unwrap();
+    assert_eq!(a.files().await.len(), 2);
+    assert!(a.ask(WRITE_FILE, piece("voices/own.voice", 700_000, &body[700_000..])).await.is_err());
+    a.ask(WRITE_FILE, piece("voices/own.voice", 600_000, &body[600_000..])).await.unwrap();
+    assert_eq!(fs::read(s.home.join("resources/plugins/tone/voices/own.voice")).unwrap(), body);
+    assert!(a.ask(READ_FILE, map! { "plugin" => "tone", "path" => "voices/own.voice" }).await.is_err());
+
+    // A song names the content, and never a place on this computer.
+    let e = a.create("processor").await;
+    let file = |uri: &str| map! { "slot" => "voices", "name" => "good.voice", "size" => 300_000u32, "uri" => uri };
+    for bad in ["/etc/hosts".to_string(), format!("asset://{}", "0".repeat(64))] {
+        assert!(a.control(e, 41, file(&bad)).await.is_err());
+    }
+    let list = a.ask(LIST_FILES, map! { "plugin" => "tone" }).await.unwrap();
+    let good = &list.get("files").list()[1];
+    let uri = format!("asset://{}", good.get("sha256").text().unwrap());
+    a.control(e, 41, file(&uri)).await.unwrap();
+    a.control(e, 37, map! { "target" => "song", "state" => map! { "voice" => "good.voice" } }).await.unwrap();
+
+    // Everything is there after another start, with the terms that the user agreed to.
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    (s.child, s.port) = run(&s.home);
+    let mut b = s.socket(SITE).await.unwrap();
+    b.ask(HELLO, map! { "version" => 1u32, "key" => key }).await.unwrap();
+    let list = b.ask(LIST_FILES, map! { "plugin" => "tone" }).await.unwrap();
+    let consent = list.get("files").list()[1].get("consent");
+    assert!(consent.get("terms").list()[0].get("text").text().unwrap().contains("terms of the test voice") && consent.get("at").int().unwrap() > 0);
+    b.ask(REMOVE_FILE, map! { "plugin" => "tone", "path" => "voices/good.voice" }).await.unwrap();
+    assert_eq!(b.files().await, ["parts/engine.part", "voices/own.voice"]);
+}
