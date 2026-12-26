@@ -78,7 +78,7 @@ pub async fn page(app: &App, s: &mut TcpStream, r: Request) {
             if ja { "ja" } else { "en" }
         )
     };
-    let nobody = || show(say("許可を待っているサイトはありません", "No site is waiting"), format!("<p>{}</p>", say("Web Playerの「音源サーバー」で「つなぐ」を押すと、ここに表示されます。", "Press Connect in the Sound server tab of the Web Player, and the site appears here.")));
+    let nobody = || show(say("許可を待っているサイトはありません", "No site is waiting"), format!("<p>{}</p>", say("Web Playerの「プラグイン」タブにある「音源サーバー」で「接続」を押すと、ここに表示されます。", "Press Connect under Sound server in the Plugins tab of the Web Player, and the site appears here.")));
     match r.method.as_str() {
         "GET" => {
             let body = {
