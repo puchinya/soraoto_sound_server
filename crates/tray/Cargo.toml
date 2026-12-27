@@ -1,0 +1,23 @@
+[package]
+name = "tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "soraoto-sound-server-tray"
+path = "src/main.rs"
+
+[dependencies]
+server.workspace = true
+tokio = { version = "1", features = ["sync", "time"] }
+elwindui-custom-controls = { git = "https://github.com/puchinya/elwindui.git", rev = "bd7b3d532ec3827fd334f180429ff387337047fe" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "bd7b3d532ec3827fd334f180429ff387337047fe", features = ["backend-appkit"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "bd7b3d532ec3827fd334f180429ff387337047fe", features = ["backend-winui3"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ["cfg(rust_analyzer)"] }

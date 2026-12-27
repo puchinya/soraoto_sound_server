@@ -126,6 +126,7 @@ pub async fn page(app: &App, s: &mut TcpStream, r: Request) {
                 (_, true) => say("許可しました", "Allowed"),
                 _ => say("断りました", "Refused"),
             };
+            app.tell(crate::News::Waiting);
             answer(s, "200 OK", &show(title, format!("<p>{}</p>", say("このページは閉じてかまいません。", "You can close this page.")))).await;
         }
         _ => answer(s, "405 Method Not Allowed", "").await,

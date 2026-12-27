@@ -9,7 +9,7 @@ concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  # Only builds. Singing needs the files of VOICEVOX, whose terms the user has to accept, so it is tested by hand.
+  # Only builds and signs. Singing needs the files of VOICEVOX, whose terms the user has to accept, so it is tested by hand.
   build:
     runs-on: macos-latest
     timeout-minutes: 30
@@ -18,3 +18,74 @@ jobs:
       # VOICEVOX CORE needs a new compiler.
       - run: rustup update stable && rustup default stable
       - run: cargo build --release --locked
+      - run: cargo build --locked --bin tone
+      - run: cargo test --locked --workspace
+
+      - name: Import Apple signing certificate
+        id: signing
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [[ -n "$APPLE_CERTIFICATE_P12" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$APPLE_SIGNING_IDENTITY" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+            CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+            printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            rm -f "$CERT_PATH"
+
+            echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+            echo "identity=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_OUTPUT"
+            echo "developer_id=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Developer ID secrets configured; falling back to ad-hoc signing."
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            echo "developer_id=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bundle and sign macOS app
+        env:
+          SKIP_BUILD: "1"
+          SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
+          ARCHIVE_PATH: target/release/SoraotoSoundServer-macos.zip
+        run: bash scripts/bundle-macos.sh
+
+      - name: Notarize macOS app (when credentials are configured)
+        if: steps.signing.outputs.developer_id == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            xcrun notarytool submit target/release/SoraotoSoundServer-macos.zip \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            xcrun stapler staple "target/release/SoraotoSoundServer.app"
+            spctl --assess --type execute --verbose=4 "target/release/SoraotoSoundServer.app"
+            rm -f target/release/SoraotoSoundServer-macos.zip
+            ditto -c -k --sequesterRsrc --keepParent "target/release/SoraotoSoundServer.app" target/release/SoraotoSoundServer-macos.zip
+          else
+            echo "Notarization secrets not configured; skipping notarization."
+          fi
+
+      - name: Clean up signing keychain
+        if: always() && steps.signing.outputs.keychain_path != ''
+        run: security delete-keychain "${{ steps.signing.outputs.keychain_path }}" || true
+
+      - name: Upload macOS app bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoraotoSoundServer-macos
+          path: target/release/SoraotoSoundServer-macos.zip
+          if-no-files-found: error

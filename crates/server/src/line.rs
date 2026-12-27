@@ -88,6 +88,7 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
         let _ = to.close().await;
         return;
     }
+    let _connection = app.connect(&origin);
     let out = Arc::new(Out { box_: Mutex::default(), more: Notify::new() });
     let line = Arc::new(Line { app, origin, out: out.clone(), instances: Mutex::default(), jobs: Mutex::default() });
     let write = async {
@@ -129,7 +130,8 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
                 News::Files(plugin) => line.out.send(Message::event(event::FILES, 0, 0, &map! { "plugin" => plugin })),
                 News::Plugins => line.out.send(Message::event(event::PLUGINS, 0, 0, &Value::Null)),
                 News::Revoked(origin) if origin == line.origin => return,
-                News::Revoked(_) => {}
+                News::Revoked(_) | News::Waiting | News::Connections => {}
+                News::Shutdown => return,
             }
         }
     };
@@ -160,10 +162,18 @@ async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, 
                 *w = Some(made);
                 Message::event(event::WAITING, 0, m.call, &body)
             };
+            app.tell(News::Waiting);
             let _ = to.send(Frame::Binary(waiting.encode().into())).await;
             // Whoever goes away does not wait any more.
             let gone = async { while let Some(Ok(_)) = from.next().await {} };
             let yes = tokio::select! { yes = answered => yes.unwrap_or(false), _ = sleep(WAITS) => false, _ = gone => false };
+            {
+                let mut w = app.waiting.lock().unwrap();
+                if w.as_ref().is_some_and(|w| w.done.is_closed()) {
+                    *w = None;
+                }
+            }
+            app.tell(News::Waiting);
             if !yes {
                 return Err(Failure::new(status::CANCELLED, "the user did not allow this site"));
             }

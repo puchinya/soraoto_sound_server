@@ -94,6 +94,11 @@ impl Program {
         drop(s);
         (self.told)();
     }
+    /// Ends the process without clearing its state counter.
+    pub fn stop(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.running = None;
+    }
     /// A phrase was made, so an end before it does not count any more.
     pub fn works(&self) {
         self.state.lock().unwrap().ends = 0;

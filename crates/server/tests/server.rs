@@ -339,3 +339,79 @@ async fn files_need_consent_and_stay_on_the_server() {
     b.ask(REMOVE_FILE, map! { "plugin" => "tone", "path" => "voices/good.voice" }).await.unwrap();
     assert_eq!(b.files().await, ["parts/engine.part", "voices/own.voice"]);
 }
+
+#[tokio::test]
+async fn in_process_server_tracks_snapshot_and_shuts_down() {
+    let home = std::env::temp_dir().join(format!("sound-server-inproc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let tone = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server")).with_file_name("tone");
+    let running = server::RunningServer::start(server::Options {
+        port: Some(0),
+        home: Some(home.clone()),
+        plugins: vec![tone],
+    })
+    .await
+    .unwrap();
+    let snap = running.app.snapshot();
+    assert!(snap.port > 0);
+    assert!(snap.connections.is_empty());
+    assert!(snap.waiting.is_none());
+    assert_eq!(snap.plugins.len(), 1);
+    assert_eq!(snap.plugins[0].id.as_deref(), Some("tone"));
+
+    let key = running.app.config.allow(SITE).unwrap();
+    assert_eq!(running.app.snapshot().sites.len(), 1);
+
+    let mut req = format!("ws://127.0.0.1:{}/v1", snap.port).into_client_request().unwrap();
+    req.headers_mut().insert("origin", SITE.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut site = Site { ws, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, events: Vec::new(), answers: Vec::new() };
+    site.ask(HELLO, map! { "version" => 1u32, "key" => key }).await.unwrap();
+    assert_eq!(running.app.snapshot().connections, vec![SITE.to_string()]);
+
+    running.shutdown().await;
+    assert!(!site.step().await);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn in_process_server_can_answer_waiting_directly() {
+    let home = std::env::temp_dir().join(format!("sound-server-approve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let tone = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server")).with_file_name("tone");
+    let running = server::RunningServer::start(server::Options {
+        port: Some(0),
+        home: Some(home.clone()),
+        plugins: vec![tone],
+    })
+    .await
+    .unwrap();
+    let port = running.app.port;
+
+    // 1. Refuse directly via answer_waiting(false)
+    let mut req = format!("ws://127.0.0.1:{port}/v1").into_client_request().unwrap();
+    req.headers_mut().insert("origin", SITE.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut denied = Site { ws, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, events: Vec::new(), answers: Vec::new() };
+    let call = denied.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
+    let waiting = denied.event(event::WAITING).await;
+    assert_eq!(running.app.snapshot().waiting.as_ref().map(|w| w.code.as_str()), waiting.get("code").text());
+    assert!(running.app.answer_waiting(false));
+    assert_eq!(denied.answer(call).await.unwrap_err().0, status::CANCELLED);
+
+    // 2. Allow directly via answer_waiting(true) without touching /allow
+    let mut req = format!("ws://127.0.0.1:{port}/v1").into_client_request().unwrap();
+    req.headers_mut().insert("origin", SITE.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut allowed = Site { ws, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, events: Vec::new(), answers: Vec::new() };
+    let call = allowed.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
+    let _ = allowed.event(event::WAITING).await;
+    assert!(running.app.answer_waiting(true));
+    let v = Value::decode(&allowed.answer(call).await.unwrap()).unwrap();
+    assert!(v.get("key").text().is_some());
+    assert!(running.app.snapshot().waiting.is_none());
+    assert_eq!(running.app.snapshot().sites.len(), 1);
+
+    running.shutdown().await;
+    let _ = fs::remove_dir_all(&home);
+}

@@ -1,0 +1,1534 @@
+//! Tray-only resident server application powered by `elwindui`.
+//!
+//! Launches with zero windows and `ActivationPolicy::Accessory` (hidden from the macOS Dock),
+//! presenting a status icon in the menu bar / system tray with both a left-click status popup
+//! and a right-click native menu.
+
+#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
+
+mod icon;
+mod service;
+mod system;
+
+use elwindui::application::ActivationPolicy;
+use elwindui::core::graphics::{Brush, Color, FontWeight, IconSource, SystemIcon, TextWrapping};
+use elwindui::core::layout::{GridLength, HorizontalAlignment, VerticalAlignment};
+use elwindui::core::reactive::Subscription;
+use elwindui::core::theme::BrushStyle;
+use elwindui::core::ui::{TrayIconExt, WindowExt, WindowLifecycleHost};
+use icon::TrayVisualState;
+use server::Options;
+use service::{Command, ServerPhase, UiSnapshot};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use tokio::sync::{mpsc, oneshot};
+
+struct TrayRuntime {
+    options: Options,
+    commands: mpsc::UnboundedSender<Command>,
+    home: PathBuf,
+    quitting: bool,
+    approval_window: Option<(String, Rc<ApprovalWindow>)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<TrayRuntime>> = const { RefCell::new(None) };
+    static SYNCING_SWITCHES: Cell<bool> = const { Cell::new(false) };
+}
+
+fn with_switch_sync_guard(f: impl FnOnce()) {
+    let prev = SYNCING_SWITCHES.replace(true);
+    f();
+    SYNCING_SWITCHES.set(prev);
+}
+
+fn is_syncing_switches() -> bool {
+    SYNCING_SWITCHES.get()
+}
+
+fn send_command(cmd: Command) {
+    RUNTIME.with(|rt| {
+        if let Some(rt) = rt.borrow().as_ref() {
+            let _ = rt.commands.send(cmd);
+        }
+    });
+}
+
+fn current_home() -> PathBuf {
+    RUNTIME.with(|rt| {
+        rt.borrow()
+            .as_ref()
+            .map(|r| r.home.clone())
+            .unwrap_or_else(|| PathBuf::from("~/.soraoto_sound_server"))
+    })
+}
+
+fn update_runtime_home(home: &PathBuf) {
+    RUNTIME.with(|rt| {
+        if let Some(rt) = rt.borrow_mut().as_mut() {
+            rt.home = home.clone();
+        }
+    });
+}
+
+fn current_options() -> Options {
+    RUNTIME.with(|rt| rt.borrow().as_ref().map(|r| r.options.clone()).unwrap_or_default())
+}
+
+fn status_dot_brush(visual: TrayVisualState) -> BrushStyle {
+    let color = match visual {
+        TrayVisualState::Starting => Color::rgb(130, 140, 155),
+        TrayVisualState::RunningIdle => Color::rgb(46, 175, 120),
+        TrayVisualState::RunningConnected => Color::rgb(37, 132, 245),
+        TrayVisualState::WaitingApproval => Color::rgb(240, 150, 20),
+        TrayVisualState::Stopped => Color::rgb(142, 142, 147),
+        TrayVisualState::Error => Color::rgb(235, 68, 68),
+    };
+    BrushStyle::Value(Brush::Solid(color))
+}
+
+fn plugin_dot_brush(state: &str) -> BrushStyle {
+    let color = match state {
+        "running" => Color::rgb(37, 132, 245),
+        "ready" => Color::rgb(46, 175, 120),
+        "stopped" => Color::rgb(142, 142, 147),
+        "broken" => Color::rgb(235, 68, 68),
+        _ => Color::rgb(142, 142, 147),
+    };
+    BrushStyle::Value(Brush::Solid(color))
+}
+
+fn plugin_state_label(state: &str) -> &'static str {
+    match state {
+        "running" => "稼働中",
+        "ready" => "待機中",
+        "stopped" => "停止中",
+        "broken" => "エラー",
+        _ => "不明",
+    }
+}
+
+fn format_plugin_title(name: &str, version: &str) -> String {
+    if version.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {version}")
+    }
+}
+
+fn format_plugin_detail(state: &str, reason: &str) -> String {
+    let label = plugin_state_label(state);
+    if reason.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} — {reason}")
+    }
+}
+
+fn format_home_display(home: &std::path::Path) -> String {
+    match std::env::home_dir().and_then(|h| home.strip_prefix(h).ok().map(|p| p.to_path_buf())) {
+        Some(p) if cfg!(windows) => format!("%USERPROFILE%\\{}", p.display()),
+        Some(p) => format!("~/{}", p.display()),
+        None => home.display().to_string(),
+    }
+}
+
+fn parse_port_input(raw: &str) -> Result<u16, &'static str> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err("ポート番号は 1〜65535 で入力してください"),
+    }
+}
+
+fn format_connections(connections: &[String]) -> String {
+    if connections.is_empty() {
+        return "接続中のサイト: なし".to_string();
+    }
+    let mut unique: Vec<&str> = Vec::new();
+    for origin in connections {
+        if !unique.contains(&origin.as_str()) {
+            unique.push(origin.as_str());
+        }
+    }
+    format!("接続中: {}件 ({})", connections.len(), unique.join(", "))
+}
+
+#[elwindui::viewmodel]
+mod plugin_item_view_model {
+    use super::{BrushStyle, Command, plugin_dot_brush, send_command};
+
+    struct PluginItemViewModel {
+        #[observable(default = String::new())]
+        plugin_id: String,
+
+        #[observable(default = String::new())]
+        title: String,
+
+        #[observable(default = String::new())]
+        detail: String,
+
+        #[observable(default = plugin_dot_brush("ready"))]
+        dot_brush: BrushStyle,
+
+        #[observable(default = false)]
+        can_restart: bool,
+    }
+
+    impl PluginItemViewModel {
+        fn restart(&self) {
+            if !plugin_id.is_empty() {
+                send_command(Command::RestartPlugin(plugin_id.clone()));
+            }
+        }
+    }
+}
+
+#[elwindui::viewmodel]
+mod site_item_view_model {
+    use super::{Command, send_command};
+
+    struct SiteItemViewModel {
+        #[observable(default = String::new())]
+        origin: String,
+    }
+
+    impl SiteItemViewModel {
+        fn revoke(&self) {
+            if !origin.is_empty() {
+                send_command(Command::RevokeSite(origin.clone()));
+            }
+        }
+    }
+}
+
+#[elwindui::viewmodel]
+mod tray_view_model {
+    use super::{
+        Brush, BrushStyle, Color, Command, IconSource, PluginItemViewModel, ServerPhase,
+        SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, current_home,
+        current_options, format_connections, format_home_display, format_plugin_detail,
+        format_plugin_title, icon, parse_port_input, plugin_dot_brush, request_quit, send_command,
+        status_dot_brush, system, update_runtime_home, with_switch_sync_guard,
+    };
+
+    struct TrayViewModel {
+        #[observable(default = Some(icon::tray_icon(TrayVisualState::Starting)))]
+        tray_icon: Option<IconSource>,
+
+        #[observable(default = status_dot_brush(TrayVisualState::Starting))]
+        status_dot: BrushStyle,
+
+        #[observable(default = String::from("SoraotoSoundServer — 起動中"))]
+        tooltip_text: String,
+
+        #[observable(default = String::from("起動中..."))]
+        status_badge: String,
+
+        #[observable(default = String::from("起動中..."))]
+        status_line: String,
+
+        #[observable(default = String::from("ws://127.0.0.1:47810/v1"))]
+        endpoint_text: String,
+
+        #[observable(default = String::from("接続中のサイト: なし"))]
+        connection_line: String,
+
+        #[observable(default = false)]
+        is_running: bool,
+
+        #[observable(default = false)]
+        server_switch_on: bool,
+
+        #[observable(default = false)]
+        has_error: bool,
+
+        #[observable(default = String::new())]
+        error_text: String,
+
+        #[observable(default = false)]
+        has_waiting: bool,
+
+        #[observable(default = String::new())]
+        waiting_origin: String,
+
+        #[observable(default = String::new())]
+        waiting_code: String,
+
+        #[observable(default = String::new())]
+        waiting_url: String,
+
+        #[observable(default = Vec::new())]
+        plugins: Vec<PluginItemViewModel>,
+
+        #[observable(default = false)]
+        has_plugins: bool,
+
+        #[observable(default = Vec::new())]
+        sites: Vec<SiteItemViewModel>,
+
+        #[observable(default = false)]
+        has_sites: bool,
+
+        #[observable(default = 0usize)]
+        selected_tab: usize,
+
+        #[observable(default = server::config::PORT.to_string())]
+        port_input: String,
+
+        #[observable(default = 0u16)]
+        synced_port: u16,
+
+        #[observable(default = String::from("~/.soraoto_sound_server"))]
+        home_display: String,
+
+        #[observable(default = system::is_login_item_enabled())]
+        login_item_enabled: bool,
+
+        #[observable(default = String::from("右クリックでメニュー表示"))]
+        footer_message: String,
+
+        #[computed(expr = if is_running {
+            String::from("サーバーを停止")
+        } else {
+            String::from("サーバーを開始")
+        })]
+        start_stop_label: String,
+
+        #[computed(expr = if login_item_enabled {
+            String::from("✓ ログイン時に起動")
+        } else {
+            String::from("ログイン時に起動")
+        })]
+        login_item_label: String,
+
+        #[computed(expr = format!("v{}", server::VERSION))]
+        version_label: String,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(128, 128, 128, 48))))]
+        divider_brush: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(128, 128, 128, 20))))]
+        surface_fill: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(128, 128, 128, 56))))]
+        surface_border: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(245, 158, 11, 32))))]
+        waiting_bg: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(245, 158, 11, 140))))]
+        waiting_border: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgb(217, 119, 6))))]
+        waiting_accent: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgb(220, 38, 38))))]
+        error_brush: BrushStyle,
+    }
+
+    impl TrayViewModel {
+        fn apply_snapshot(&self, snap: UiSnapshot) {
+            update_runtime_home(&snap.home);
+            home_display = format_home_display(&snap.home);
+            if let Some(port) = snap.port
+                && port != synced_port
+            {
+                synced_port = port;
+                port_input = port.to_string();
+            }
+
+            let (visual, running, badge, status, endpoint, err_flag, err_msg, tooltip) = match &snap.phase {
+                ServerPhase::Starting => (
+                    TrayVisualState::Starting,
+                    false,
+                    "起動中...".to_string(),
+                    "起動中...".to_string(),
+                    "接続準備中...".to_string(),
+                    false,
+                    String::new(),
+                    "SoraotoSoundServer — 起動中".to_string(),
+                ),
+                ServerPhase::Running => {
+                    let port = snap.port.unwrap_or(server::config::PORT);
+                    let ws_url = format!("ws://127.0.0.1:{port}/v1");
+                    let visual = if snap.waiting.is_some() {
+                        TrayVisualState::WaitingApproval
+                    } else if !snap.connections.is_empty() {
+                        TrayVisualState::RunningConnected
+                    } else {
+                        TrayVisualState::RunningIdle
+                    };
+                    let badge = if snap.waiting.is_some() {
+                        "許可待ち".to_string()
+                    } else if !snap.connections.is_empty() {
+                        "接続中".to_string()
+                    } else {
+                        "稼働中".to_string()
+                    };
+                    let tip = if let Some(w) = &snap.waiting {
+                        format!("SoraotoSoundServer (:{port}) — 許可待ち: {} ({})", w.origin, w.code)
+                    } else if !snap.connections.is_empty() {
+                        format!("SoraotoSoundServer (:{port}) — 接続中 {}件", snap.connections.len())
+                    } else {
+                        format!("SoraotoSoundServer ({ws_url})")
+                    };
+                    (
+                        visual,
+                        true,
+                        badge,
+                        format!("● 稼働中: {ws_url}"),
+                        ws_url,
+                        false,
+                        String::new(),
+                        tip,
+                    )
+                }
+                ServerPhase::Stopped => (
+                    TrayVisualState::Stopped,
+                    false,
+                    "停止中".to_string(),
+                    "○ 停止中".to_string(),
+                    "サーバーは停止しています".to_string(),
+                    false,
+                    String::new(),
+                    "SoraotoSoundServer — 停止中".to_string(),
+                ),
+                ServerPhase::Error(msg) => (
+                    TrayVisualState::Error,
+                    false,
+                    "起動エラー".to_string(),
+                    "× 起動エラー".to_string(),
+                    "待ち受けに失敗しました".to_string(),
+                    true,
+                    msg.clone(),
+                    format!("SoraotoSoundServer — エラー: {msg}"),
+                ),
+            };
+
+            tray_icon = Some(icon::tray_icon(visual));
+            status_dot = status_dot_brush(visual);
+            tooltip_text = tooltip;
+            status_badge = badge;
+            status_line = status;
+            endpoint_text = endpoint;
+            connection_line = format_connections(&snap.connections);
+            is_running = running;
+            with_switch_sync_guard(|| {
+                server_switch_on = running;
+            });
+            has_error = err_flag;
+            error_text = err_msg;
+
+            if let Some(w) = snap.waiting {
+                has_waiting = true;
+                waiting_origin = w.origin;
+                waiting_code = w.code;
+                waiting_url = w.url;
+            } else {
+                has_waiting = false;
+                waiting_origin = String::new();
+                waiting_code = String::new();
+                waiting_url = snap.port.map(|p| format!("http://127.0.0.1:{p}/allow")).unwrap_or_default();
+            }
+
+            // Reconcile plugins in place (preserves Rc identity and avoids clearing a cloned Vec).
+            let existing_plugins = plugins.clone();
+            for (i, p) in snap.plugins.iter().enumerate() {
+                let item = if i < existing_plugins.len() {
+                    existing_plugins[i].clone()
+                } else {
+                    let created = PluginItemViewModel::new();
+                    plugins.push(created.clone());
+                    created
+                };
+                item.set_plugin_id(p.id.clone().unwrap_or_default());
+                item.set_title(format_plugin_title(&p.name, &p.version));
+                item.set_detail(format_plugin_detail(&p.state, &p.reason));
+                item.set_dot_brush(plugin_dot_brush(&p.state));
+                item.set_can_restart(p.id.is_some());
+            }
+            while plugins.len() > snap.plugins.len() {
+                let last = plugins.len() - 1;
+                plugins.remove(last);
+            }
+            has_plugins = !plugins.is_empty();
+
+            // Reconcile allowed sites in place.
+            let existing_sites = sites.clone();
+            for (i, s) in snap.sites.iter().enumerate() {
+                let item = if i < existing_sites.len() {
+                    existing_sites[i].clone()
+                } else {
+                    let created = SiteItemViewModel::new();
+                    sites.push(created.clone());
+                    created
+                };
+                item.set_origin(s.origin.clone());
+            }
+            while sites.len() > snap.sites.len() {
+                let last = sites.len() - 1;
+                sites.remove(last);
+            }
+            has_sites = !sites.is_empty();
+        }
+
+        fn apply_server_switch(&self) {
+            let want_running = server_switch_on;
+            if want_running == is_running {
+                return;
+            }
+            if want_running {
+                send_command(Command::Start);
+                footer_message = "サーバーを開始しています...".to_string();
+            } else {
+                send_command(Command::Stop);
+                footer_message = "サーバーを停止しました".to_string();
+            }
+        }
+
+        fn toggle_running(&self) {
+            if is_running {
+                send_command(Command::Stop);
+                footer_message = "サーバーを停止しました".to_string();
+            } else {
+                send_command(Command::Start);
+                footer_message = "サーバーを開始しています...".to_string();
+            }
+        }
+
+        fn restart_server(&self) {
+            send_command(Command::Restart);
+            footer_message = "サーバーを再起動しています...".to_string();
+        }
+
+        fn copy_endpoint(&self) {
+            if !is_running {
+                footer_message = "サーバーが稼働していません".to_string();
+                return;
+            }
+            let current = endpoint_text.clone();
+            match system::copy_to_clipboard(&current) {
+                Ok(()) => {
+                    footer_message = format!("コピーしました: {}", current);
+                }
+                Err(e) => {
+                    footer_message = format!("コピー失敗: {}", e);
+                }
+            }
+        }
+
+        fn allow_waiting(&self) {
+            close_approval_window(false);
+            send_command(Command::AnswerWaiting(true));
+            footer_message = "サイトを許可しました".to_string();
+        }
+
+        fn refuse_waiting(&self) {
+            close_approval_window(false);
+            send_command(Command::AnswerWaiting(false));
+            footer_message = "サイトを断りました".to_string();
+        }
+
+        fn open_allow_page(&self) {
+            let url = waiting_url.clone();
+            if url.is_empty() {
+                footer_message = "サーバーが稼働していません".to_string();
+                return;
+            }
+            if let Err(e) = system::open_url(&url) {
+                footer_message = format!("ブラウザを開けませんでした: {}", e);
+            }
+        }
+
+        fn rescan_plugins(&self) {
+            send_command(Command::Rescan);
+            footer_message = "プラグインを再スキャンしました".to_string();
+        }
+
+        fn open_data_folder(&self) {
+            let home = current_home();
+            if let Err(e) = system::open_path(&home) {
+                footer_message = format!("フォルダを開けませんでした: {}", e);
+            }
+        }
+
+        fn open_config_file(&self) {
+            let config = current_home().join("config.yaml");
+            if let Err(e) = system::open_path(&config) {
+                footer_message = format!("設定ファイルを開けませんでした: {}", e);
+            }
+        }
+
+        fn apply_port(&self) {
+            let port = match parse_port_input(&port_input) {
+                Ok(port) => port,
+                Err(msg) => {
+                    footer_message = msg.to_string();
+                    return;
+                }
+            };
+            port_input = port.to_string();
+            if is_running && synced_port == port {
+                footer_message = format!("ポート {} はすでに適用されています", port);
+                return;
+            }
+            send_command(Command::ChangePort(port));
+            footer_message = if is_running {
+                format!("ポートを {} に変更して再起動しています...", port)
+            } else {
+                format!("ポートを {} に変更しました", port)
+            };
+        }
+
+        fn apply_login_item_switch(&self) {
+            let want_enabled = login_item_enabled;
+            let options = current_options();
+            match system::set_login_item_enabled(want_enabled, &options) {
+                Ok(()) => {
+                    footer_message = if want_enabled {
+                        "ログイン時の自動起動を有効にしました".to_string()
+                    } else {
+                        "ログイン時の自動起動を無効にしました".to_string()
+                    };
+                }
+                Err(e) => {
+                    with_switch_sync_guard(|| {
+                        login_item_enabled = !want_enabled;
+                    });
+                    footer_message = format!("自動起動の設定に失敗: {}", e);
+                }
+            }
+        }
+
+        fn toggle_login_item(&self) {
+            let next = !login_item_enabled;
+            let options = current_options();
+            match system::set_login_item_enabled(next, &options) {
+                Ok(()) => {
+                    with_switch_sync_guard(|| {
+                        login_item_enabled = next;
+                    });
+                    footer_message = if next {
+                        "ログイン時の自動起動を有効にしました".to_string()
+                    } else {
+                        "ログイン時の自動起動を無効にしました".to_string()
+                    };
+                }
+                Err(e) => {
+                    footer_message = format!("自動起動の設定に失敗: {}", e);
+                }
+            }
+        }
+
+        fn quit(&self) {
+            request_quit();
+        }
+    }
+}
+
+fn close_approval_window(refuse_if_open: bool) {
+    let existing = RUNTIME.with(|rt| {
+        rt.borrow_mut()
+            .as_mut()
+            .and_then(|r| r.approval_window.take())
+    });
+    if let Some((_, window)) = existing {
+        if refuse_if_open {
+            send_command(Command::AnswerWaiting(false));
+        }
+        window.close();
+        elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
+    }
+}
+
+fn request_quit() {
+    close_approval_window(true);
+    let tx = RUNTIME.with(|rt| {
+        let mut guard = rt.borrow_mut();
+        let Some(rt) = guard.as_mut() else {
+            return None;
+        };
+        if rt.quitting {
+            return None;
+        }
+        rt.quitting = true;
+        Some(rt.commands.clone())
+    });
+
+    let Some(tx) = tx else {
+        elwindui::application::exit();
+        return;
+    };
+
+    let (done_tx, done_rx) = oneshot::channel();
+    if tx.send(Command::Shutdown(done_tx)).is_err() {
+        elwindui::application::exit();
+        return;
+    }
+
+    elwindui::core::task::spawn_local(async move {
+        let _ = done_rx.await;
+        elwindui::application::exit();
+    });
+}
+
+#[elwindui::component(inherits Grid)]
+struct PluginRow {
+    #[bindable]
+    item: Rc<PluginItemViewModel>,
+
+    body: view! {
+        columns: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
+        column_spacing: 8.0
+
+        Ellipse {
+            Grid::column: 0
+            width: 8.0
+            height: 8.0
+            vertical_alignment: VerticalAlignment::Center
+            fill: item.dot_brush
+        }
+
+        VerticalLayout {
+            Grid::column: 1
+            spacing: 2.0
+            vertical_alignment: VerticalAlignment::Center
+
+            TextBlock {
+                text: item.title
+                font_size: 13.0
+                font_weight: FontWeight::MEDIUM
+                text_wrapping: TextWrapping::Wrap
+            }
+            TextBlock {
+                text: item.detail
+                font_size: 11.0
+                opacity: 0.65
+                text_wrapping: TextWrapping::Wrap
+            }
+        }
+
+        if item.can_restart {
+            Button {
+                Grid::column: 2
+                vertical_alignment: VerticalAlignment::Center
+                text: "再起動"
+                on_click: item.restart
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl PluginRow {}
+
+#[elwindui::component(inherits Grid)]
+struct SiteRow {
+    #[bindable]
+    item: Rc<SiteItemViewModel>,
+
+    body: view! {
+        columns: vec![GridLength::Star(1.0), GridLength::Auto]
+        column_spacing: 8.0
+
+        TextBlock {
+            Grid::column: 0
+            vertical_alignment: VerticalAlignment::Center
+            text: item.origin
+            font_size: 12.0
+            text_wrapping: TextWrapping::Wrap
+        }
+
+        Button {
+            Grid::column: 1
+            vertical_alignment: VerticalAlignment::Center
+            text: "取り消し"
+            role: elwindui::core::ui::ButtonRole::Destructive
+            on_click: item.revoke
+        }
+    },
+}
+
+#[elwindui::component]
+impl SiteRow {}
+
+fn on_approval_window_unmount() {
+    let was_still_pending = RUNTIME.with(|rt| {
+        let mut guard = rt.borrow_mut();
+        guard.as_mut().and_then(|r| r.approval_window.take()).is_some()
+    });
+    if was_still_pending {
+        send_command(Command::AnswerWaiting(false));
+    }
+    elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
+}
+
+#[elwindui::component(inherits Window)]
+struct ApprovalWindow {
+    #[bindable]
+    vm: Rc<TrayViewModel>,
+
+    body: view! {
+        on_unmount: { on_approval_window_unmount(); }
+
+        title: "SoraotoSoundServer — 接続の許可"
+        always_on_top: true
+        width: 440.0
+        height: 296.0
+        content: Grid {
+            margin: 18.0
+            rows: vec![
+                GridLength::Auto,
+                GridLength::Star(1.0),
+                GridLength::Auto,
+                GridLength::Auto,
+            ]
+            columns: vec![GridLength::Star(1.0)]
+            row_spacing: 12.0
+
+            TextBlock {
+                Grid::row: 0
+                text: "このサイトを許可しますか？"
+                font_size: 16.0
+                font_weight: FontWeight::BOLD
+            }
+
+            Grid {
+                Grid::row: 1
+                columns: vec![GridLength::Star(1.0)]
+                rows: vec![GridLength::Auto]
+                vertical_alignment: VerticalAlignment::Top
+
+                Rectangle {
+                    fill: vm.surface_fill
+                    stroke: vm.surface_border
+                    stroke_width: 1.0
+                    corner_radius: 8.0
+                }
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 6.0
+
+                    TextBlock {
+                        text: vm.waiting_origin
+                        font_size: 13.0
+                        font_weight: FontWeight::SEMI_BOLD
+                        text_wrapping: TextWrapping::Wrap
+                    }
+                    TextBlock {
+                        text: "このPCの音源を使おうとしています。Web Player に同じ番号が出ていることを確認してください。"
+                        font_size: 11.5
+                        opacity: 0.75
+                        text_wrapping: TextWrapping::Wrap
+                    }
+                }
+            }
+
+            Grid {
+                Grid::row: 2
+                columns: vec![GridLength::Star(1.0)]
+
+                Rectangle {
+                    fill: vm.waiting_bg
+                    stroke: vm.waiting_border
+                    stroke_width: 1.0
+                    corner_radius: 8.0
+                }
+                HorizontalLayout {
+                    margin: 10.0
+                    spacing: 10.0
+                    horizontal_alignment: HorizontalAlignment::Center
+
+                    TextBlock {
+                        vertical_alignment: VerticalAlignment::Center
+                        text: "確認コード"
+                        font_size: 12.0
+                        font_weight: FontWeight::SEMI_BOLD
+                        foreground: vm.waiting_accent
+                    }
+                    TextBlock {
+                        vertical_alignment: VerticalAlignment::Center
+                        text: vm.waiting_code
+                        font_size: 26.0
+                        font_weight: FontWeight::BOLD
+                    }
+                }
+            }
+
+            Grid {
+                Grid::row: 3
+                columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]
+                column_spacing: 8.0
+
+                Button {
+                    Grid::column: 1
+                    text: "断る"
+                    role: elwindui::core::ui::ButtonRole::Destructive
+                    on_click: vm.refuse_waiting
+                }
+                Button {
+                    Grid::column: 2
+                    text: "許可する"
+                    role: elwindui::core::ui::ButtonRole::Primary
+                    on_click: vm.allow_waiting
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl ApprovalWindow {}
+
+fn sync_approval_window(vm: &Rc<TrayViewModel>, waiting: Option<&server::WaitingInfo>) {
+    match waiting {
+        Some(w) => {
+            let key = format!("{}|{}", w.origin, w.code);
+            let existing_window = RUNTIME.with(|rt| {
+                rt.borrow()
+                    .as_ref()
+                    .and_then(|r| r.approval_window.as_ref())
+                    .and_then(|(k, win)| (k == &key).then(|| win.clone()))
+            });
+            if let Some(win) = existing_window {
+                system::activate_app();
+                win.base.activate();
+                return;
+            }
+            close_approval_window(false);
+            let window = elwindui::new!(ApprovalWindow(vm: vm.clone()));
+            RUNTIME.with(|rt| {
+                if let Some(rt) = rt.borrow_mut().as_mut() {
+                    rt.approval_window = Some((key, window.clone()));
+                }
+            });
+            window.show();
+            system::activate_app();
+            window.base.activate();
+        }
+        None => {
+            close_approval_window(false);
+        }
+    }
+}
+
+#[elwindui::component(inherits Grid)]
+struct TrayPopupView {
+    #[bindable]
+    vm: Rc<TrayViewModel>,
+
+    body: view! {
+        min_width: 380.0
+        max_width: 420.0
+        min_height: 380.0
+        rows: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
+        columns: vec![GridLength::Star(1.0)]
+
+        // Row 0: Header + top divider
+        VerticalLayout {
+            Grid::row: 0
+
+            Grid {
+                margin: 14.0
+                columns: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
+                column_spacing: 10.0
+
+                Ellipse {
+                    Grid::column: 0
+                    width: 10.0
+                    height: 10.0
+                    vertical_alignment: VerticalAlignment::Center
+                    fill: vm.status_dot
+                }
+
+                VerticalLayout {
+                    Grid::column: 1
+                    spacing: 1.0
+                    vertical_alignment: VerticalAlignment::Center
+
+                    TextBlock {
+                        text: "SoraotoSoundServer"
+                        font_size: 14.5
+                        font_weight: FontWeight::BOLD
+                    }
+                    HorizontalLayout {
+                        spacing: 6.0
+                        TextBlock {
+                            text: vm.status_badge
+                            font_size: 11.5
+                            font_weight: FontWeight::SEMI_BOLD
+                        }
+                        TextBlock {
+                            text: vm.version_label
+                            font_size: 11.5
+                            opacity: 0.65
+                        }
+                    }
+                }
+
+                ToggleSwitch {
+                    Grid::column: 2
+                    is_on <=> vm.server_switch_on
+                    vertical_alignment: VerticalAlignment::Center
+                }
+            }
+
+            Rectangle {
+                height: 1.0
+                fill: vm.divider_brush
+            }
+        }
+
+        // Row 1: CustomTabView stretches to fill remaining height so Footer never shifts across tabs
+        elwindui_custom_controls::CustomTabView {
+            Grid::row: 1
+            margin: 8.0
+            tab_width_mode: elwindui_custom_controls::TabWidthMode::SizeToContent
+            show_add_button: false
+            selected_index <=> vm.selected_tab
+
+            elwindui_custom_controls::CustomTabViewItem {
+                header: "コントロール"
+                closable: false
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 10.0
+
+                    if vm.has_waiting {
+                        Grid {
+                            columns: vec![GridLength::Star(1.0)]
+
+                            Rectangle {
+                                fill: vm.waiting_bg
+                                stroke: vm.waiting_border
+                                stroke_width: 1.0
+                                corner_radius: 8.0
+                            }
+                            VerticalLayout {
+                                margin: 10.0
+                                spacing: 6.0
+
+                                TextBlock {
+                                    text: "サイトの許可待ち"
+                                    font_size: 11.5
+                                    font_weight: FontWeight::SEMI_BOLD
+                                    foreground: vm.waiting_accent
+                                }
+                                TextBlock {
+                                    text: vm.waiting_origin
+                                    font_size: 12.0
+                                    font_weight: FontWeight::MEDIUM
+                                    text_wrapping: TextWrapping::Wrap
+                                }
+                                Grid {
+                                    columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]
+                                    column_spacing: 6.0
+
+                                    TextBlock {
+                                        Grid::column: 0
+                                        vertical_alignment: VerticalAlignment::Center
+                                        text: vm.waiting_code
+                                        font_size: 18.0
+                                        font_weight: FontWeight::BOLD
+                                    }
+                                    Button {
+                                        Grid::column: 1
+                                        vertical_alignment: VerticalAlignment::Center
+                                        text: "断る"
+                                        role: elwindui::core::ui::ButtonRole::Destructive
+                                        on_click: vm.refuse_waiting
+                                    }
+                                    Button {
+                                        Grid::column: 2
+                                        vertical_alignment: VerticalAlignment::Center
+                                        text: "許可する"
+                                        role: elwindui::core::ui::ButtonRole::Primary
+                                        on_click: vm.allow_waiting
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Connection & endpoint section
+                    VerticalLayout {
+                        spacing: 8.0
+
+                        VerticalLayout {
+                            spacing: 2.0
+                            TextBlock {
+                                text: vm.endpoint_text
+                                font_size: 13.0
+                                font_weight: FontWeight::SEMI_BOLD
+                                text_wrapping: TextWrapping::Wrap
+                            }
+                            TextBlock {
+                                text: vm.connection_line
+                                font_size: 11.5
+                                opacity: 0.65
+                                text_wrapping: TextWrapping::Wrap
+                            }
+                        }
+
+                        if vm.has_error {
+                            TextBlock {
+                                text: vm.error_text
+                                font_size: 11.5
+                                foreground: vm.error_brush
+                                text_wrapping: TextWrapping::Wrap
+                            }
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Star(1.0)]
+                            column_spacing: 8.0
+
+                            Button {
+                                Grid::column: 0
+                                horizontal_alignment: HorizontalAlignment::Stretch
+                                text: "アドレスをコピー"
+                                on_click: vm.copy_endpoint
+                            }
+                            Button {
+                                Grid::column: 1
+                                horizontal_alignment: HorizontalAlignment::Stretch
+                                text: "サーバーを再起動"
+                                on_click: vm.restart_server
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    // Plugins section
+                    VerticalLayout {
+                        spacing: 8.0
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "音源プラグイン"
+                                font_size: 11.5
+                                font_weight: FontWeight::SEMI_BOLD
+                                opacity: 0.65
+                            }
+                            Button {
+                                Grid::column: 1
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "再スキャン"
+                                on_click: vm.rescan_plugins
+                            }
+                        }
+
+                        if vm.has_plugins {
+                            VerticalLayout {
+                                spacing: 8.0
+                                for plugin in vm.plugins {
+                                    PluginRow {
+                                        item: plugin
+                                    }
+                                }
+                            }
+                        } else {
+                            TextBlock {
+                                text: "プラグインが見つかりません"
+                                font_size: 12.0
+                                opacity: 0.65
+                            }
+                        }
+                    }
+                }
+            }
+
+            elwindui_custom_controls::CustomTabViewItem {
+                header: "許可リスト"
+                closable: false
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 8.0
+
+                    TextBlock {
+                        text: "許可済みサイト"
+                        font_size: 11.5
+                        font_weight: FontWeight::SEMI_BOLD
+                        opacity: 0.65
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    if vm.has_sites {
+                        VerticalLayout {
+                            spacing: 6.0
+                            for site in vm.sites {
+                                SiteRow {
+                                    item: site
+                                }
+                            }
+                        }
+                    } else {
+                        TextBlock {
+                            text: "許可済みのサイトはありません。Web Player から接続すると許可ポップアップが表示されます。"
+                            font_size: 12.0
+                            opacity: 0.65
+                            text_wrapping: TextWrapping::Wrap
+                        }
+                    }
+                }
+            }
+
+            elwindui_custom_controls::CustomTabViewItem {
+                header: "設定"
+                closable: false
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 10.0
+
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Fixed(88.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "ポート番号"
+                            font_size: 12.5
+                        }
+                        TextBox {
+                            text <=> vm.port_input
+                            Grid::column: 1
+                            vertical_alignment: VerticalAlignment::Center
+                            placeholder: "47810"
+                            max_length: Some(5)
+                        }
+                        Button {
+                            Grid::column: 2
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "適用"
+                            on_click: vm.apply_port
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "ログイン時に起動"
+                            font_size: 12.5
+                        }
+                        ToggleSwitch {
+                            Grid::column: 1
+                            is_on <=> vm.login_item_enabled
+                            vertical_alignment: VerticalAlignment::Center
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    VerticalLayout {
+                        spacing: 2.0
+                        TextBlock {
+                            text: "保存先フォルダ"
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+                        TextBlock {
+                            text: vm.home_display
+                            font_size: 12.0
+                            text_wrapping: TextWrapping::Wrap
+                        }
+                    }
+
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Star(1.0)]
+                        column_spacing: 8.0
+
+                        Button {
+                            Grid::column: 0
+                            horizontal_alignment: HorizontalAlignment::Stretch
+                            text: "データフォルダ"
+                            on_click: vm.open_data_folder
+                        }
+                        Button {
+                            Grid::column: 1
+                            horizontal_alignment: HorizontalAlignment::Stretch
+                            text: "config.yaml"
+                            on_click: vm.open_config_file
+                        }
+                    }
+                }
+            }
+        }
+
+        // Row 2: Bottom divider + Footer pinned to the bottom edge
+        VerticalLayout {
+            Grid::row: 2
+
+            Rectangle {
+                height: 1.0
+                fill: vm.divider_brush
+            }
+
+            Grid {
+                margin: 12.0
+                columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                column_spacing: 8.0
+
+                TextBlock {
+                    Grid::column: 0
+                    vertical_alignment: VerticalAlignment::Center
+                    text: vm.footer_message
+                    font_size: 11.5
+                    opacity: 0.7
+                    text_wrapping: TextWrapping::NoWrap
+                }
+                Button {
+                    Grid::column: 1
+                    vertical_alignment: VerticalAlignment::Center
+                    text: "終了"
+                    role: elwindui::core::ui::ButtonRole::Destructive
+                    on_click: vm.quit
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl TrayPopupView {}
+
+#[elwindui::component(inherits TrayIcon)]
+struct SoundServerTray {
+    #[bindable]
+    vm: Rc<TrayViewModel>,
+
+    body: view! {
+        icon: vm.tray_icon
+        tooltip: vm.tooltip_text
+        menu_presentation: elwindui::core::ui::popup::ContextMenuPresentation::Native
+
+        menu: Menu {
+            MenuItem {
+                text: vm.status_line
+                enabled: false
+            }
+            MenuItem {
+                text: vm.start_stop_label
+                on_select: vm.toggle_running
+            }
+            MenuItem {
+                text: "サーバーを再起動"
+                icon: Some(IconSource::System(SystemIcon::Refresh))
+                on_select: vm.restart_server
+            }
+            MenuItem {
+                text: "アドレスをコピー"
+                icon: Some(IconSource::System(SystemIcon::Copy))
+                enabled: vm.is_running
+                on_select: vm.copy_endpoint
+            }
+            MenuItem {
+                text: "許可画面を開く"
+                enabled: vm.is_running
+                on_select: vm.open_allow_page
+            }
+            MenuItem {
+                text: "プラグインを再スキャン"
+                icon: Some(IconSource::System(SystemIcon::Search))
+                enabled: vm.is_running
+                on_select: vm.rescan_plugins
+            }
+            MenuItem {
+                text: "データフォルダを開く"
+                icon: Some(IconSource::System(SystemIcon::Settings))
+                on_select: vm.open_data_folder
+            }
+            MenuItem {
+                text: "設定ファイルを開く"
+                icon: Some(IconSource::System(SystemIcon::Edit))
+                on_select: vm.open_config_file
+            }
+            MenuItem {
+                text: vm.login_item_label
+                on_select: vm.toggle_login_item
+            }
+            MenuItem {
+                text: "終了"
+                icon: Some(IconSource::System(SystemIcon::Delete))
+                on_select: vm.quit
+            }
+        }
+
+        popup: view! {
+            TrayPopupView {
+                vm: vm
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl SoundServerTray {}
+
+#[elwindui::main]
+fn main() {
+    let options = match Options::parse_args(std::env::args().skip(1), true) {
+        Ok(options) => options,
+        Err(usage) => {
+            eprintln!("{usage}");
+            std::process::exit(1);
+        }
+    };
+
+    // Hide from the macOS Dock / app switcher so the app lives purely in the task tray.
+    elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
+
+    let initial_home = options
+        .resolve_home()
+        .unwrap_or_else(|_| PathBuf::from("~/.soraoto_sound_server"));
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
+
+    let vm = TrayViewModel::new();
+    let vm_for_switches = vm.clone();
+    let switch_sub = vm.subscribe_property_changed(move |prop| {
+        if is_syncing_switches() {
+            return;
+        }
+        match prop {
+            TrayViewModelProperty::server_switch_on => vm_for_switches.apply_server_switch(),
+            TrayViewModelProperty::login_item_enabled => vm_for_switches.apply_login_item_switch(),
+            _ => {}
+        }
+    });
+
+    RUNTIME.with(|rt| {
+        *rt.borrow_mut() = Some(TrayRuntime {
+            options: options.clone(),
+            commands: cmd_tx,
+            home: initial_home,
+            quitting: false,
+            approval_window: None,
+            _subscriptions: vec![switch_sub],
+        });
+    });
+
+    let tray = elwindui::new!(SoundServerTray(vm: vm.clone()));
+    tray.show();
+
+    service::spawn_supervisor(options, cmd_rx, upd_tx);
+
+    elwindui::core::task::spawn_local(async move {
+        while let Some(snapshot) = upd_rx.recv().await {
+            let waiting = snapshot.waiting.clone();
+            vm.apply_snapshot(snapshot);
+            sync_approval_window(&vm, waiting.as_ref());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use server::{PluginInfo, SiteInfo};
+
+    #[test]
+    fn formats_plugin_and_connection_summaries() {
+        assert_eq!(format_plugin_title("VOICEVOX", "0.1.0"), "VOICEVOX 0.1.0");
+        assert_eq!(format_plugin_title("VOICEVOX", ""), "VOICEVOX");
+        assert_eq!(format_plugin_detail("ready", ""), "待機中");
+        assert_eq!(format_plugin_detail("running", ""), "稼働中");
+        assert_eq!(format_plugin_detail("broken", "missing"), "エラー — missing");
+        assert_eq!(format_connections(&[]), "接続中のサイト: なし");
+        assert_eq!(
+            format_connections(&["https://a.example".into(), "https://a.example".into(), "https://b.example".into()]),
+            "接続中: 3件 (https://a.example, https://b.example)"
+        );
+        assert_eq!(parse_port_input("47810"), Ok(47810));
+        assert_eq!(parse_port_input(" 47811 "), Ok(47811));
+        assert!(parse_port_input("0").is_err());
+        assert!(parse_port_input("70000").is_err());
+        assert!(parse_port_input("abc").is_err());
+    }
+
+    #[test]
+    fn builds_vector_icons_for_all_states() {
+        for state in [
+            TrayVisualState::Starting,
+            TrayVisualState::RunningIdle,
+            TrayVisualState::RunningConnected,
+            TrayVisualState::WaitingApproval,
+            TrayVisualState::Stopped,
+            TrayVisualState::Error,
+        ] {
+            let _ = icon::tray_icon(state);
+        }
+    }
+
+    #[test]
+    fn apply_snapshot_reconciles_plugins_and_sites_without_duplication() {
+        let vm = TrayViewModel::new();
+        let make_snap = |plugin_state: &str, site_count: usize| UiSnapshot {
+            phase: ServerPhase::Running,
+            port: Some(47810),
+            home: PathBuf::from("/tmp/soraoto-test"),
+            connections: Vec::new(),
+            waiting: None,
+            plugins: vec![PluginInfo {
+                id: Some("voicevox".into()),
+                name: "VOICEVOX".into(),
+                version: "0.1.0".into(),
+                state: plugin_state.into(),
+                reason: String::new(),
+                path: PathBuf::from("/tmp/soraoto-voicevox"),
+            }],
+            sites: (0..site_count)
+                .map(|i| SiteInfo {
+                    origin: format!("https://site{i}.example"),
+                    added: i as u64,
+                })
+                .collect(),
+        };
+
+        vm.apply_snapshot(make_snap("ready", 2));
+        assert_eq!(vm.plugins().len(), 1);
+        assert_eq!(vm.sites().len(), 2);
+        let first_ptr = Rc::as_ptr(&vm.plugins()[0]);
+
+        // Repeated rescans must never duplicate plugins or sites, and preserve Rc identity.
+        vm.apply_snapshot(make_snap("running", 1));
+        assert_eq!(vm.plugins().len(), 1);
+        assert_eq!(Rc::as_ptr(&vm.plugins()[0]), first_ptr);
+        assert_eq!(vm.plugins()[0].detail(), "稼働中");
+        assert_eq!(vm.sites().len(), 1);
+
+        vm.apply_snapshot(make_snap("ready", 0));
+        assert_eq!(vm.plugins().len(), 1);
+        assert_eq!(vm.sites().len(), 0);
+        assert!(!vm.has_sites());
+    }
+}

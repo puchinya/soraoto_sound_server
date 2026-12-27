@@ -54,6 +54,9 @@ impl Config {
     pub fn port(&self) -> u16 {
         self.all.lock().unwrap().port
     }
+    pub fn set_port(&self, port: u16) -> io::Result<()> {
+        self.change(|s| s.port = port)
+    }
     pub fn sites(&self) -> Vec<Site> {
         self.all.lock().unwrap().sites.clone()
     }
@@ -78,5 +81,28 @@ impl Config {
     }
     pub fn revoke(&self, origin: &str) -> io::Result<()> {
         self.change(|s| s.sites.retain(|s| s.origin != origin))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_port_persists_to_config_yaml_and_preserves_sites() {
+        let dir = std::env::temp_dir().join(format!("soraoto_config_test_{}", random(8)));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.yaml");
+        let cfg = Config::open(file.clone()).unwrap();
+        assert_eq!(cfg.port(), PORT);
+        cfg.allow("https://example.com").unwrap();
+        cfg.set_port(47811).unwrap();
+        assert_eq!(cfg.port(), 47811);
+
+        let reloaded = Config::open(file).unwrap();
+        assert_eq!(reloaded.port(), 47811);
+        assert_eq!(reloaded.sites().len(), 1);
+        assert_eq!(reloaded.sites()[0].origin, "https://example.com");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
