@@ -64,14 +64,34 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
-          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+          NOTARIZED=false
+          if [[ -n "$APPLE_API_KEY_P8" && -n "$APPLE_API_KEY_ID" && -n "$APPLE_API_ISSUER_ID" ]]; then
+            KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY_PATH"
+            chmod 600 "$KEY_PATH"
+            xcrun notarytool submit target/release/SoraotoSoundServer-macos.zip \
+              --key "$KEY_PATH" \
+              --key-id "$APPLE_API_KEY_ID" \
+              --issuer "$APPLE_API_ISSUER_ID" \
+              --wait
+            rm -f "$KEY_PATH"
+            NOTARIZED=true
+          elif [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
             xcrun notarytool submit target/release/SoraotoSoundServer-macos.zip \
               --apple-id "$APPLE_ID" \
               --team-id "$APPLE_TEAM_ID" \
               --password "$APPLE_APP_PASSWORD" \
               --wait
+            NOTARIZED=true
+          fi
+
+          if [[ "$NOTARIZED" == "true" ]]; then
             xcrun stapler staple "target/release/SoraotoSoundServer.app"
+            xcrun stapler validate "target/release/SoraotoSoundServer.app"
             spctl --assess --type execute --verbose=4 "target/release/SoraotoSoundServer.app"
             rm -f target/release/SoraotoSoundServer-macos.zip
             ditto -c -k --sequesterRsrc --keepParent "target/release/SoraotoSoundServer.app" target/release/SoraotoSoundServer-macos.zip
