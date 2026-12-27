@@ -14,8 +14,8 @@ use elwindui::application::ActivationPolicy;
 use elwindui::core::graphics::{Brush, Color, FontWeight, IconSource, SystemIcon, TextWrapping};
 use elwindui::core::layout::{GridLength, HorizontalAlignment, VerticalAlignment};
 use elwindui::core::reactive::Subscription;
-use elwindui::core::theme::{BrushStyle, follow_system_theme};
-use elwindui::core::ui::{TrayIconExt, WindowExt};
+use elwindui::core::theme::BrushStyle;
+use elwindui::core::ui::{TrayIconExt, WindowExt, WindowLifecycleHost};
 use icon::TrayVisualState;
 use server::Options;
 use service::{Command, ServerPhase, UiSnapshot};
@@ -23,42 +23,6 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use tokio::sync::{mpsc, oneshot};
-
-#[elwindui::theme]
-struct LightTheme {
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(37, 99, 235))))]
-    primary: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(255, 255, 255))))]
-    secondary: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(100, 112, 132))))]
-    tertiary: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(24, 28, 36))))]
-    foreground: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(244, 246, 249))))]
-    background: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(244, 246, 249))))]
-    window_background: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(224, 229, 237))))]
-    separator: BrushStyle,
-}
-
-#[elwindui::theme]
-struct DarkTheme {
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(82, 148, 255))))]
-    primary: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(42, 46, 55))))]
-    secondary: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(156, 165, 181))))]
-    tertiary: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(241, 244, 249))))]
-    foreground: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(28, 31, 38))))]
-    background: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(28, 31, 38))))]
-    window_background: BrushStyle,
-    #[theme(value = BrushStyle::Value(Brush::Solid(Color::rgb(60, 66, 78))))]
-    separator: BrushStyle,
-}
 
 struct TrayRuntime {
     options: Options,
@@ -171,6 +135,14 @@ fn format_home_display(home: &std::path::Path) -> String {
     }
 }
 
+fn parse_port_input(raw: &str) -> Result<u16, &'static str> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err("ポート番号は 1〜65535 で入力してください"),
+    }
+}
+
 fn format_connections(connections: &[String]) -> String {
     if connections.is_empty() {
         return "接続中のサイト: なし".to_string();
@@ -238,8 +210,8 @@ mod tray_view_model {
         Brush, BrushStyle, Color, Command, IconSource, PluginItemViewModel, ServerPhase,
         SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, current_home,
         current_options, format_connections, format_home_display, format_plugin_detail,
-        format_plugin_title, icon, plugin_dot_brush, request_quit, send_command, status_dot_brush,
-        system, update_runtime_home, with_switch_sync_guard,
+        format_plugin_title, icon, parse_port_input, plugin_dot_brush, request_quit, send_command,
+        status_dot_brush, system, update_runtime_home, with_switch_sync_guard,
     };
 
     struct TrayViewModel {
@@ -303,6 +275,12 @@ mod tray_view_model {
         #[observable(default = 0usize)]
         selected_tab: usize,
 
+        #[observable(default = server::config::PORT.to_string())]
+        port_input: String,
+
+        #[observable(default = 0u16)]
+        synced_port: u16,
+
         #[observable(default = String::from("~/.soraoto_sound_server"))]
         home_display: String,
 
@@ -311,9 +289,6 @@ mod tray_view_model {
 
         #[observable(default = String::from("右クリックでメニュー表示"))]
         footer_message: String,
-
-        #[observable(default = BrushStyle::Tertiary)]
-        footer_brush: BrushStyle,
 
         #[computed(expr = if is_running {
             String::from("サーバーを停止")
@@ -332,6 +307,15 @@ mod tray_view_model {
         #[computed(expr = format!("v{}", server::VERSION))]
         version_label: String,
 
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(128, 128, 128, 48))))]
+        divider_brush: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(128, 128, 128, 20))))]
+        surface_fill: BrushStyle,
+
+        #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(128, 128, 128, 56))))]
+        surface_border: BrushStyle,
+
         #[observable(default = BrushStyle::Value(Brush::Solid(Color::rgba(245, 158, 11, 32))))]
         waiting_bg: BrushStyle,
 
@@ -349,6 +333,12 @@ mod tray_view_model {
         fn apply_snapshot(&self, snap: UiSnapshot) {
             update_runtime_home(&snap.home);
             home_display = format_home_display(&snap.home);
+            if let Some(port) = snap.port
+                && port != synced_port
+            {
+                synced_port = port;
+                port_input = port.to_string();
+            }
 
             let (visual, running, badge, status, endpoint, err_flag, err_msg, tooltip) = match &snap.phase {
                 ServerPhase::Starting => (
@@ -493,11 +483,9 @@ mod tray_view_model {
             if want_running {
                 send_command(Command::Start);
                 footer_message = "サーバーを開始しています...".to_string();
-                footer_brush = BrushStyle::Primary;
             } else {
                 send_command(Command::Stop);
                 footer_message = "サーバーを停止しました".to_string();
-                footer_brush = BrushStyle::Primary;
             }
         }
 
@@ -505,35 +493,29 @@ mod tray_view_model {
             if is_running {
                 send_command(Command::Stop);
                 footer_message = "サーバーを停止しました".to_string();
-                footer_brush = BrushStyle::Primary;
             } else {
                 send_command(Command::Start);
                 footer_message = "サーバーを開始しています...".to_string();
-                footer_brush = BrushStyle::Primary;
             }
         }
 
         fn restart_server(&self) {
             send_command(Command::Restart);
             footer_message = "サーバーを再起動しています...".to_string();
-            footer_brush = BrushStyle::Primary;
         }
 
         fn copy_endpoint(&self) {
             if !is_running {
                 footer_message = "サーバーが稼働していません".to_string();
-                footer_brush = BrushStyle::Primary;
                 return;
             }
             let current = endpoint_text.clone();
             match system::copy_to_clipboard(&current) {
                 Ok(()) => {
                     footer_message = format!("コピーしました: {}", current);
-                    footer_brush = BrushStyle::Primary;
                 }
                 Err(e) => {
                     footer_message = format!("コピー失敗: {}", e);
-                    footer_brush = BrushStyle::Primary;
                 }
             }
         }
@@ -542,40 +524,34 @@ mod tray_view_model {
             close_approval_window(false);
             send_command(Command::AnswerWaiting(true));
             footer_message = "サイトを許可しました".to_string();
-            footer_brush = BrushStyle::Primary;
         }
 
         fn refuse_waiting(&self) {
             close_approval_window(false);
             send_command(Command::AnswerWaiting(false));
             footer_message = "サイトを断りました".to_string();
-            footer_brush = BrushStyle::Primary;
         }
 
         fn open_allow_page(&self) {
             let url = waiting_url.clone();
             if url.is_empty() {
                 footer_message = "サーバーが稼働していません".to_string();
-                footer_brush = BrushStyle::Primary;
                 return;
             }
             if let Err(e) = system::open_url(&url) {
                 footer_message = format!("ブラウザを開けませんでした: {}", e);
-                footer_brush = BrushStyle::Primary;
             }
         }
 
         fn rescan_plugins(&self) {
             send_command(Command::Rescan);
             footer_message = "プラグインを再スキャンしました".to_string();
-            footer_brush = BrushStyle::Primary;
         }
 
         fn open_data_folder(&self) {
             let home = current_home();
             if let Err(e) = system::open_path(&home) {
                 footer_message = format!("フォルダを開けませんでした: {}", e);
-                footer_brush = BrushStyle::Primary;
             }
         }
 
@@ -583,8 +559,28 @@ mod tray_view_model {
             let config = current_home().join("config.yaml");
             if let Err(e) = system::open_path(&config) {
                 footer_message = format!("設定ファイルを開けませんでした: {}", e);
-                footer_brush = BrushStyle::Primary;
             }
+        }
+
+        fn apply_port(&self) {
+            let port = match parse_port_input(&port_input) {
+                Ok(port) => port,
+                Err(msg) => {
+                    footer_message = msg.to_string();
+                    return;
+                }
+            };
+            port_input = port.to_string();
+            if is_running && synced_port == port {
+                footer_message = format!("ポート {} はすでに適用されています", port);
+                return;
+            }
+            send_command(Command::ChangePort(port));
+            footer_message = if is_running {
+                format!("ポートを {} に変更して再起動しています...", port)
+            } else {
+                format!("ポートを {} に変更しました", port)
+            };
         }
 
         fn apply_login_item_switch(&self) {
@@ -597,14 +593,12 @@ mod tray_view_model {
                     } else {
                         "ログイン時の自動起動を無効にしました".to_string()
                     };
-                    footer_brush = BrushStyle::Primary;
                 }
                 Err(e) => {
                     with_switch_sync_guard(|| {
                         login_item_enabled = !want_enabled;
                     });
                     footer_message = format!("自動起動の設定に失敗: {}", e);
-                    footer_brush = BrushStyle::Primary;
                 }
             }
         }
@@ -622,11 +616,9 @@ mod tray_view_model {
                     } else {
                         "ログイン時の自動起動を無効にしました".to_string()
                     };
-                    footer_brush = BrushStyle::Primary;
                 }
                 Err(e) => {
                     footer_message = format!("自動起動の設定に失敗: {}", e);
-                    footer_brush = BrushStyle::Primary;
                 }
             }
         }
@@ -709,13 +701,12 @@ struct PluginRow {
                 text: item.title
                 font_size: 13.0
                 font_weight: FontWeight::MEDIUM
-                foreground: BrushStyle::Foreground
                 text_wrapping: TextWrapping::Wrap
             }
             TextBlock {
                 text: item.detail
                 font_size: 11.0
-                foreground: BrushStyle::Tertiary
+                opacity: 0.65
                 text_wrapping: TextWrapping::Wrap
             }
         }
@@ -748,7 +739,6 @@ struct SiteRow {
             vertical_alignment: VerticalAlignment::Center
             text: item.origin
             font_size: 12.0
-            foreground: BrushStyle::Foreground
             text_wrapping: TextWrapping::Wrap
         }
 
@@ -786,94 +776,104 @@ struct ApprovalWindow {
 
         title: "SoraotoSoundServer — 接続の許可"
         always_on_top: true
-        width: 420.0
-        height: 264.0
-        content: VerticalLayout {
-            background: BrushStyle::WindowBackground
+        width: 440.0
+        height: 296.0
+        content: Grid {
+            margin: 18.0
+            rows: vec![
+                GridLength::Auto,
+                GridLength::Star(1.0),
+                GridLength::Auto,
+                GridLength::Auto,
+            ]
+            columns: vec![GridLength::Star(1.0)]
+            row_spacing: 12.0
 
-            VerticalLayout {
-                margin: 18.0
-                spacing: 12.0
+            TextBlock {
+                Grid::row: 0
+                text: "このサイトを許可しますか？"
+                font_size: 16.0
+                font_weight: FontWeight::BOLD
+            }
 
-                TextBlock {
-                    text: "このサイトを許可しますか？"
-                    font_size: 16.0
-                    font_weight: FontWeight::BOLD
-                    foreground: BrushStyle::Foreground
+            Grid {
+                Grid::row: 1
+                columns: vec![GridLength::Star(1.0)]
+                rows: vec![GridLength::Auto]
+                vertical_alignment: VerticalAlignment::Top
+
+                Rectangle {
+                    fill: vm.surface_fill
+                    stroke: vm.surface_border
+                    stroke_width: 1.0
+                    corner_radius: 8.0
                 }
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 6.0
 
-                Grid {
-                    Rectangle {
-                        fill: BrushStyle::Secondary
-                        stroke: BrushStyle::Separator
-                        stroke_width: 1.0
-                        corner_radius: 10.0
+                    TextBlock {
+                        text: vm.waiting_origin
+                        font_size: 13.0
+                        font_weight: FontWeight::SEMI_BOLD
+                        text_wrapping: TextWrapping::Wrap
                     }
-                    VerticalLayout {
-                        margin: 12.0
-                        spacing: 6.0
-
-                        TextBlock {
-                            text: vm.waiting_origin
-                            font_size: 13.0
-                            font_weight: FontWeight::SEMI_BOLD
-                            foreground: BrushStyle::Foreground
-                            text_wrapping: TextWrapping::Wrap
-                        }
-                        TextBlock {
-                            text: "このPCの音源を使おうとしています。Web Player に同じ番号が出ていることを確認してください。"
-                            font_size: 11.5
-                            foreground: BrushStyle::Tertiary
-                            text_wrapping: TextWrapping::Wrap
-                        }
-                    }
-                }
-
-                Grid {
-                    Rectangle {
-                        fill: vm.waiting_bg
-                        stroke: vm.waiting_border
-                        stroke_width: 1.0
-                        corner_radius: 10.0
-                    }
-                    HorizontalLayout {
-                        margin: 10.0
-                        spacing: 10.0
-                        horizontal_alignment: HorizontalAlignment::Center
-
-                        TextBlock {
-                            vertical_alignment: VerticalAlignment::Center
-                            text: "確認コード"
-                            font_size: 12.0
-                            font_weight: FontWeight::SEMI_BOLD
-                            foreground: vm.waiting_accent
-                        }
-                        TextBlock {
-                            vertical_alignment: VerticalAlignment::Center
-                            text: vm.waiting_code
-                            font_size: 26.0
-                            font_weight: FontWeight::BOLD
-                            foreground: BrushStyle::Foreground
-                        }
+                    TextBlock {
+                        text: "このPCの音源を使おうとしています。Web Player に同じ番号が出ていることを確認してください。"
+                        font_size: 11.5
+                        opacity: 0.75
+                        text_wrapping: TextWrapping::Wrap
                     }
                 }
+            }
 
-                Grid {
-                    columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]
-                    column_spacing: 8.0
+            Grid {
+                Grid::row: 2
+                columns: vec![GridLength::Star(1.0)]
 
-                    Button {
-                        Grid::column: 1
-                        text: "断る"
-                        role: elwindui::core::ui::ButtonRole::Destructive
-                        on_click: vm.refuse_waiting
+                Rectangle {
+                    fill: vm.waiting_bg
+                    stroke: vm.waiting_border
+                    stroke_width: 1.0
+                    corner_radius: 8.0
+                }
+                HorizontalLayout {
+                    margin: 10.0
+                    spacing: 10.0
+                    horizontal_alignment: HorizontalAlignment::Center
+
+                    TextBlock {
+                        vertical_alignment: VerticalAlignment::Center
+                        text: "確認コード"
+                        font_size: 12.0
+                        font_weight: FontWeight::SEMI_BOLD
+                        foreground: vm.waiting_accent
                     }
-                    Button {
-                        Grid::column: 2
-                        text: "許可する"
-                        role: elwindui::core::ui::ButtonRole::Primary
-                        on_click: vm.allow_waiting
+                    TextBlock {
+                        vertical_alignment: VerticalAlignment::Center
+                        text: vm.waiting_code
+                        font_size: 26.0
+                        font_weight: FontWeight::BOLD
                     }
+                }
+            }
+
+            Grid {
+                Grid::row: 3
+                columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]
+                column_spacing: 8.0
+
+                Button {
+                    Grid::column: 1
+                    text: "断る"
+                    role: elwindui::core::ui::ButtonRole::Destructive
+                    on_click: vm.refuse_waiting
+                }
+                Button {
+                    Grid::column: 2
+                    text: "許可する"
+                    role: elwindui::core::ui::ButtonRole::Primary
+                    on_click: vm.allow_waiting
                 }
             }
         }
@@ -887,13 +887,15 @@ fn sync_approval_window(vm: &Rc<TrayViewModel>, waiting: Option<&server::Waiting
     match waiting {
         Some(w) => {
             let key = format!("{}|{}", w.origin, w.code);
-            let already_open = RUNTIME.with(|rt| {
+            let existing_window = RUNTIME.with(|rt| {
                 rt.borrow()
                     .as_ref()
                     .and_then(|r| r.approval_window.as_ref())
-                    .is_some_and(|(k, _)| k == &key)
+                    .and_then(|(k, win)| (k == &key).then(|| win.clone()))
             });
-            if already_open {
+            if let Some(win) = existing_window {
+                system::activate_app();
+                win.base.activate();
                 return;
             }
             close_approval_window(false);
@@ -904,12 +906,420 @@ fn sync_approval_window(vm: &Rc<TrayViewModel>, waiting: Option<&server::Waiting
                 }
             });
             window.show();
+            system::activate_app();
+            window.base.activate();
         }
         None => {
             close_approval_window(false);
         }
     }
 }
+
+#[elwindui::component(inherits Grid)]
+struct TrayPopupView {
+    #[bindable]
+    vm: Rc<TrayViewModel>,
+
+    body: view! {
+        min_width: 380.0
+        max_width: 420.0
+        min_height: 380.0
+        rows: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
+        columns: vec![GridLength::Star(1.0)]
+
+        // Row 0: Header + top divider
+        VerticalLayout {
+            Grid::row: 0
+
+            Grid {
+                margin: 14.0
+                columns: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
+                column_spacing: 10.0
+
+                Ellipse {
+                    Grid::column: 0
+                    width: 10.0
+                    height: 10.0
+                    vertical_alignment: VerticalAlignment::Center
+                    fill: vm.status_dot
+                }
+
+                VerticalLayout {
+                    Grid::column: 1
+                    spacing: 1.0
+                    vertical_alignment: VerticalAlignment::Center
+
+                    TextBlock {
+                        text: "SoraotoSoundServer"
+                        font_size: 14.5
+                        font_weight: FontWeight::BOLD
+                    }
+                    HorizontalLayout {
+                        spacing: 6.0
+                        TextBlock {
+                            text: vm.status_badge
+                            font_size: 11.5
+                            font_weight: FontWeight::SEMI_BOLD
+                        }
+                        TextBlock {
+                            text: vm.version_label
+                            font_size: 11.5
+                            opacity: 0.65
+                        }
+                    }
+                }
+
+                ToggleSwitch {
+                    Grid::column: 2
+                    is_on <=> vm.server_switch_on
+                    vertical_alignment: VerticalAlignment::Center
+                }
+            }
+
+            Rectangle {
+                height: 1.0
+                fill: vm.divider_brush
+            }
+        }
+
+        // Row 1: CustomTabView stretches to fill remaining height so Footer never shifts across tabs
+        elwindui_custom_controls::CustomTabView {
+            Grid::row: 1
+            margin: 8.0
+            tab_width_mode: elwindui_custom_controls::TabWidthMode::SizeToContent
+            show_add_button: false
+            selected_index <=> vm.selected_tab
+
+            elwindui_custom_controls::CustomTabViewItem {
+                header: "コントロール"
+                closable: false
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 10.0
+
+                    if vm.has_waiting {
+                        Grid {
+                            columns: vec![GridLength::Star(1.0)]
+
+                            Rectangle {
+                                fill: vm.waiting_bg
+                                stroke: vm.waiting_border
+                                stroke_width: 1.0
+                                corner_radius: 8.0
+                            }
+                            VerticalLayout {
+                                margin: 10.0
+                                spacing: 6.0
+
+                                TextBlock {
+                                    text: "サイトの許可待ち"
+                                    font_size: 11.5
+                                    font_weight: FontWeight::SEMI_BOLD
+                                    foreground: vm.waiting_accent
+                                }
+                                TextBlock {
+                                    text: vm.waiting_origin
+                                    font_size: 12.0
+                                    font_weight: FontWeight::MEDIUM
+                                    text_wrapping: TextWrapping::Wrap
+                                }
+                                Grid {
+                                    columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]
+                                    column_spacing: 6.0
+
+                                    TextBlock {
+                                        Grid::column: 0
+                                        vertical_alignment: VerticalAlignment::Center
+                                        text: vm.waiting_code
+                                        font_size: 18.0
+                                        font_weight: FontWeight::BOLD
+                                    }
+                                    Button {
+                                        Grid::column: 1
+                                        vertical_alignment: VerticalAlignment::Center
+                                        text: "断る"
+                                        role: elwindui::core::ui::ButtonRole::Destructive
+                                        on_click: vm.refuse_waiting
+                                    }
+                                    Button {
+                                        Grid::column: 2
+                                        vertical_alignment: VerticalAlignment::Center
+                                        text: "許可する"
+                                        role: elwindui::core::ui::ButtonRole::Primary
+                                        on_click: vm.allow_waiting
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Connection & endpoint section
+                    VerticalLayout {
+                        spacing: 8.0
+
+                        VerticalLayout {
+                            spacing: 2.0
+                            TextBlock {
+                                text: vm.endpoint_text
+                                font_size: 13.0
+                                font_weight: FontWeight::SEMI_BOLD
+                                text_wrapping: TextWrapping::Wrap
+                            }
+                            TextBlock {
+                                text: vm.connection_line
+                                font_size: 11.5
+                                opacity: 0.65
+                                text_wrapping: TextWrapping::Wrap
+                            }
+                        }
+
+                        if vm.has_error {
+                            TextBlock {
+                                text: vm.error_text
+                                font_size: 11.5
+                                foreground: vm.error_brush
+                                text_wrapping: TextWrapping::Wrap
+                            }
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Star(1.0)]
+                            column_spacing: 8.0
+
+                            Button {
+                                Grid::column: 0
+                                horizontal_alignment: HorizontalAlignment::Stretch
+                                text: "アドレスをコピー"
+                                on_click: vm.copy_endpoint
+                            }
+                            Button {
+                                Grid::column: 1
+                                horizontal_alignment: HorizontalAlignment::Stretch
+                                text: "サーバーを再起動"
+                                on_click: vm.restart_server
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    // Plugins section
+                    VerticalLayout {
+                        spacing: 8.0
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "音源プラグイン"
+                                font_size: 11.5
+                                font_weight: FontWeight::SEMI_BOLD
+                                opacity: 0.65
+                            }
+                            Button {
+                                Grid::column: 1
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "再スキャン"
+                                on_click: vm.rescan_plugins
+                            }
+                        }
+
+                        if vm.has_plugins {
+                            VerticalLayout {
+                                spacing: 8.0
+                                for plugin in vm.plugins {
+                                    PluginRow {
+                                        item: plugin
+                                    }
+                                }
+                            }
+                        } else {
+                            TextBlock {
+                                text: "プラグインが見つかりません"
+                                font_size: 12.0
+                                opacity: 0.65
+                            }
+                        }
+                    }
+                }
+            }
+
+            elwindui_custom_controls::CustomTabViewItem {
+                header: "許可リスト"
+                closable: false
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 8.0
+
+                    TextBlock {
+                        text: "許可済みサイト"
+                        font_size: 11.5
+                        font_weight: FontWeight::SEMI_BOLD
+                        opacity: 0.65
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    if vm.has_sites {
+                        VerticalLayout {
+                            spacing: 6.0
+                            for site in vm.sites {
+                                SiteRow {
+                                    item: site
+                                }
+                            }
+                        }
+                    } else {
+                        TextBlock {
+                            text: "許可済みのサイトはありません。Web Player から接続すると許可ポップアップが表示されます。"
+                            font_size: 12.0
+                            opacity: 0.65
+                            text_wrapping: TextWrapping::Wrap
+                        }
+                    }
+                }
+            }
+
+            elwindui_custom_controls::CustomTabViewItem {
+                header: "設定"
+                closable: false
+                VerticalLayout {
+                    margin: 12.0
+                    spacing: 10.0
+
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Fixed(88.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "ポート番号"
+                            font_size: 12.5
+                        }
+                        TextBox {
+                            text <=> vm.port_input
+                            Grid::column: 1
+                            vertical_alignment: VerticalAlignment::Center
+                            placeholder: "47810"
+                            max_length: Some(5)
+                        }
+                        Button {
+                            Grid::column: 2
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "適用"
+                            on_click: vm.apply_port
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "ログイン時に起動"
+                            font_size: 12.5
+                        }
+                        ToggleSwitch {
+                            Grid::column: 1
+                            is_on <=> vm.login_item_enabled
+                            vertical_alignment: VerticalAlignment::Center
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1.0
+                        fill: vm.divider_brush
+                    }
+
+                    VerticalLayout {
+                        spacing: 2.0
+                        TextBlock {
+                            text: "保存先フォルダ"
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+                        TextBlock {
+                            text: vm.home_display
+                            font_size: 12.0
+                            text_wrapping: TextWrapping::Wrap
+                        }
+                    }
+
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Star(1.0)]
+                        column_spacing: 8.0
+
+                        Button {
+                            Grid::column: 0
+                            horizontal_alignment: HorizontalAlignment::Stretch
+                            text: "データフォルダ"
+                            on_click: vm.open_data_folder
+                        }
+                        Button {
+                            Grid::column: 1
+                            horizontal_alignment: HorizontalAlignment::Stretch
+                            text: "config.yaml"
+                            on_click: vm.open_config_file
+                        }
+                    }
+                }
+            }
+        }
+
+        // Row 2: Bottom divider + Footer pinned to the bottom edge
+        VerticalLayout {
+            Grid::row: 2
+
+            Rectangle {
+                height: 1.0
+                fill: vm.divider_brush
+            }
+
+            Grid {
+                margin: 12.0
+                columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                column_spacing: 8.0
+
+                TextBlock {
+                    Grid::column: 0
+                    vertical_alignment: VerticalAlignment::Center
+                    text: vm.footer_message
+                    font_size: 11.5
+                    opacity: 0.7
+                    text_wrapping: TextWrapping::NoWrap
+                }
+                Button {
+                    Grid::column: 1
+                    vertical_alignment: VerticalAlignment::Center
+                    text: "終了"
+                    role: elwindui::core::ui::ButtonRole::Destructive
+                    on_click: vm.quit
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl TrayPopupView {}
 
 #[elwindui::component(inherits TrayIcon)]
 struct SoundServerTray {
@@ -974,417 +1384,8 @@ struct SoundServerTray {
         }
 
         popup: view! {
-            Grid {
-                width: 372.0
-                height: 400.0
-                background: BrushStyle::WindowBackground
-                rows: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
-
-                // Row 0: Header
-                VerticalLayout {
-                    Grid::row: 0
-
-                    Grid {
-                        margin: 14.0
-                        columns: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
-                        column_spacing: 10.0
-
-                        Ellipse {
-                            Grid::column: 0
-                            width: 10.0
-                            height: 10.0
-                            vertical_alignment: VerticalAlignment::Center
-                            fill: vm.status_dot
-                        }
-
-                        VerticalLayout {
-                            Grid::column: 1
-                            spacing: 1.0
-                            vertical_alignment: VerticalAlignment::Center
-
-                            TextBlock {
-                                text: "SoraotoSoundServer"
-                                font_size: 14.5
-                                font_weight: FontWeight::BOLD
-                                foreground: BrushStyle::Foreground
-                            }
-                            HorizontalLayout {
-                                spacing: 6.0
-                                TextBlock {
-                                    text: vm.status_badge
-                                    font_size: 11.5
-                                    font_weight: FontWeight::SEMI_BOLD
-                                    foreground: BrushStyle::Primary
-                                }
-                                TextBlock {
-                                    text: vm.version_label
-                                    font_size: 11.5
-                                    foreground: BrushStyle::Tertiary
-                                }
-                            }
-                        }
-
-                        ToggleSwitch {
-                            Grid::column: 2
-                            is_on <=> vm.server_switch_on
-                            vertical_alignment: VerticalAlignment::Center
-                        }
-                    }
-
-                    Rectangle {
-                        height: 1.0
-                        fill: BrushStyle::Separator
-                    }
-                }
-
-                // Row 1: CustomTabView (Control / Allowed List / Settings)
-                elwindui_custom_controls::CustomTabView {
-                    Grid::row: 1
-                    margin: 8.0
-                    selected_index <=> vm.selected_tab
-
-                    elwindui_custom_controls::CustomTabViewItem {
-                        header: "コントロール"
-                        closable: false
-                        VerticalLayout {
-                            margin: 8.0
-                            spacing: 10.0
-
-                            if vm.has_waiting {
-                                Grid {
-                                    Rectangle {
-                                        fill: vm.waiting_bg
-                                        stroke: vm.waiting_border
-                                        stroke_width: 1.0
-                                        corner_radius: 10.0
-                                    }
-                                    VerticalLayout {
-                                        margin: 10.0
-                                        spacing: 6.0
-
-                                        TextBlock {
-                                            text: "サイトの許可待ち"
-                                            font_size: 11.5
-                                            font_weight: FontWeight::SEMI_BOLD
-                                            foreground: vm.waiting_accent
-                                        }
-                                        TextBlock {
-                                            text: vm.waiting_origin
-                                            font_size: 12.0
-                                            font_weight: FontWeight::MEDIUM
-                                            foreground: BrushStyle::Foreground
-                                            text_wrapping: TextWrapping::Wrap
-                                        }
-                                        Grid {
-                                            columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]
-                                            column_spacing: 6.0
-
-                                            TextBlock {
-                                                Grid::column: 0
-                                                vertical_alignment: VerticalAlignment::Center
-                                                text: vm.waiting_code
-                                                font_size: 18.0
-                                                font_weight: FontWeight::BOLD
-                                                foreground: BrushStyle::Foreground
-                                            }
-                                            Button {
-                                                Grid::column: 1
-                                                vertical_alignment: VerticalAlignment::Center
-                                                text: "断る"
-                                                role: elwindui::core::ui::ButtonRole::Destructive
-                                                on_click: vm.refuse_waiting
-                                            }
-                                            Button {
-                                                Grid::column: 2
-                                                vertical_alignment: VerticalAlignment::Center
-                                                text: "許可する"
-                                                role: elwindui::core::ui::ButtonRole::Primary
-                                                on_click: vm.allow_waiting
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Connection & endpoint card
-                            Grid {
-                                Rectangle {
-                                    fill: BrushStyle::Secondary
-                                    stroke: BrushStyle::Separator
-                                    stroke_width: 1.0
-                                    corner_radius: 10.0
-                                }
-                                VerticalLayout {
-                                    margin: 12.0
-                                    spacing: 8.0
-
-                                    VerticalLayout {
-                                        spacing: 2.0
-                                        TextBlock {
-                                            text: vm.endpoint_text
-                                            font_size: 13.0
-                                            font_weight: FontWeight::SEMI_BOLD
-                                            foreground: BrushStyle::Foreground
-                                            text_wrapping: TextWrapping::Wrap
-                                        }
-                                        TextBlock {
-                                            text: vm.connection_line
-                                            font_size: 11.5
-                                            foreground: BrushStyle::Tertiary
-                                            text_wrapping: TextWrapping::Wrap
-                                        }
-                                    }
-
-                                    if vm.has_error {
-                                        TextBlock {
-                                            text: vm.error_text
-                                            font_size: 11.5
-                                            foreground: vm.error_brush
-                                            text_wrapping: TextWrapping::Wrap
-                                        }
-                                    }
-
-                                    Grid {
-                                        columns: vec![GridLength::Star(1.0), GridLength::Star(1.0)]
-                                        column_spacing: 8.0
-
-                                        Button {
-                                            Grid::column: 0
-                                            horizontal_alignment: HorizontalAlignment::Stretch
-                                            text: "アドレスをコピー"
-                                            on_click: vm.copy_endpoint
-                                        }
-                                        Button {
-                                            Grid::column: 1
-                                            horizontal_alignment: HorizontalAlignment::Stretch
-                                            text: "サーバーを再起動"
-                                            on_click: vm.restart_server
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Plugins card
-                            Grid {
-                                Rectangle {
-                                    fill: BrushStyle::Secondary
-                                    stroke: BrushStyle::Separator
-                                    stroke_width: 1.0
-                                    corner_radius: 10.0
-                                }
-                                VerticalLayout {
-                                    margin: 12.0
-                                    spacing: 8.0
-
-                                    Grid {
-                                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
-                                        column_spacing: 8.0
-
-                                        TextBlock {
-                                            Grid::column: 0
-                                            vertical_alignment: VerticalAlignment::Center
-                                            text: "音源プラグイン"
-                                            font_size: 11.5
-                                            font_weight: FontWeight::SEMI_BOLD
-                                            foreground: BrushStyle::Tertiary
-                                        }
-                                        Button {
-                                            Grid::column: 1
-                                            vertical_alignment: VerticalAlignment::Center
-                                            text: "再スキャン"
-                                            on_click: vm.rescan_plugins
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        height: 1.0
-                                        fill: BrushStyle::Separator
-                                    }
-
-                                    if vm.has_plugins {
-                                        VerticalLayout {
-                                            spacing: 8.0
-                                            for plugin in vm.plugins {
-                                                PluginRow {
-                                                    item: plugin
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        TextBlock {
-                                            text: "プラグインが見つかりません"
-                                            font_size: 12.0
-                                            foreground: BrushStyle::Tertiary
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    elwindui_custom_controls::CustomTabViewItem {
-                        header: "許可リスト"
-                        closable: false
-                        VerticalLayout {
-                            margin: 8.0
-                            spacing: 10.0
-
-                            Grid {
-                                Rectangle {
-                                    fill: BrushStyle::Secondary
-                                    stroke: BrushStyle::Separator
-                                    stroke_width: 1.0
-                                    corner_radius: 10.0
-                                }
-                                VerticalLayout {
-                                    margin: 12.0
-                                    spacing: 8.0
-
-                                    TextBlock {
-                                        text: "許可済みサイト"
-                                        font_size: 11.5
-                                        font_weight: FontWeight::SEMI_BOLD
-                                        foreground: BrushStyle::Tertiary
-                                    }
-
-                                    Rectangle {
-                                        height: 1.0
-                                        fill: BrushStyle::Separator
-                                    }
-
-                                    if vm.has_sites {
-                                        VerticalLayout {
-                                            spacing: 6.0
-                                            for site in vm.sites {
-                                                SiteRow {
-                                                    item: site
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        TextBlock {
-                                            text: "許可済みのサイトはありません。Web Player から接続すると許可ポップアップが表示されます。"
-                                            font_size: 12.0
-                                            foreground: BrushStyle::Tertiary
-                                            text_wrapping: TextWrapping::Wrap
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    elwindui_custom_controls::CustomTabViewItem {
-                        header: "設定"
-                        closable: false
-                        VerticalLayout {
-                            margin: 8.0
-                            spacing: 10.0
-
-                            Grid {
-                                Rectangle {
-                                    fill: BrushStyle::Secondary
-                                    stroke: BrushStyle::Separator
-                                    stroke_width: 1.0
-                                    corner_radius: 10.0
-                                }
-                                VerticalLayout {
-                                    margin: 12.0
-                                    spacing: 10.0
-
-                                    Grid {
-                                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
-                                        column_spacing: 8.0
-
-                                        TextBlock {
-                                            Grid::column: 0
-                                            vertical_alignment: VerticalAlignment::Center
-                                            text: "ログイン時に起動"
-                                            font_size: 12.5
-                                            foreground: BrushStyle::Foreground
-                                        }
-                                        ToggleSwitch {
-                                            Grid::column: 1
-                                            is_on <=> vm.login_item_enabled
-                                            vertical_alignment: VerticalAlignment::Center
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        height: 1.0
-                                        fill: BrushStyle::Separator
-                                    }
-
-                                    VerticalLayout {
-                                        spacing: 2.0
-                                        TextBlock {
-                                            text: "保存先フォルダ"
-                                            font_size: 11.0
-                                            font_weight: FontWeight::SEMI_BOLD
-                                            foreground: BrushStyle::Tertiary
-                                        }
-                                        TextBlock {
-                                            text: vm.home_display
-                                            font_size: 12.0
-                                            foreground: BrushStyle::Foreground
-                                            text_wrapping: TextWrapping::Wrap
-                                        }
-                                    }
-
-                                    Grid {
-                                        columns: vec![GridLength::Star(1.0), GridLength::Star(1.0)]
-                                        column_spacing: 8.0
-
-                                        Button {
-                                            Grid::column: 0
-                                            horizontal_alignment: HorizontalAlignment::Stretch
-                                            text: "データフォルダ"
-                                            on_click: vm.open_data_folder
-                                        }
-                                        Button {
-                                            Grid::column: 1
-                                            horizontal_alignment: HorizontalAlignment::Stretch
-                                            text: "config.yaml"
-                                            on_click: vm.open_config_file
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Row 2: Footer
-                VerticalLayout {
-                    Grid::row: 2
-
-                    Rectangle {
-                        height: 1.0
-                        fill: BrushStyle::Separator
-                    }
-
-                    Grid {
-                        margin: 12.0
-                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
-                        column_spacing: 8.0
-
-                        TextBlock {
-                            Grid::column: 0
-                            vertical_alignment: VerticalAlignment::Center
-                            text: vm.footer_message
-                            font_size: 11.5
-                            foreground: vm.footer_brush
-                            text_wrapping: TextWrapping::NoWrap
-                        }
-                        Button {
-                            Grid::column: 1
-                            vertical_alignment: VerticalAlignment::Center
-                            text: "終了"
-                            role: elwindui::core::ui::ButtonRole::Destructive
-                            on_click: vm.quit
-                        }
-                    }
-                }
+            TrayPopupView {
+                vm: vm
             }
         }
     },
@@ -1405,7 +1406,6 @@ fn main() {
 
     // Hide from the macOS Dock / app switcher so the app lives purely in the task tray.
     elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
-    let theme_sub = follow_system_theme(LightTheme, DarkTheme);
 
     let initial_home = options
         .resolve_home()
@@ -1433,7 +1433,7 @@ fn main() {
             home: initial_home,
             quitting: false,
             approval_window: None,
-            _subscriptions: vec![theme_sub, switch_sub],
+            _subscriptions: vec![switch_sub],
         });
     });
 
@@ -1468,6 +1468,11 @@ mod tests {
             format_connections(&["https://a.example".into(), "https://a.example".into(), "https://b.example".into()]),
             "接続中: 3件 (https://a.example, https://b.example)"
         );
+        assert_eq!(parse_port_input("47810"), Ok(47810));
+        assert_eq!(parse_port_input(" 47811 "), Ok(47811));
+        assert!(parse_port_input("0").is_err());
+        assert!(parse_port_input("70000").is_err());
+        assert!(parse_port_input("abc").is_err());
     }
 
     #[test]

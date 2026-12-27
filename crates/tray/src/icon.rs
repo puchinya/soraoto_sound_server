@@ -1,12 +1,20 @@
-//! Vector tray icons for each server state.
+//! Soraoto icons for the system tray.
+//!
+//! - macOS: single-color silhouette (sky blue when ON, white when OFF).
+//! - Windows: full-color Soraoto icon when ON, grayscale-toned icon when OFF.
 
-use elwindui::core::base::{AffineTransform, Rect, Size};
-use elwindui::core::graphics::{
-    Brush, Color, FillRule, IconSource, ImageSource, PathBuilder, VectorFill, VectorGroup,
-    VectorImageBuilder, VectorNode, VectorPaint, VectorPaintOrder, VectorPathNode,
-    VectorShapeRendering,
-};
-use std::sync::Arc;
+use elwindui::core::graphics::{BitmapImage, IconSource, ImageSource};
+use std::sync::{Arc, OnceLock};
+
+#[cfg(target_os = "macos")]
+const SORAOTO_TRAY_ON_PNG: &[u8] = include_bytes!("../assets/soraoto-tray-on.png");
+#[cfg(target_os = "macos")]
+const SORAOTO_TRAY_OFF_PNG: &[u8] = include_bytes!("../assets/soraoto-tray-off.png");
+
+#[cfg(not(target_os = "macos"))]
+const SORAOTO_TRAY_ON_PNG: &[u8] = include_bytes!("../assets/soraoto-icon-512.png");
+#[cfg(not(target_os = "macos"))]
+const SORAOTO_TRAY_OFF_PNG: &[u8] = include_bytes!("../assets/soraoto-icon-stopped-512.png");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayVisualState {
@@ -18,78 +26,21 @@ pub enum TrayVisualState {
     Error,
 }
 
-/// Builds a crisp 16x16 sound-wave glyph colored to reflect server state.
+/// Returns the Soraoto tray icon for the current server state.
 pub fn tray_icon(state: TrayVisualState) -> IconSource {
-    let primary = match state {
-        TrayVisualState::Starting => Color::rgb(130, 140, 155),
-        TrayVisualState::RunningIdle => Color::rgb(46, 175, 120),
-        TrayVisualState::RunningConnected => Color::rgb(37, 132, 245),
-        TrayVisualState::WaitingApproval => Color::rgb(240, 150, 20),
-        TrayVisualState::Stopped => Color::rgb(142, 142, 147),
-        TrayVisualState::Error => Color::rgb(235, 68, 68),
+    static ON_BITMAP: OnceLock<BitmapImage> = OnceLock::new();
+    static OFF_BITMAP: OnceLock<BitmapImage> = OnceLock::new();
+
+    let bitmap = match state {
+        TrayVisualState::Stopped | TrayVisualState::Starting => OFF_BITMAP
+            .get_or_init(|| BitmapImage::from_encoded(Arc::<[u8]>::from(SORAOTO_TRAY_OFF_PNG)))
+            .clone(),
+        TrayVisualState::RunningIdle
+        | TrayVisualState::RunningConnected
+        | TrayVisualState::WaitingApproval
+        | TrayVisualState::Error => ON_BITMAP
+            .get_or_init(|| BitmapImage::from_encoded(Arc::<[u8]>::from(SORAOTO_TRAY_ON_PNG)))
+            .clone(),
     };
-
-    let mut bars = PathBuilder::new();
-    // Five symmetric vertical sound-wave bars inside a 16x16 logical icon box.
-    let geometry: [(f32, f32, f32); 5] = [
-        (1.5, 6.0, 4.0),
-        (4.3, 3.5, 9.0),
-        (7.1, 1.5, 13.0),
-        (9.9, 3.5, 9.0),
-        (12.7, 6.0, 4.0),
-    ];
-    for (x, y, h) in geometry {
-        bars.add_rect(Rect { x, y, width: 1.8, height: h });
-    }
-
-    let mut children = vec![VectorNode::Path(VectorPathNode {
-        transform: AffineTransform::identity(),
-        path: bars.build().expect("valid tray waveform path"),
-        fill: Some(VectorFill {
-            paint: VectorPaint::Brush(Brush::Solid(primary)),
-            opacity: 1.0,
-            rule: FillRule::NonZero,
-        }),
-        stroke: None,
-        paint_order: VectorPaintOrder::default(),
-        rendering: VectorShapeRendering::default(),
-        visibility: true,
-    })];
-
-    if matches!(state, TrayVisualState::WaitingApproval | TrayVisualState::Error) {
-        let mut badge = PathBuilder::new();
-        badge.add_rect(Rect { x: 11.5, y: 1.0, width: 3.5, height: 3.5 });
-        let badge_color = match state {
-            TrayVisualState::WaitingApproval => Color::rgb(255, 185, 0),
-            _ => Color::rgb(255, 59, 48),
-        };
-        children.push(VectorNode::Path(VectorPathNode {
-            transform: AffineTransform::identity(),
-            path: badge.build().expect("valid badge path"),
-            fill: Some(VectorFill {
-                paint: VectorPaint::Brush(Brush::Solid(badge_color)),
-                opacity: 1.0,
-                rule: FillRule::NonZero,
-            }),
-            stroke: None,
-            paint_order: VectorPaintOrder::default(),
-            rendering: VectorShapeRendering::default(),
-            visibility: true,
-        }));
-    }
-
-    let group = VectorGroup {
-        children: Arc::from(children),
-        ..VectorGroup::default()
-    };
-    let vector = VectorImageBuilder::new(
-        Size { width: 16.0, height: 16.0 },
-        Rect { x: 0.0, y: 0.0, width: 16.0, height: 16.0 },
-    )
-    .expect("valid tray vector bounds")
-    .root(group)
-    .finish()
-    .expect("valid tray vector icon");
-
-    IconSource::Image(ImageSource::Vector(vector))
+    IconSource::Image(ImageSource::Raster(bitmap))
 }

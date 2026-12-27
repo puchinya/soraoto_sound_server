@@ -65,6 +65,38 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+/// Brings this application to the foreground even when another app (e.g. a browser) is active.
+pub fn activate_app() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+
+        unsafe extern "C" {
+            fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+            fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return;
+            }
+            let sel_shared = sel_registerName(c"sharedApplication".as_ptr());
+            let get_app: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app = get_app(cls, sel_shared);
+            if app.is_null() {
+                return;
+            }
+            let sel_activate = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
+            let activate_fn: extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            activate_fn(app, sel_activate, 1);
+        }
+    }
+}
+
 pub fn launch_agent_path() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {

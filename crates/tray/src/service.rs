@@ -26,9 +26,14 @@ pub struct UiSnapshot {
 impl UiSnapshot {
     fn inactive(phase: ServerPhase, options: &Options) -> Self {
         let home = options.resolve_home().unwrap_or_else(|_| PathBuf::from("~/.soraoto_sound_server"));
+        let port = options.port.or_else(|| {
+            server::config::Config::open(home.join("config.yaml"))
+                .ok()
+                .map(|c| c.port())
+        });
         Self {
             phase,
-            port: options.port,
+            port,
             home,
             connections: Vec::new(),
             waiting: None,
@@ -55,6 +60,7 @@ pub enum Command {
     Start,
     Stop,
     Restart,
+    ChangePort(u16),
     Rescan,
     RestartPlugin(String),
     RevokeSite(String),
@@ -63,13 +69,14 @@ pub enum Command {
 }
 
 pub fn spawn_supervisor(
-    options: Options,
+    mut options: Options,
     mut commands: mpsc::UnboundedReceiver<Command>,
     updates: mpsc::UnboundedSender<UiSnapshot>,
 ) {
     elwindui::core::task::spawn_background(async move {
         let mut running: Option<RunningServer> = None;
         let mut news_rx: Option<broadcast::Receiver<server::News>> = None;
+        let mut was_stopped = false;
 
         let send = |snap: UiSnapshot| {
             let _ = updates.send(snap);
@@ -138,17 +145,48 @@ pub fn spawn_supervisor(
 
             match cmd {
                 Command::Start => {
+                    was_stopped = false;
                     if running.is_none() {
                         start_server(&options, &mut running, &mut news_rx, &updates).await;
                     }
                 }
                 Command::Stop => {
+                    was_stopped = true;
                     stop_server(&mut running, &mut news_rx).await;
                     send(UiSnapshot::inactive(ServerPhase::Stopped, &options));
                 }
                 Command::Restart => {
+                    was_stopped = false;
                     stop_server(&mut running, &mut news_rx).await;
                     start_server(&options, &mut running, &mut news_rx, &updates).await;
+                }
+                Command::ChangePort(port) => {
+                    let save_res = if let Some(server) = &running {
+                        server.app.config.set_port(port).map_err(|e| e.to_string())
+                    } else {
+                        options
+                            .resolve_home()
+                            .and_then(|home| {
+                                server::config::Config::open(home.join("config.yaml"))
+                                    .and_then(|c| c.set_port(port))
+                                    .map_err(|e| e.to_string())
+                            })
+                    };
+                    if let Err(err) = save_res {
+                        send(UiSnapshot::inactive(
+                            ServerPhase::Error(format!("ポート設定の保存に失敗しました: {err}")),
+                            &options,
+                        ));
+                        continue;
+                    }
+                    // Clear CLI --port override so the persisted config port takes effect.
+                    options.port = None;
+                    if running.is_some() || !was_stopped {
+                        stop_server(&mut running, &mut news_rx).await;
+                        start_server(&options, &mut running, &mut news_rx, &updates).await;
+                    } else {
+                        send(UiSnapshot::inactive(ServerPhase::Stopped, &options));
+                    }
                 }
                 Command::Rescan => {
                     if let Some(server) = &running {
