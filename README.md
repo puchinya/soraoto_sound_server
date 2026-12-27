@@ -16,11 +16,34 @@ Rust 1.100.1以上が要る。
 cargo build --release
 ```
 
+### CLI版
+
 ```bash
 ./target/release/soraoto-sound-server
 ```
 
 止めるときはCtrl+Cを押す。
+
+### タスクトレイ常駐版（macOS / `SoraotoSoundServer.app`）
+
+elwinduiのタスクトレイ機能を使い、ウィンドウを出さずにメニューバーに常駐する版も用意している。
+
+```bash
+./target/release/soraoto-sound-server-tray
+```
+
+macOSアプリバンドル（`SoraotoSoundServer.app`、`soraoto-voicevox`同梱・署名済み）を作るには次を実行する。
+
+```bash
+bash scripts/bundle-macos.sh
+open target/release/SoraotoSoundServer.app
+```
+
+- 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちコード・プラグイン状態・許可済みサイト・ログイン時起動の切り替え）、右クリックでネイティブメニューが開く。
+- `SIGNING_IDENTITY="Developer ID Application: ..."` を指定して実行すると、Hardened Runtime有効で署名する。指定しなければad-hoc署名する。
+- GitHub Actions（`.github/workflows/check.yml`）でもビルド・アプリバンドル生成・署名・成果物アップロードを行う。Secretsに `APPLE_CERTIFICATE_P12`・`APPLE_CERTIFICATE_PASSWORD`・`APPLE_SIGNING_IDENTITY` を設定するとDeveloper ID署名になり、さらに `APPLE_ID`・`APPLE_TEAM_ID`・`APPLE_APP_PASSWORD` を設定すると公証（notarization）まで実行する。
+
+CLI版・タスクトレイ版ともに、次の引数を受け取る。
 
 | 引数 | 意味 |
 |---|---|
@@ -61,7 +84,8 @@ Web Playerの「音源サーバー」の設定でも、場所の確認と、許�
 | フォルダ | 内容 |
 |---|---|
 | `crates/protocol` | メッセージとCBOR |
-| `crates/server` | WebSocket、許可、ダウンロード、音の保存、音源のプロセスの管理 |
+| `crates/server` | WebSocket、許可、ダウンロード、音の保存、音源のプロセスの管理、CLI版 |
+| `crates/tray` | elwinduiを使ったタスクトレイ常駐版（`SoraotoSoundServer`） |
 | `crates/plugin` | 音源のプログラムを書くための部品 |
 | `crates/voicevox` | VOICEVOXの音源 |
 | `crates/tone` | 試験用の音源 |
