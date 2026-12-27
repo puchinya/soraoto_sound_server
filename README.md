@@ -39,7 +39,8 @@ bash scripts/bundle-macos.sh
 open target/release/SoraotoSoundServer.app
 ```
 
-- 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちコード・プラグイン状態・許可済みサイト・ログイン時起動の切り替え）、右クリックでネイティブメニューが開く。
+- 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちの承認/拒否・プラグイン状態・許可済みサイト・ログイン時起動の切り替え）、右クリックでネイティブメニューが開く。
+- 未許可のサイトが接続してきたときは、ブラウザで`/allow`を開かなくても確認コード付きの許可ポップアップが自動で表示され、そのまま「許可する / 断る」を選べる。
 - `SIGNING_IDENTITY="Developer ID Application: ..."` を指定して実行すると、Hardened Runtime有効で署名する。指定しなければad-hoc署名する。
 - GitHub Actions（`.github/workflows/check.yml`）でもビルド・アプリバンドル生成・署名・成果物アップロードを行う。Secretsに `APPLE_CERTIFICATE_P12`・`APPLE_CERTIFICATE_PASSWORD`・`APPLE_SIGNING_IDENTITY` を設定するとDeveloper ID署名になり、さらに `APPLE_ID`・`APPLE_TEAM_ID`・`APPLE_APP_PASSWORD` を設定すると公証（notarization）まで実行する。
 

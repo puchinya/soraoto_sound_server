@@ -241,6 +241,14 @@ impl App {
         Ok(())
     }
 
+    /// Directly answers the currently waiting site approval request without going through `/allow`.
+    pub fn answer_waiting(&self, allow: bool) -> bool {
+        let taken = self.waiting.lock().unwrap().take();
+        let answered = taken.is_some_and(|w| w.done.send(allow).is_ok());
+        self.tell(News::Waiting);
+        answered
+    }
+
     pub fn stop_all(&self) {
         self.waiting.lock().unwrap().take();
         let programs: Vec<Arc<Program>> = self.programs.lock().unwrap().iter().filter_map(|(_, p)| p.as_ref().ok().cloned()).collect();

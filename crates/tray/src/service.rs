@@ -58,6 +58,7 @@ pub enum Command {
     Rescan,
     RestartPlugin(String),
     RevokeSite(String),
+    AnswerWaiting(bool),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -164,6 +165,12 @@ pub fn spawn_supervisor(
                 Command::RevokeSite(origin) => {
                     if let Some(server) = &running {
                         let _ = server.app.revoke_site(&origin);
+                        send(UiSnapshot::from_running(server));
+                    }
+                }
+                Command::AnswerWaiting(allow) => {
+                    if let Some(server) = &running {
+                        let _ = server.app.answer_waiting(allow);
                         send(UiSnapshot::from_running(server));
                     }
                 }

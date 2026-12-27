@@ -660,6 +660,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "elwindui-custom-controls"
+version = "0.1.0"
+source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+dependencies = [
+ "elwindui-core",
+ "elwindui-macros",
+]
+
+[[package]]
 name = "elwindui-i18n"
 version = "0.1.0"
 source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
@@ -734,7 +743,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2489,10 +2498,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2724,6 +2733,7 @@ name = "tray"
 version = "0.1.0"
 dependencies = [
  "elwindui",
+ "elwindui-custom-controls",
  "server",
  "tokio",
 ]
