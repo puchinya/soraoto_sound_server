@@ -487,3 +487,41 @@ async fn in_process_server_can_answer_waiting_directly() {
     running.shutdown().await;
     let _ = fs::remove_dir_all(&home);
 }
+
+/// Whether the system knows that this process keeps the computer awake.
+#[cfg(target_os = "macos")]
+fn keeps_awake(pid: u32) -> bool {
+    let all = Command::new("pmset").args(["-g", "assertions"]).output().unwrap();
+    String::from_utf8_lossy(&all.stdout).lines().any(|l| l.contains(&format!("pid {pid}(")) && l.contains("PreventUserIdleSystemSleep"))
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_computer_stays_awake_only_as_long_as_asked() {
+    let mut s = start("awake");
+    assert!(!keeps_awake(s.child.id()));
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    fs::write(s.home.join("config.yaml"), "keep_awake: true\n").unwrap();
+    (s.child, s.port) = run(&s.home);
+    assert!(keeps_awake(s.child.id()));
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    assert!(!keeps_awake(s.child.id()));
+
+    // Changed while it runs, and kept for the next time.
+    let options = || server::Options { port: Some(0), home: Some(s.home.clone()), plugins: vec![tone_path()] };
+    let own = std::process::id();
+    let running = server::RunningServer::start(options()).await.unwrap();
+    assert!(keeps_awake(own) && running.app.snapshot().keep_awake && running.app.snapshot().awake_error.is_none());
+    running.app.set_keep_awake(false).unwrap();
+    assert!(!keeps_awake(own) && !running.app.snapshot().keep_awake);
+    running.app.set_keep_awake(true).unwrap();
+    assert!(keeps_awake(own));
+    running.shutdown().await;
+    assert!(!keeps_awake(own));
+    let again = server::RunningServer::start(options()).await.unwrap();
+    assert!(keeps_awake(own));
+    drop(again);
+    assert!(!keeps_awake(own));
+}

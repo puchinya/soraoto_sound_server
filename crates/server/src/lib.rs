@@ -1,4 +1,5 @@
 //! A server on this computer that lets the Web Player of soraotoDSL use its instruments.
+mod awake;
 pub mod config;
 mod door;
 mod download;
@@ -7,6 +8,7 @@ mod program;
 mod shelf;
 mod zip;
 
+use awake::Awake;
 use config::Config;
 use door::Waiting;
 use program::Program;
@@ -105,6 +107,7 @@ pub enum News {
     Revoked(String),
     Waiting,
     Connections,
+    Awake,
     Shutdown,
 }
 
@@ -139,6 +142,9 @@ pub struct Snapshot {
     pub waiting: Option<WaitingInfo>,
     pub plugins: Vec<PluginInfo>,
     pub sites: Vec<SiteInfo>,
+    /// The setting, and why the system does not follow it.
+    pub keep_awake: bool,
+    pub awake_error: Option<String>,
 }
 
 pub struct ConnectionGuard {
@@ -166,6 +172,7 @@ pub struct App {
     programs: Mutex<Vec<(PathBuf, Result<Arc<Program>, String>)>>,
     connections: Mutex<Vec<(u64, String)>>,
     next_connection: AtomicU64,
+    awake: Mutex<Result<Option<Awake>, String>>,
 }
 
 impl App {
@@ -264,7 +271,22 @@ impl App {
         answered
     }
 
+    /// Does what the setting says. A refusal of the system stays to be shown.
+    fn follow_keep_awake(&self) -> Result<(), String> {
+        let made = if self.config.keep_awake() { Awake::new().map(Some) } else { Ok(None) };
+        let answer = made.as_ref().map(drop).map_err(String::clone);
+        *self.awake.lock().unwrap() = made;
+        self.tell(News::Awake);
+        answer
+    }
+
+    pub fn set_keep_awake(&self, on: bool) -> Result<(), String> {
+        self.config.set_keep_awake(on).map_err(|e| e.to_string())?;
+        self.follow_keep_awake()
+    }
+
     pub fn stop_all(&self) {
+        *self.awake.lock().unwrap() = Ok(None);
         self.waiting.lock().unwrap().take();
         let programs: Vec<Arc<Program>> = self.programs.lock().unwrap().iter().filter_map(|(_, p)| p.as_ref().ok().cloned()).collect();
         for p in programs {
@@ -285,7 +307,7 @@ impl App {
                 sites.push(SiteInfo { origin: s.origin, added: s.added });
             }
         }
-        Snapshot { port: self.port, home: self.home.clone(), connections, waiting, plugins: self.plugins(), sites }
+        Snapshot { port: self.port, home: self.home.clone(), connections, waiting, plugins: self.plugins(), sites, keep_awake: self.config.keep_awake(), awake_error: self.awake.lock().unwrap().as_ref().err().cloned() }
     }
 }
 
@@ -318,7 +340,11 @@ impl RunningServer {
             programs: Mutex::default(),
             connections: Mutex::default(),
             next_connection: AtomicU64::new(1),
+            awake: Mutex::new(Ok(None)),
         });
+        if let Err(e) = app.follow_keep_awake() {
+            eprintln!("the computer may fall asleep: {e}");
+        }
         app.scan().await;
         let (stop, mut stopped) = oneshot::channel();
         let task_app = app.clone();

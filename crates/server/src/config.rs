@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, io, path::PathBuf, sync::Mutex};
 
 pub const PORT: u16 = 47810;
-const HEAD: &str = "# The settings of soraoto_sound_server. The server writes this file again when a site is allowed or removed.\n";
+const HEAD: &str = "# The settings of soraoto_sound_server. The server writes this file again when a setting changes and when a site is allowed or removed.\n";
 
 /// A browser that the user allowed to use the server from a site. Only the hash of its key is kept.
 #[derive(Serialize, Deserialize, Clone)]
@@ -24,11 +24,13 @@ pub struct Site {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub port: u16,
+    /// The computer does not fall asleep by itself while the server runs.
+    pub keep_awake: bool,
     pub sites: Vec<Site>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: PORT, sites: Vec::new() }
+        Self { port: PORT, keep_awake: false, sites: Vec::new() }
     }
 }
 pub struct Config {
@@ -64,6 +66,12 @@ impl Config {
     }
     pub fn set_port(&self, port: u16) -> io::Result<()> {
         self.change(|s| s.port = port)
+    }
+    pub fn keep_awake(&self) -> bool {
+        self.all.lock().unwrap().keep_awake
+    }
+    pub fn set_keep_awake(&self, on: bool) -> io::Result<()> {
+        self.change(|s| s.keep_awake = on)
     }
     pub fn sites(&self) -> Vec<Site> {
         self.all.lock().unwrap().sites.clone()

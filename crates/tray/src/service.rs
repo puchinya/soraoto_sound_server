@@ -21,16 +21,15 @@ pub struct UiSnapshot {
     pub waiting: Option<WaitingInfo>,
     pub plugins: Vec<PluginInfo>,
     pub sites: Vec<SiteInfo>,
+    pub keep_awake: bool,
+    pub awake_error: Option<String>,
 }
 
 impl UiSnapshot {
     fn inactive(phase: ServerPhase, options: &Options) -> Self {
         let home = options.resolve_home().unwrap_or_else(|_| PathBuf::from("~/.soraoto_sound_server"));
-        let port = options.port.or_else(|| {
-            server::config::Config::open(home.join("config.yaml"))
-                .ok()
-                .map(|c| c.port())
-        });
+        let config = server::config::Config::open(home.join("config.yaml")).ok();
+        let port = options.port.or_else(|| config.as_ref().map(|c| c.port()));
         Self {
             phase,
             port,
@@ -39,6 +38,8 @@ impl UiSnapshot {
             waiting: None,
             plugins: Vec::new(),
             sites: Vec::new(),
+            keep_awake: config.is_some_and(|c| c.keep_awake()),
+            awake_error: None,
         }
     }
 
@@ -52,6 +53,8 @@ impl UiSnapshot {
             waiting: snap.waiting,
             plugins: snap.plugins,
             sites: snap.sites,
+            keep_awake: snap.keep_awake,
+            awake_error: snap.awake_error,
         }
     }
 }
@@ -61,6 +64,7 @@ pub enum Command {
     Stop,
     Restart,
     ChangePort(u16),
+    KeepAwake(bool),
     Rescan,
     RestartPlugin(String),
     RevokeSite(String),
@@ -188,6 +192,25 @@ pub fn spawn_supervisor(
                         send(UiSnapshot::inactive(ServerPhase::Stopped, &options));
                     }
                 }
+                Command::KeepAwake(on) => match &running {
+                    // The update carries the reason when the system refuses.
+                    Some(server) => {
+                        let saved = server.app.set_keep_awake(on);
+                        let mut snap = UiSnapshot::from_running(server);
+                        snap.awake_error = saved.err();
+                        send(snap);
+                    }
+                    None => {
+                        let saved = options.resolve_home().and_then(|home| {
+                            server::config::Config::open(home.join("config.yaml"))
+                                .and_then(|c| c.set_keep_awake(on))
+                                .map_err(|e| e.to_string())
+                        });
+                        let mut snap = UiSnapshot::inactive(ServerPhase::Stopped, &options);
+                        snap.awake_error = saved.err();
+                        send(snap);
+                    }
+                },
                 Command::Rescan => {
                     if let Some(server) = &running {
                         server.app.scan().await;

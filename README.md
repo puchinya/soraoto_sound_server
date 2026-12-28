@@ -58,7 +58,7 @@ Windows (x64) では WinUI 3 バックエンドを使うため、初回ビルド
 ./scripts/bundle-windows.ps1 -SkipArchive -CreateInstaller
 ```
 
-- 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちの承認/拒否・プラグイン状態・許可済みサイト・ログイン時起動の切り替え）、右クリックでネイティブメニューが開く。
+- 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちの承認/拒否・プラグイン状態・許可済みサイト・ログイン時起動とスリープ禁止の切り替え）、右クリックでネイティブメニューが開く。
 - 未許可のサイトが接続してきたときは、ブラウザで`/allow`を開かなくても確認コード付きの許可ポップアップが自動で表示され、そのまま「許可する / 断る」を選べる。
 - `SIGNING_IDENTITY="Developer ID Application: ..."` を指定して実行すると、macOS版をHardened Runtime有効で署名する（`.dmg` もタイムスタンプ付きで署名する）。指定しなければad-hoc署名する。
 - GitHub Actions（`.github/workflows/check.yml` / `.github/workflows/release.yml`）では macOS と Windows (x64) のビルド・テスト・パッケージ生成を行い、macOS では Secrets に `APPLE_CERTIFICATE_P12`・`APPLE_CERTIFICATE_PASSWORD`・`APPLE_SIGNING_IDENTITY` を設定するとDeveloper ID署名になり、さらに `APPLE_ID`・`APPLE_TEAM_ID`・`APPLE_APP_PASSWORD`（または `APPLE_API_KEY_P8`・`APPLE_API_KEY_ID`・`APPLE_API_ISSUER_ID`）を設定すると `.app` および `.dmg` の公証（notarization）とステープルまで実行する。`v*` タグのプッシュ時は `release.yml` が公証済み macOS `.dmg` と Windows インストーラ（`SoraotoSoundServer-windows-x64-setup.exe`）を GitHub Release にアップロードする。
@@ -89,11 +89,21 @@ CLI版・タスクトレイ版ともに、次の引数を受け取る。
 
 ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への接続を止める。
 
+## PCをスリープさせない
+
+トレイの「起動中はスリープしない」をオンにすると、サーバーの起動中は、操作がなくてもPCが自動でスリープしない。初めはオフで、切り替えはすぐに効く。CLI版では、`config.yaml`に`keep_awake: true`と書いてから起動する。サーバーを終了すると元に戻る。
+
+画面の消灯とロックは、ふだんどおり働く。次のスリープは防げない。
+
+- 自分で選んだスリープ
+- ノートPCのふたを閉じたときのスリープ
+- 電池が少ないとき、または電池で動いているときの、OSによるスリープ
+
 ## 保存する場所
 
 | 場所 | 中身 |
 |---|---|
-| `~/.soraoto_sound_server/config.yaml` | ポートと、許可したサイト |
+| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、許可したサイト |
 | `~/.soraoto_sound_server/resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約 |
 | `~/.soraoto_sound_server/resources/sounds` | 作った音。1 GBを超えると古いものから消す |
 

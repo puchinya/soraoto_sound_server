@@ -288,6 +288,9 @@ mod tray_view_model {
         #[observable(default = system::is_login_item_enabled())]
         login_item_enabled: bool,
 
+        #[observable(default = false)]
+        keep_awake: bool,
+
         #[observable(default = String::from("右クリックでメニュー表示"))]
         footer_message: String,
 
@@ -304,6 +307,13 @@ mod tray_view_model {
             String::from("ログイン時に起動")
         })]
         login_item_label: String,
+
+        #[computed(expr = if keep_awake {
+            String::from("✓ 起動中はスリープしない")
+        } else {
+            String::from("起動中はスリープしない")
+        })]
+        keep_awake_label: String,
 
         #[computed(expr = format!("v{}", server::VERSION))]
         version_label: String,
@@ -420,6 +430,12 @@ mod tray_view_model {
             with_switch_sync_guard(|| {
                 server_switch_on = running;
             });
+            with_switch_sync_guard(|| {
+                keep_awake = snap.keep_awake;
+            });
+            if let Some(reason) = &snap.awake_error {
+                footer_message = format!("スリープを禁止できませんでした: {reason}");
+            }
             has_error = err_flag;
             error_text = err_msg;
 
@@ -622,6 +638,20 @@ mod tray_view_model {
                     footer_message = format!("自動起動の設定に失敗: {}", e);
                 }
             }
+        }
+
+        fn apply_keep_awake_switch(&self) {
+            let on = keep_awake;
+            send_command(Command::KeepAwake(on));
+            footer_message = if on {
+                "起動中はスリープしません".to_string()
+            } else {
+                "スリープの禁止をやめました".to_string()
+            };
+        }
+
+        fn toggle_keep_awake(&self) {
+            keep_awake = !keep_awake;
         }
 
         fn quit(&self) {
@@ -1244,6 +1274,23 @@ struct TrayPopupView {
                         }
                     }
 
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "起動中はスリープしない"
+                            font_size: 12.5
+                        }
+                        ToggleSwitch {
+                            Grid::column: 1
+                            is_on <=> vm.keep_awake
+                            vertical_alignment: VerticalAlignment::Center
+                        }
+                    }
+
                     Rectangle {
                         height: 1.0
                         fill: vm.divider_brush
@@ -1378,6 +1425,10 @@ struct SoundServerTray {
                 on_select: vm.toggle_login_item
             }
             MenuItem {
+                text: vm.keep_awake_label
+                on_select: vm.toggle_keep_awake
+            }
+            MenuItem {
                 text: "終了"
                 icon: Some(IconSource::System(SystemIcon::Delete))
                 on_select: vm.quit
@@ -1423,6 +1474,7 @@ fn main() {
         match prop {
             TrayViewModelProperty::server_switch_on => vm_for_switches.apply_server_switch(),
             TrayViewModelProperty::login_item_enabled => vm_for_switches.apply_login_item_switch(),
+            TrayViewModelProperty::keep_awake => vm_for_switches.apply_keep_awake_switch(),
             _ => {}
         }
     });
@@ -1513,6 +1565,8 @@ mod tests {
                     added: i as u64,
                 })
                 .collect(),
+            keep_awake: site_count == 1,
+            awake_error: None,
         };
 
         vm.apply_snapshot(make_snap("ready", 2));
@@ -1526,6 +1580,7 @@ mod tests {
         assert_eq!(Rc::as_ptr(&vm.plugins()[0]), first_ptr);
         assert_eq!(vm.plugins()[0].detail(), "稼働中");
         assert_eq!(vm.sites().len(), 1);
+        assert!(vm.keep_awake() && vm.keep_awake_label().starts_with('✓'));
 
         vm.apply_snapshot(make_snap("ready", 0));
         assert_eq!(vm.plugins().len(), 1);

@@ -139,7 +139,7 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
                 News::Files(plugin) => line.out.send(Message::event(event::FILES, 0, 0, &map! { "plugin" => plugin })),
                 News::Plugins => line.out.send(Message::event(event::PLUGINS, 0, 0, &Value::Null)),
                 News::Revoked(id) if id == line.peer.id => return,
-                News::Revoked(_) | News::Waiting | News::Connections => {}
+                News::Revoked(_) | News::Waiting | News::Connections | News::Awake => {}
                 News::Shutdown => return,
             }
         }
