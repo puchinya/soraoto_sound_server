@@ -103,7 +103,7 @@ Web Playerの「音源サーバー」の設定でも、場所の確認と、許�
 
 | フォルダ | 内容 |
 |---|---|
-| `crates/protocol` | メッセージとCBOR |
+| `crates/protocol` | メッセージ、CBOR、圧縮、音の形 |
 | `crates/server` | WebSocket、許可、ダウンロード、音の保存、音源のプロセスの管理、CLI版 |
 | `crates/tray` | elwinduiを使ったタスクトレイ常駐版（`SoraotoSoundServer`） |
 | `crates/plugin` | 音源のプログラムを書くための部品 |

@@ -8,7 +8,7 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use protocol::{Failure, Kind, LAST, Message, Value, event, flow::Inbox, flow::Outbox, instance, map, server, status};
+use protocol::{Failure, Kind, LAST, Message, PACKED, Value, event, flow::Inbox, flow::Outbox, instance, map, pack, server, sound, status};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -38,6 +38,8 @@ const PIECE: usize = 1 << 20;
 const ALIVE: Duration = Duration::from_secs(15);
 const DEAD: Duration = Duration::from_secs(45);
 const WAITS: Duration = Duration::from_secs(300);
+/// How the sound is kept (spec §71.5).
+const FORM: &[u8] = b"source";
 const SET_FILE: i32 = 41;
 const RUN_COMMAND: i32 = 42;
 
@@ -72,9 +74,16 @@ struct Instance {
     place: Place,
     calls: mpsc::UnboundedSender<(Message, Arc<Job>)>,
 }
+/// A site that came in.
+struct Peer {
+    /// The ID of its permission.
+    id: String,
+    /// Both sides may pack their contents.
+    compress: bool,
+}
 struct Line {
     app: Arc<App>,
-    origin: String,
+    peer: Peer,
     out: Arc<Out>,
     instances: Mutex<HashMap<u32, Instance>>,
     jobs: Mutex<HashMap<(u32, u32), Arc<Job>>>,
@@ -84,13 +93,13 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
     let config = WebSocketConfig::default().max_message_size(Some(protocol::HEAD + protocol::PART)).max_frame_size(Some(protocol::HEAD + protocol::PART));
     let (mut to, mut from) = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await.split();
     let mut news = app.news.subscribe();
-    if !hello(&app, &origin, &mut to, &mut from).await {
+    let Some(peer) = hello(&app, &origin, &mut to, &mut from).await else {
         let _ = to.close().await;
         return;
-    }
+    };
     let _connection = app.connect(&origin);
     let out = Arc::new(Out { box_: Mutex::default(), more: Notify::new() });
-    let line = Arc::new(Line { app, origin, out: out.clone(), instances: Mutex::default(), jobs: Mutex::default() });
+    let line = Arc::new(Line { app, peer, out: out.clone(), instances: Mutex::default(), jobs: Mutex::default() });
     let write = async {
         let mut alive = interval(ALIVE);
         loop {
@@ -129,7 +138,7 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
             match n {
                 News::Files(plugin) => line.out.send(Message::event(event::FILES, 0, 0, &map! { "plugin" => plugin })),
                 News::Plugins => line.out.send(Message::event(event::PLUGINS, 0, 0, &Value::Null)),
-                News::Revoked(origin) if origin == line.origin => return,
+                News::Revoked(id) if id == line.peer.id => return,
                 News::Revoked(_) | News::Waiting | News::Connections => {}
                 News::Shutdown => return,
             }
@@ -140,16 +149,17 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
 }
 
 /// Lets a site in that the user allowed. Another one waits for the user.
-async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, from: &mut SplitStream<Socket>) -> bool {
-    let Ok(Some(Ok(Frame::Binary(b)))) = timeout(ALIVE, from.next()).await else { return false };
-    let Some(m) = Message::decode(&b).filter(|m| m.kind == Kind::Call && m.function == server::HELLO && m.flags & LAST != 0) else { return false };
-    let Ok(v) = Value::decode(&m.body) else { return false };
-    let mut key = None;
+async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, from: &mut SplitStream<Socket>) -> Option<Peer> {
+    let Ok(Some(Ok(Frame::Binary(b)))) = timeout(ALIVE, from.next()).await else { return None };
+    let Some(m) = Message::decode(&b).filter(|m| m.kind == Kind::Call && m.function == server::HELLO && m.flags & LAST != 0 && m.flags & PACKED == 0) else { return None };
+    let v = Value::decode(&m.body).ok()?;
+    let (mut key, mut id) = (None, None);
     let answer = async {
         if v.get("version").int() != Some(protocol::VERSION as i128) {
             return Err(Failure::new(status::UNSUPPORTED, format!("the server speaks version {} of the messages", protocol::VERSION)));
         }
-        if !v.get("key").text().is_some_and(|k| app.config.knows(origin, k)) {
+        id = v.get("key").text().and_then(|k| app.config.enter(origin, k));
+        if id.is_none() {
             let (done, answered) = oneshot::channel();
             let waiting = {
                 let mut w = app.waiting.lock().unwrap();
@@ -177,13 +187,15 @@ async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, 
             if !yes {
                 return Err(Failure::new(status::CANCELLED, "the user did not allow this site"));
             }
-            key = Some(app.config.allow(origin)?);
+            let made = app.config.allow(origin)?;
+            (id, key) = (Some(made.0), Some(made.1));
         }
-        Ok(map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "key" => key.take(), "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode())
+        Ok(map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => key.take(), "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode())
     }
     .await;
     let good = answer.is_ok();
-    to.send(Frame::Binary(Message::answer(0, m.call, answer).encode().into())).await.is_ok() && good
+    let sent = to.send(Frame::Binary(Message::answer(0, m.call, answer).encode().into())).await.is_ok();
+    id.filter(|_| sent && good).map(|id| Peer { id, compress: v.get("compress").bool() })
 }
 
 impl Line {
@@ -193,7 +205,7 @@ impl Line {
             i.program.destroy(i.place);
         }
     }
-    fn take(self: &Arc<Self>, m: Message) {
+    fn take(self: &Arc<Self>, mut m: Message) {
         match m.kind {
             Kind::Call => {
                 let job = Arc::new(Job::default());
@@ -201,14 +213,17 @@ impl Line {
                 if m.instance == 0 {
                     let own = self.clone();
                     tokio::spawn(async move {
-                        let answer = own.own(&m, &job).await;
-                        own.answer(&m, answer);
+                        let answer = match own.unpack(&mut m) {
+                            Ok(()) => own.own(&m, &job).await,
+                            Err(e) => Err(e),
+                        };
+                        own.answer(&m, answer).await;
                     });
                     return;
                 }
                 let (id, call) = (m.instance, m.call);
                 if self.instances.lock().unwrap().get(&id).is_none_or(|i| i.calls.send((m, job)).is_err()) {
-                    self.answer(&Message::call(0, id, call, Vec::new()), Err(Failure::new(status::BAD_STATE, "there is no such instance")));
+                    self.finish(Message::answer(id, call, Err(Failure::new(status::BAD_STATE, "there is no such instance"))));
                 }
             }
             Kind::Cancel => {
@@ -225,9 +240,33 @@ impl Line {
             _ => {}
         }
     }
-    fn answer(&self, m: &Message, answer: Answer<Vec<u8>>) {
-        self.jobs.lock().unwrap().remove(&(m.instance, m.call));
-        self.out.send(Message::answer(m.instance, m.call, answer));
+    fn finish(&self, answer: Message) {
+        self.jobs.lock().unwrap().remove(&(answer.instance, answer.call));
+        self.out.send(answer);
+    }
+    async fn answer(&self, m: &Message, answer: Answer<Vec<u8>>) {
+        let mut answer = Message::answer(m.instance, m.call, answer);
+        if self.peer.compress && answer.status == status::OK && !answer.body.is_empty() {
+            let (body, sings) = (std::mem::take(&mut answer.body), m.function == instance::RENDER);
+            let small = tokio::task::spawn_blocking(move || {
+                let arranged = if sings { sound::filter(&body) } else { None };
+                match pack::pack(arranged.as_ref().unwrap_or(&body)) {
+                    Some(p) => (p, LAST | PACKED),
+                    None => (body, LAST),
+                }
+            });
+            match small.await {
+                Ok((body, flags)) => (answer.body, answer.flags) = (body, flags),
+                Err(e) => answer = Message::answer(m.instance, m.call, Err(e.into())),
+            }
+        }
+        self.finish(answer);
+    }
+    fn unpack(&self, m: &mut Message) -> Answer<()> {
+        if m.flags & PACKED != 0 && !self.peer.compress {
+            return Err(invalid("this line does not pack its contents"));
+        }
+        pack::unpack(m, MOST_CONTENT)
     }
     fn progress(&self, m: &Message) -> impl Fn(Value) + Send + Sync + 'static {
         let (out, instance, call) = (self.out.clone(), m.instance, m.call);
@@ -330,18 +369,11 @@ impl Line {
                 Ok(Vec::new())
             }
             LIST_GRANTS => {
-                let mut all: Vec<(String, u64)> = Vec::new();
-                for s in self.app.config.sites() {
-                    if all.iter().all(|a| a.0 != s.origin) {
-                        all.push((s.origin, s.added));
-                    }
-                }
-                done(map! { "sites" => all.into_iter().map(|(origin, added)| { let own = origin == self.origin; map! { "origin" => origin, "added" => added, "own" => own } }).collect::<Vec<_>>() })
+                let all = self.app.config.sites().into_iter().map(|s| map! { "id" => s.id.as_str(), "kind" => "site", "name" => s.origin, "added" => s.added, "used" => s.used, "own" => s.id == self.peer.id });
+                done(map! { "grants" => all.collect::<Vec<_>>() })
             }
             REVOKE_GRANT => {
-                let origin = text("origin")?;
-                self.app.config.revoke(&origin)?;
-                self.app.tell(News::Revoked(origin));
+                self.app.revoke(&text("id")?)?;
                 Ok(Vec::new())
             }
             _ => Err(Failure::new(status::UNSUPPORTED, "the server does not have this function")),
@@ -356,10 +388,13 @@ impl Line {
         let line = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut files: Vec<String> = Vec::new();
-            while let Some((m, job)) = next.recv().await {
+            while let Some((mut m, job)) = next.recv().await {
                 let Some(line) = line.upgrade() else { return };
-                let answer = line.call(&program, place, &m, &job, &mut files).await;
-                line.answer(&m, answer);
+                let answer = match line.unpack(&mut m) {
+                    Ok(()) => line.call(&program, place, &m, &job, &mut files).await,
+                    Err(e) => Err(e),
+                };
+                line.answer(&m, answer).await;
             }
         });
     }
@@ -384,7 +419,7 @@ impl Line {
         }
         let key = (m.function == instance::RENDER).then(|| {
             let mut h = Sha256::new();
-            for part in [p.id.as_bytes(), p.text("version").as_bytes(), files.join("\n").as_bytes(), &body] {
+            for part in [FORM, p.id.as_bytes(), p.text("version").as_bytes(), files.join("\n").as_bytes(), &body] {
                 h.update((part.len() as u64).to_le_bytes());
                 h.update(part);
             }

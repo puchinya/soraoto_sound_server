@@ -11,6 +11,7 @@ license = "MIT"
 protocol = { path = "crates/protocol" }
 plugin = { path = "crates/plugin" }
 server = { path = "crates/server" }
+flate2 = "1"
 sha2 = "0.10"
 serde_json = "1"
 

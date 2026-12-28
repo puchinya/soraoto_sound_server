@@ -20,6 +20,12 @@ impl Lane {
         let i = (seconds * self.hz).floor().max(0.0) as usize;
         self.values.get(i).or(self.values.last()).copied().unwrap_or(0.0)
     }
+    /// On the line from one value to the next.
+    fn between(&self, seconds: f64) -> f64 {
+        let at = (seconds * self.hz).max(0.0);
+        let [now, next] = [0, 1].map(|n| self.values.get(at as usize + n).or(self.values.last()).copied().unwrap_or(0.0));
+        now + (next - now) * at.fract()
+    }
 }
 pub struct Note {
     from: usize,
@@ -137,6 +143,16 @@ impl Phrase {
     pub fn lane(&self, id: u32, usual: f64, seconds: f64) -> f64 {
         self.lanes.iter().find(|l| l.0 == id).map_or(usual, |l| l.1.at(seconds))
     }
+    /// A lane for sound of so many seconds that begins `lead` seconds before the phrase: its values in a second, and the values.
+    pub fn volume(&self, id: u32, lead: f64, seconds: f64) -> (f32, Vec<f32>) {
+        let Some((_, lane)) = self.lanes.iter().find(|l| l.0 == id) else { return (0.0, Vec::new()) };
+        // The last value holds, so one is enough where nothing moves.
+        let mut all: Vec<f32> = (0..=(seconds * lane.hz).ceil() as usize).map(|i| lane.between(i as f64 / lane.hz - lead) as f32).collect();
+        while all.len() > 1 && all[all.len() - 1] == all[all.len() - 2] {
+            all.pop();
+        }
+        if all == [0.0] { (0.0, Vec::new()) } else { (lane.hz as f32, all) }
+    }
     /// Seconds in the phrase of a frame of the score.
     fn seconds(frame: usize) -> f64 {
         (frame as f64 - BEFORE as f64) / FRAMES
@@ -209,6 +225,15 @@ mod tests {
     }
     fn sung(p: &Phrase) -> String {
         p.score(0.0)["notes"].as_array().unwrap().iter().map(|n| format!("{}{}", n["lyric"].as_str().unwrap(), n["frame_length"])).collect::<Vec<_>>().join(" ")
+    }
+    #[test]
+    fn the_volume_begins_with_the_sound() {
+        let mut p = phrase(vec![note(0.0, 1.0, 60.0, None)]).unwrap();
+        p.lanes = vec![(4, Lane { hz: 10.0, values: vec![-6.0, -4.0, 0.0] }), (5, Lane { hz: 10.0, values: vec![0.0; 9] })];
+        assert_eq!(p.volume(4, 0.2, 9.0), (10.0, vec![-6.0, -6.0, -6.0, -4.0, 0.0]));
+        assert_eq!(p.volume(4, 0.25, 9.0).1, [-6.0, -6.0, -6.0, -5.0, -2.0, 0.0]);
+        assert_eq!(p.volume(4, 0.0, 0.1).1, [-6.0, -4.0]);
+        assert_eq!([p.volume(5, 0.2, 9.0), p.volume(6, 0.2, 9.0)], [(0.0, vec![]), (0.0, vec![])]);
     }
     #[test]
     fn words_go_to_the_notes() {

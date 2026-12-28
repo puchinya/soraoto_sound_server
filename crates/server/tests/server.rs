@@ -1,6 +1,6 @@
 //! The whole server with the test instrument, over a real WebSocket. Nothing sounds, and nothing leaves the computer.
 use futures_util::{SinkExt, StreamExt};
-use protocol::{Kind, Message, Value, event, flow::Inbox, flow::Outbox, instance::*, map, server::*, status};
+use protocol::{Kind, Message, Value, event, PACKED, flow::Inbox, flow::Outbox, instance::*, map, pack, server::*, sound, status};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -191,9 +191,17 @@ async fn only_an_allowed_site_comes_in() {
     let call = d.send(HELLO, 0, map! { "version" => 1u32, "key" => key.as_str() }.encode()).await;
     let v = Value::decode(&d.answer(call).await.unwrap()).unwrap();
     let resources = v.get("resources").text().unwrap();
-    assert!((resources.ends_with("/resources") || resources.ends_with("\\resources")) && *v.get("key") == Value::Null);
-    d.send(REVOKE_GRANT, 0, map! { "origin" => SITE }.encode()).await;
+    assert!((resources.ends_with("/resources") || resources.ends_with("\\resources")) && *v.get("key") == Value::Null && !v.get("name").text().unwrap().is_empty());
+    // Each browser has a permission of its own, and only the one that is taken back ends.
+    let (mut other, _) = s.open().await;
+    let grants = d.ask(LIST_GRANTS, Value::Null).await.unwrap();
+    let grants = grants.get("grants").list();
+    assert!(grants.len() == 2 && grants.iter().all(|g| g.get("name").text() == Some(SITE) && g.get("kind").text() == Some("site") && g.get("used").int() >= g.get("added").int()));
+    let own: Vec<_> = grants.iter().filter(|g| g.get("own").bool()).collect();
+    assert_eq!(own.len(), 1);
+    d.send(REVOKE_GRANT, 0, map! { "id" => own[0].get("id").text().unwrap() }.encode()).await;
     while d.step().await {}
+    assert_eq!(other.ask(LIST_GRANTS, Value::Null).await.unwrap().get("grants").list().len(), 1);
     let mut e = s.socket(SITE).await.unwrap();
     e.send(HELLO, 0, map! { "version" => 1u32, "key" => key }.encode()).await;
     e.event(event::WAITING).await;
@@ -219,7 +227,7 @@ async fn instruments_answer_side_by_side_and_can_be_cancelled() {
     let slow = a.render(y, "endless", 60.0).await;
     let short = a.render(y, "la", 61.0).await;
     let body = a.answer(long).await.unwrap();
-    assert_eq!(body.len(), 16 + 48000 * 21 * 4);
+    assert_eq!(body.len(), 32 + 48000 * 21 * 4);
     // The one that waits and the one that works are both taken back.
     for call in [slow, short] {
         a.out.push(Message { kind: Kind::Cancel, ..Message::call(0, y, call, Vec::new()) });
@@ -260,6 +268,41 @@ async fn a_program_that_ends_harms_nobody() {
     // What was made before comes from the disk.
     let call = a.render(x, "la", 60.0).await;
     assert!(a.answer(call).await.unwrap() == first);
+}
+
+#[tokio::test]
+async fn contents_are_packed_where_the_site_wants_it() {
+    let s = start("pack");
+    let (mut a, key) = s.open().await;
+    let mut b = s.socket(SITE).await.unwrap();
+    b.ask(HELLO, map! { "version" => 1u32, "compress" => true, "key" => key }).await.unwrap();
+    let (x, y) = (a.create("processor").await, b.create("processor").await);
+    for (word, most) in [("small", 0.25), ("fine", 0.7), ("la", 1.0)] {
+        let call = a.render(x, word, 60.3).await;
+        let plain = a.answer(call).await.unwrap();
+        let call = b.render(y, word, 60.3).await;
+        while !b.answers.iter().any(|m| m.call == call) {
+            assert!(b.step().await);
+        }
+        let mut m = b.answers.pop().unwrap();
+        assert!(m.flags & PACKED != 0 && (m.body.len() as f64) < plain.len() as f64 * most, "{word}: {} of {}", m.body.len(), plain.len());
+        pack::unpack(&mut m, 1 << 24).unwrap();
+        assert!(m.body == sound::filter(&plain).unwrap());
+    }
+    // A packed call works too, a broken one harms no other, and a line without packing takes none.
+    let words = "a word that comes again and again ".repeat(99);
+    let body = map! { "plugin" => "tone", "more" => words }.encode();
+    let packed = |b: Vec<u8>, call: u32| Message { flags: protocol::LAST | PACKED, ..Message::call(LIST_FILES, 0, call, b) };
+    let small = pack::pack(&body).unwrap();
+    b.out.push(packed(small.clone(), 1001));
+    b.out.push(packed(small[..small.len() - 1].to_vec(), 1002));
+    b.flush().await;
+    assert!(Value::decode(&b.answer(1001).await.unwrap()).is_ok());
+    assert_eq!(b.answer(1002).await.unwrap_err().0, status::INVALID_ARGUMENT);
+    a.out.push(packed(small, 1001));
+    a.flush().await;
+    assert_eq!(a.answer(1001).await.unwrap_err().0, status::INVALID_ARGUMENT);
+    a.ask(PING, Value::Null).await.unwrap();
 }
 
 /// Serves the files of the downloads. `broken` is a file whose hash is wrong.
@@ -364,7 +407,7 @@ async fn in_process_server_tracks_snapshot_and_shuts_down() {
     assert_eq!(snap.plugins.len(), 1);
     assert_eq!(snap.plugins[0].id.as_deref(), Some("tone"));
 
-    let key = running.app.config.allow(SITE).unwrap();
+    let (_, key) = running.app.config.allow(SITE).unwrap();
     assert_eq!(running.app.snapshot().sites.len(), 1);
 
     let mut req = format!("ws://127.0.0.1:{}/v1", snap.port).into_client_request().unwrap();
