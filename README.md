@@ -47,7 +47,7 @@ DMG_PATH=target/release/SoraotoSoundServer-macos.dmg bash scripts/bundle-macos.s
 - 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちの承認/拒否・プラグイン状態・許可済みサイト・ログイン時起動の切り替え）、右クリックでネイティブメニューが開く。
 - 未許可のサイトが接続してきたときは、ブラウザで`/allow`を開かなくても確認コード付きの許可ポップアップが自動で表示され、そのまま「許可する / 断る」を選べる。
 - `SIGNING_IDENTITY="Developer ID Application: ..."` を指定して実行すると、Hardened Runtime有効で署名する（`.dmg` もタイムスタンプ付きで署名する）。指定しなければad-hoc署名する。
-- GitHub Actions（`.github/workflows/check.yml` / `.github/workflows/release.yml`）でもビルド・アプリバンドル生成・`.dmg` 生成・署名・公証・成果物アップロードを行う。Secretsに `APPLE_CERTIFICATE_P12`・`APPLE_CERTIFICATE_PASSWORD`・`APPLE_SIGNING_IDENTITY` を設定するとDeveloper ID署名になり、さらに `APPLE_ID`・`APPLE_TEAM_ID`・`APPLE_APP_PASSWORD`（または `APPLE_API_KEY_P8`・`APPLE_API_KEY_ID`・`APPLE_API_ISSUER_ID`）を設定すると `.app` および `.dmg` の公証（notarization）とステープルまで実行する。`v*` タグのプッシュ時は `release.yml` が公証済み `.dmg` と `.zip` を GitHub Release にアップロードする。
+- GitHub Actions（`.github/workflows/check.yml` / `.github/workflows/release.yml`）でもビルド・アプリバンドル生成・`.dmg` 生成・署名・公証・成果物アップロードを行う。Secretsに `APPLE_CERTIFICATE_P12`・`APPLE_CERTIFICATE_PASSWORD`・`APPLE_SIGNING_IDENTITY` を設定するとDeveloper ID署名になり、さらに `APPLE_ID`・`APPLE_TEAM_ID`・`APPLE_APP_PASSWORD`（または `APPLE_API_KEY_P8`・`APPLE_API_KEY_ID`・`APPLE_API_ISSUER_ID`）を設定すると `.app` および `.dmg` の公証（notarization）とステープルまで実行する。`v*` タグのプッシュ時は `release.yml` が公証済み `.dmg` を GitHub Release にアップロードする。
 
 CLI版・タスクトレイ版ともに、次の引数を受け取る。
 

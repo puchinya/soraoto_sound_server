@@ -77,7 +77,7 @@ jobs:
           ARCHIVE_PATH: target/release/SoraotoSoundServer-notary.zip
         run: bash scripts/bundle-macos.sh
 
-      - name: Notarize, staple, create DMG, and verify macOS distributions
+      - name: Notarize, staple, create DMG, and verify macOS distribution
         env:
           SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -93,6 +93,7 @@ jobs:
             if [[ -n "$KEY_PATH" ]]; then
               rm -f "$KEY_PATH"
             fi
+            rm -f target/release/SoraotoSoundServer-notary.zip
           }
           trap cleanup EXIT
 
@@ -132,9 +133,6 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "target/release/SoraotoSoundServer.app"
           spctl --assess --type execute --verbose=4 "target/release/SoraotoSoundServer.app"
 
-          rm -f target/release/SoraotoSoundServer-macos.zip
-          ditto -c -k --sequesterRsrc --keepParent "target/release/SoraotoSoundServer.app" target/release/SoraotoSoundServer-macos.zip
-
           APP_DIR="target/release/SoraotoSoundServer.app" \
             DMG_PATH="target/release/SoraotoSoundServer-macos.dmg" \
             SIGNING_IDENTITY="$SIGNING_IDENTITY" \
@@ -150,7 +148,7 @@ jobs:
         if: always() && steps.signing.outputs.keychain_path != ''
         run: security delete-keychain "${{ steps.signing.outputs.keychain_path }}" || true
 
-      - name: Upload notarized macOS DMG and zip to GitHub Release
+      - name: Upload notarized macOS DMG to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -158,21 +156,17 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               target/release/SoraotoSoundServer-macos.dmg \
-              target/release/SoraotoSoundServer-macos.zip \
               --clobber
           else
             gh release create "$TAG" \
               target/release/SoraotoSoundServer-macos.dmg \
-              target/release/SoraotoSoundServer-macos.zip \
               --title "$TAG" \
               --generate-notes
           fi
 
-      - name: Upload macOS release artifacts
+      - name: Upload macOS release artifact
         uses: actions/upload-artifact@v4
         with:
           name: SoraotoSoundServer-macos-${{ steps.meta.outputs.tag }}
-          path: |
-            target/release/SoraotoSoundServer-macos.dmg
-            target/release/SoraotoSoundServer-macos.zip
+          path: target/release/SoraotoSoundServer-macos.dmg
           if-no-files-found: error

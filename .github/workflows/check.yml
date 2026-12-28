@@ -55,7 +55,6 @@ jobs:
         env:
           SKIP_BUILD: "1"
           SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
-          ARCHIVE_PATH: target/release/SoraotoSoundServer-macos.zip
         run: bash scripts/bundle-macos.sh
 
       - name: Notarize macOS app, build DMG, and verify (when credentials are configured)
@@ -75,6 +74,7 @@ jobs:
             if [[ -n "$KEY_PATH" ]]; then
               rm -f "$KEY_PATH"
             fi
+            rm -f target/release/SoraotoSoundServer-notary.zip
           }
           trap cleanup EXIT
 
@@ -107,12 +107,12 @@ jobs:
           }
 
           if [[ "$NOTARIZE_MODE" != "none" ]]; then
-            notarize_file target/release/SoraotoSoundServer-macos.zip
+            ditto -c -k --sequesterRsrc --keepParent "target/release/SoraotoSoundServer.app" target/release/SoraotoSoundServer-notary.zip
+            notarize_file target/release/SoraotoSoundServer-notary.zip
+            rm -f target/release/SoraotoSoundServer-notary.zip
             xcrun stapler staple "target/release/SoraotoSoundServer.app"
             xcrun stapler validate "target/release/SoraotoSoundServer.app"
             spctl --assess --type execute --verbose=4 "target/release/SoraotoSoundServer.app"
-            rm -f target/release/SoraotoSoundServer-macos.zip
-            ditto -c -k --sequesterRsrc --keepParent "target/release/SoraotoSoundServer.app" target/release/SoraotoSoundServer-macos.zip
           else
             echo "Notarization secrets not configured; skipping notarization."
           fi
@@ -133,16 +133,9 @@ jobs:
         if: always() && steps.signing.outputs.keychain_path != ''
         run: security delete-keychain "${{ steps.signing.outputs.keychain_path }}" || true
 
-      - name: Upload macOS app bundle zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: SoraotoSoundServer-macos
-          path: target/release/SoraotoSoundServer-macos.zip
-          if-no-files-found: error
-
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SoraotoSoundServer-macos-dmg
+          name: SoraotoSoundServer-macos
           path: target/release/SoraotoSoundServer-macos.dmg
           if-no-files-found: error
