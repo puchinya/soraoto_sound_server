@@ -230,15 +230,18 @@ jobs:
       - name: Upload release assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" \
+              --repo "$GH_REPO" \
               dist/SoraotoSoundServer-macos.dmg \
               dist/SoraotoSoundServer-windows-x64-setup.exe \
               --clobber
           else
             gh release create "$TAG" \
+              --repo "$GH_REPO" \
               dist/SoraotoSoundServer-macos.dmg \
               dist/SoraotoSoundServer-windows-x64-setup.exe \
               --title "$TAG" \
