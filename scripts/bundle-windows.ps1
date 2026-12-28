@@ -46,7 +46,10 @@ $CopyMap = @(
     @{ Source = (Join-Path $OutputDir 'Microsoft.WindowsAppRuntime.Bootstrap.dll'); Dest = 'Microsoft.WindowsAppRuntime.Bootstrap.dll' },
     @{ Source = (Join-Path $OutputDir 'resources.pri'); Dest = 'resources.pri' },
     @{ Source = (Join-Path $OutputDir 'Elwindui.WinUI3.Accessibility.winmd'); Dest = 'Elwindui.WinUI3.Accessibility.winmd' },
-    @{ Source = (Join-Path $RootDir 'LICENSE'); Dest = 'LICENSE' }
+    @{ Source = (Join-Path $RootDir 'LICENSE'); Dest = 'LICENSE.txt' },
+    @{ Source = (Join-Path $RootDir 'THIRD_PARTY_LICENSES.txt'); Dest = 'THIRD_PARTY_LICENSES.txt' },
+    # Keep the version aligned with restore-winui3.ps1.
+    @{ Source = (Join-Path $RootDir '.nuget\packages\microsoft.windowsappsdk\1.8.260209005\license.txt'); Dest = 'WindowsAppSDK.txt' }
 )
 
 foreach ($item in $CopyMap) {

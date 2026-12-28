@@ -89,6 +89,11 @@ impl Options {
     }
 }
 
+/// The license of this program.
+pub const LICENSE: &str = include_str!("../../../LICENSE");
+/// What the program contains from others, with their licenses. `scripts/licenses.py` writes it.
+pub const THIRD_PARTY_LICENSES: &str = include_str!("../../../THIRD_PARTY_LICENSES.txt");
+
 /// The name of this computer, as people know it.
 pub fn computer() -> String {
     #[cfg(unix)]

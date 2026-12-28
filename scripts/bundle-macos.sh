@@ -41,6 +41,8 @@ cp "$TRAY_BIN" "$APP_DIR/Contents/MacOS/SoraotoSoundServer"
 cp "$VOICEVOX_BIN" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
 chmod +x "$APP_DIR/Contents/MacOS/SoraotoSoundServer" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
 
+cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$APP_DIR/Contents/Resources/"
+
 if [[ -f "$ICON_ICNS" ]]; then
     cp "$ICON_ICNS" "$APP_DIR/Contents/Resources/AppIcon.icns"
 elif [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then

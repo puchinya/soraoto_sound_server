@@ -136,4 +136,10 @@ VOICEVOXの音声モデルと`voicevox_onnxruntime`は、このリポジトリ�
 
 ## ライセンス
 
-[MIT](LICENSE)
+[MIT](LICENSE)。配布物に含まれる第三者のソフトとそのライセンスは、[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)にある。どちらも、トレイの「ライセンス」と、CLI版の`soraoto-sound-server --licenses`で見られる。
+
+依存する部品を変えたら、次で作り直す。古いままだとCIが失敗する。
+
+```bash
+python3 scripts/licenses.py
+```
