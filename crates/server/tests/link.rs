@@ -247,7 +247,9 @@ async fn come(s: &Server, key: &Key<'_>, meddle: impl Fn(String) -> String) -> R
     }
     assert_eq!(v.get("relay").get("reason").text(), Some("none"));
     let (to, mut found) = mpsc::unbounded_channel();
-    let pc = PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_handler(Arc::new(Handler(to))).with_udp_addrs(vec!["127.0.0.1:0".to_string()]).build().await.unwrap();
+    // The server tells only its addresses in the network. Windows brings nothing there from the loopback address, and macOS asks the user before a program may listen in the network.
+    let place = if cfg!(windows) { "0.0.0.0:0" } else { "127.0.0.1:0" };
+    let pc = PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_handler(Arc::new(Handler(to))).with_udp_addrs(vec![place.to_string()]).build().await.unwrap();
     let pc: Arc<dyn PeerConnection> = Arc::new(pc);
     let line = pc.create_data_channel("line", Some(RTCDataChannelInit::default())).await.unwrap();
     let offer = pc.create_offer(None).await.unwrap();
