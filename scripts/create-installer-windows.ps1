@@ -24,7 +24,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $SourceDir 'SoraotoSoundServer.exe')
 
 $CargoToml = Get-Content -LiteralPath (Join-Path $RootDir 'Cargo.toml') -Raw
 $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { '0.1.1' }
+$Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { '0.2.0' }
 
 $Iscc = $null
 $IsccCmd = Get-Command iscc -ErrorAction SilentlyContinue

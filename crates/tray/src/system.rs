@@ -334,6 +334,7 @@ mod tests {
             port: Some(47820),
             home: Some(PathBuf::from("/Users/test/a&b")),
             plugins: vec![PathBuf::from("/opt/soraoto-voicevox")],
+            ..Default::default()
         };
         let plist = build_launch_agent_plist(
             Path::new("/Applications/SoraotoSoundServer.app/Contents/MacOS/soraoto-sound-server-tray"),
@@ -353,6 +354,7 @@ mod tests {
             port: Some(47820),
             home: Some(PathBuf::from(r"C:\Users\Test User\.soraoto_sound_server")),
             plugins: vec![PathBuf::from(r"C:\Program Files\Soraoto\soraoto-voicevox.exe")],
+            ..Default::default()
         };
         let cmd = build_windows_run_command(
             Path::new(r"C:\Program Files\Soraoto\SoraotoSoundServer.exe"),

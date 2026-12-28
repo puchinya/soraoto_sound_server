@@ -5,6 +5,7 @@
 - 音源は、WASM Pluginと同じIFを持つ。WebSocketは、その呼び出しを運ぶ。
 - 今ある音源は、VOICEVOXの歌である。VST3とAUは後で加える。
 - `127.0.0.1`だけで待ち受け、利用者が許可したサイトだけが接続できる。
+- QRコードで登録したスマホは、外出先からもWebRTCで接続できる。
 
 macOS (Apple silicon) と Windows (x64) に対応している。
 
@@ -58,7 +59,7 @@ Windows (x64) では WinUI 3 バックエンドを使うため、初回ビルド
 ./scripts/bundle-windows.ps1 -SkipArchive -CreateInstaller
 ```
 
-- 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちの承認/拒否・プラグイン状態・許可済みサイト・ログイン時起動の切り替え）、右クリックでネイティブメニューが開く。
+- 左クリックで状態ポップアップ（稼働状態・接続中サイト・許可待ちの承認/拒否・プラグイン状態・許可済みサイト・ログイン時起動とスリープ禁止の切り替え）、右クリックでネイティブメニューが開く。
 - 未許可のサイトが接続してきたときは、ブラウザで`/allow`を開かなくても確認コード付きの許可ポップアップが自動で表示され、そのまま「許可する / 断る」を選べる。
 - `SIGNING_IDENTITY="Developer ID Application: ..."` を指定して実行すると、macOS版をHardened Runtime有効で署名する（`.dmg` もタイムスタンプ付きで署名する）。指定しなければad-hoc署名する。
 - GitHub Actions（`.github/workflows/check.yml` / `.github/workflows/release.yml`）では macOS と Windows (x64) のビルド・テスト・パッケージ生成を行い、macOS では Secrets に `APPLE_CERTIFICATE_P12`・`APPLE_CERTIFICATE_PASSWORD`・`APPLE_SIGNING_IDENTITY` を設定するとDeveloper ID署名になり、さらに `APPLE_ID`・`APPLE_TEAM_ID`・`APPLE_APP_PASSWORD`（または `APPLE_API_KEY_P8`・`APPLE_API_KEY_ID`・`APPLE_API_ISSUER_ID`）を設定すると `.app` および `.dmg` の公証（notarization）とステープルまで実行する。`v*` タグのプッシュ時は `release.yml` が公証済み macOS `.dmg` と Windows インストーラ（`SoraotoSoundServer-windows-x64-setup.exe`）を GitHub Release にアップロードする。
@@ -70,6 +71,14 @@ CLI版・タスクトレイ版ともに、次の引数を受け取る。
 | `--port 番号` | 待ち受けるポート。書かなければ`config.yaml`の番号で、初めは47810 |
 | `--home フォルダ` | 設定とデータの場所。書かなければ`~/.soraoto_sound_server` |
 | `--plugin プログラム` | 使う音源のプログラム。何度でも書ける。書かなければ、サーバーの隣にある`soraoto-voicevox` |
+
+CLI版だけの引数:
+
+| 引数 | 意味 |
+|---|---|
+| `--pair` | 起動したときに、スマホを登録するQRコードを端末に出す |
+| `--code 登録コード` | 中継を使うための登録コードを登録する。一度登録すれば、次からは要らない |
+| `--licenses` | ライセンスを表示して終わる |
 
 ## Web Playerから使う
 
@@ -89,11 +98,39 @@ CLI版・タスクトレイ版ともに、次の引数を受け取る。
 
 ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への接続を止める。
 
+## スマホから使う
+
+1. トレイの「スマホとつなぐ」を開き、「QRコードを表示」を押す。CLI版では`--pair`を付けて起動する。
+2. スマホのカメラで読み取ると、Web Playerが開いて接続する。QRコードは5分間、1台だけに使える。
+3. 登録されると、PCに端末の名前が出る。覚えがなければ「取り消し」を押す。
+
+登録した端末は、次からQRコードなしで接続できる。同時に5台まで使え、180日使わなかった端末の登録は消える。取り消すと、使っている途中の接続も切れる。
+
+- PCがスリープしていると接続できない。次の「PCをスリープさせない」を使う。
+- 通信は端末とPCの間で暗号化され、できるだけ直接つなぐ。相手を探すために、仲介サーバー(`link.soraoto.app`)を使う。仲介サーバーは内容を読めない。
+- サーバーが仲介サーバーにつなぐのは、登録した端末があるとき、QRコードを出している間、登録コードの登録と状態の確認のときだけである。
+
+回線によっては直接つながらず、中継(TURN)が要る。中継を使うには、配布元から受け取った登録コードを、同じ窓の「中継」か`--code`で登録する。1つの登録コードは1台のPCで使え、別のPCで使うと、前のPCは切断される。今月の使用量と上限も、同じ窓で確認できる。コードがなくても、直接つながるときは使える。
+
+接続ごとの通信量は、経路ごとにこのPCに記録し、90日で消す。`config.yaml`の`record_days`で日数を変えられる。
+
+## PCをスリープさせない
+
+トレイの「起動中はスリープしない」をオンにすると、サーバーの起動中は、操作がなくてもPCが自動でスリープしない。初めはオフで、切り替えはすぐに効く。CLI版では、`config.yaml`に`keep_awake: true`と書いてから起動する。サーバーを終了すると元に戻る。
+
+画面の消灯とロックは、ふだんどおり働く。次のスリープは防げない。
+
+- 自分で選んだスリープ
+- ノートPCのふたを閉じたときのスリープ
+- 電池が少ないとき、または電池で動いているときの、OSによるスリープ
+
 ## 保存する場所
 
 | 場所 | 中身 |
 |---|---|
-| `~/.soraoto_sound_server/config.yaml` | ポートと、許可したサイト |
+| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、許可したサイト |
+| `~/.soraoto_sound_server/devices.json` | 登録した端末と、その鍵。ほかの人に渡さない |
+| `~/.soraoto_sound_server/connections.jsonl` | スマホの接続ごとの通信量の記録 |
 | `~/.soraoto_sound_server/resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約 |
 | `~/.soraoto_sound_server/resources/sounds` | 作った音。1 GBを超えると古いものから消す |
 
@@ -104,7 +141,7 @@ Web Playerの「音源サーバー」の設定でも、場所の確認と、許�
 | フォルダ | 内容 |
 |---|---|
 | `crates/protocol` | メッセージ、CBOR、圧縮、音の形 |
-| `crates/server` | WebSocket、許可、ダウンロード、音の保存、音源のプロセスの管理、CLI版 |
+| `crates/server` | WebSocket、WebRTC、許可、ダウンロード、音の保存、音源のプロセスの管理、CLI版 |
 | `crates/tray` | elwinduiを使ったタスクトレイ常駐版（`SoraotoSoundServer`） |
 | `crates/plugin` | 音源のプログラムを書くための部品 |
 | `crates/voicevox` | VOICEVOXの音源 |
@@ -126,4 +163,10 @@ VOICEVOXの音声モデルと`voicevox_onnxruntime`は、このリポジトリ�
 
 ## ライセンス
 
-[MIT](LICENSE)
+[MIT](LICENSE)。配布物に含まれる第三者のソフトとそのライセンスは、[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)にある。どちらも、トレイの「ライセンス」と、CLI版の`soraoto-sound-server --licenses`で見られる。
+
+依存する部品を変えたら、次で作り直す。古いままだとCIが失敗する。
+
+```bash
+python3 scripts/licenses.py
+```

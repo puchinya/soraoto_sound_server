@@ -47,7 +47,11 @@ pub mod server {
     pub const DESTROY: u16 = 14;
     pub const PING: u16 = 15;
     pub const RESCAN: u16 = 16;
+    pub const CONFIRM: u16 = 17;
+    pub const RENEW_ICE: u16 = 18;
+    pub const RESTART_ICE: u16 = 19;
     pub const MEASURE: u16 = 20;
+    pub const RELAY_STATUS: u16 = 21;
 }
 /// Functions of an instance: those of spec §23.1.2 and the request of a renderer (spec §31.16).
 pub mod instance {

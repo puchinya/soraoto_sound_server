@@ -12,7 +12,7 @@ ICON_ICNS="$ROOT_DIR/crates/tray/assets/AppIcon.icns"
 ICON_PNG="$ROOT_DIR/crates/tray/assets/soraoto-icon-512.png"
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-0.2.0}"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "Building release binaries..."
@@ -40,6 +40,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$TRAY_BIN" "$APP_DIR/Contents/MacOS/SoraotoSoundServer"
 cp "$VOICEVOX_BIN" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
 chmod +x "$APP_DIR/Contents/MacOS/SoraotoSoundServer" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
+
+cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$APP_DIR/Contents/Resources/"
 
 if [[ -f "$ICON_ICNS" ]]; then
     cp "$ICON_ICNS" "$APP_DIR/Contents/Resources/AppIcon.icns"

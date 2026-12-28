@@ -9,6 +9,7 @@ name = "soraoto-sound-server-tray"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 server.workspace = true
 tokio = { version = "1", features = ["sync", "time"] }
 elwindui-custom-controls = { git = "https://github.com/puchinya/elwindui.git", rev = "e00b14e706f621b7ad88f34b68075280311b117e" }

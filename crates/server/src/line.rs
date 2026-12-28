@@ -1,6 +1,8 @@
-//! One WebSocket of a site.
+//! One line: that of a site over a WebSocket, or that of a device over WebRTC (spec §71.9).
 use crate::{
-    App, News, VERSION, door, download, program,
+    App, News, VERSION, door, download,
+    link::Phone,
+    program,
     program::{Place, Program},
     shelf::{Answer, Shelf, hex, invalid},
 };
@@ -22,7 +24,7 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, broadcast, mpsc, oneshot},
     time::{Instant, interval, sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -42,6 +44,42 @@ const WAITS: Duration = Duration::from_secs(300);
 const FORM: &[u8] = b"source";
 const SET_FILE: i32 = 41;
 const RUN_COMMAND: i32 = 42;
+
+/// A device says hello at once.
+const GREET: Duration = Duration::from_secs(10);
+
+/// What comes in on a line: whole messages, or None when it is closed.
+pub trait From: Send {
+    fn next(&mut self) -> impl Future<Output = Option<Vec<u8>>> + Send;
+}
+/// What goes out on a line. False when it is closed.
+pub trait To: Send {
+    fn send(&mut self, message: Vec<u8>) -> impl Future<Output = bool> + Send;
+    /// Shows the other side that the line is there, where the line itself does not.
+    fn alive(&mut self) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+}
+struct FromSocket(SplitStream<Socket>);
+struct ToSocket(SplitSink<Socket, Frame>);
+impl From for FromSocket {
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        match self.0.next().await?.ok()? {
+            Frame::Binary(b) => Some(b.into()),
+            // Nothing to do, but the other side is there.
+            Frame::Ping(_) | Frame::Pong(_) => Some(Vec::new()),
+            _ => None,
+        }
+    }
+}
+impl To for ToSocket {
+    async fn send(&mut self, message: Vec<u8>) -> bool {
+        self.0.send(Frame::Binary(message.into())).await.is_ok()
+    }
+    async fn alive(&mut self) -> bool {
+        self.0.send(Frame::Ping(Vec::new().into())).await.is_ok()
+    }
+}
 
 struct Out {
     box_: Mutex<Outbox>,
@@ -74,12 +112,13 @@ struct Instance {
     place: Place,
     calls: mpsc::UnboundedSender<(Message, Arc<Job>)>,
 }
-/// A site that came in.
-struct Peer {
+/// A site or a device that came in.
+pub struct Peer {
     /// The ID of its permission.
     id: String,
     /// Both sides may pack their contents.
     compress: bool,
+    phone: Option<Arc<Phone>>,
 }
 struct Line {
     app: Arc<App>,
@@ -92,12 +131,17 @@ struct Line {
 pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
     let config = WebSocketConfig::default().max_message_size(Some(protocol::HEAD + protocol::PART)).max_frame_size(Some(protocol::HEAD + protocol::PART));
     let (mut to, mut from) = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await.split();
-    let mut news = app.news.subscribe();
+    let news = app.news.subscribe();
     let Some(peer) = hello(&app, &origin, &mut to, &mut from).await else {
         let _ = to.close().await;
         return;
     };
     let _connection = app.connect(&origin);
+    run(app, peer, ToSocket(to), FromSocket(from), news).await;
+}
+
+/// Serves a peer until the line ends, and says why it did.
+pub async fn run(app: Arc<App>, peer: Peer, mut to: impl To, mut from: impl From, mut news: broadcast::Receiver<News>) -> &'static str {
     let out = Arc::new(Out { box_: Mutex::default(), more: Notify::new() });
     let line = Arc::new(Line { app, peer, out: out.clone(), instances: Mutex::default(), jobs: Mutex::default() });
     let write = async {
@@ -105,28 +149,35 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
         loop {
             let next = out.box_.lock().unwrap().pop();
             let sent = match next {
-                Some(m) => to.send(Frame::Binary(m.encode().into())).await,
+                Some(m) => {
+                    let sent = to.send(m.encode()).await;
+                    if let Some(p) = &line.peer.phone && m.instance == 0 && m.kind == Kind::Return {
+                        p.answered(m.call);
+                    }
+                    sent
+                }
                 None => tokio::select! {
-                    _ = out.more.notified() => Ok(()),
-                    _ = alive.tick() => to.send(Frame::Ping(Vec::new().into())).await,
+                    _ = out.more.notified() => true,
+                    _ = alive.tick() => to.alive().await,
                 },
             };
-            if sent.is_err() {
-                return;
+            if !sent {
+                return "closed";
             }
         }
     };
     let read = async {
         let mut into = Inbox::new(MOST_CONTENT);
-        while let Ok(Some(Ok(frame))) = timeout(DEAD, from.next()).await {
-            let bytes = match frame {
-                Frame::Binary(b) => b,
-                Frame::Ping(_) | Frame::Pong(_) => continue,
-                _ => return,
+        loop {
+            let bytes = match timeout(DEAD, from.next()).await {
+                Ok(Some(b)) if b.is_empty() => continue,
+                Ok(Some(b)) => b,
+                Ok(None) => return "closed",
+                Err(_) => return "silent",
             };
-            let Some(m) = Message::decode(&bytes) else { return };
+            let Some(m) = Message::decode(&bytes) else { return "broken" };
             // Too much in one content ends the line, as nothing on it is right any more.
-            let Ok((whole, back)) = into.take(m) else { return };
+            let Ok((whole, back)) = into.take(m) else { return "broken" };
             back.into_iter().for_each(|b| line.out.send(b));
             if let Some(m) = whole {
                 line.take(m);
@@ -138,26 +189,54 @@ pub async fn serve(app: Arc<App>, stream: TcpStream, origin: String) {
             match n {
                 News::Files(plugin) => line.out.send(Message::event(event::FILES, 0, 0, &map! { "plugin" => plugin })),
                 News::Plugins => line.out.send(Message::event(event::PLUGINS, 0, 0, &Value::Null)),
-                News::Revoked(id) if id == line.peer.id => return,
-                News::Revoked(_) | News::Waiting | News::Connections => {}
-                News::Shutdown => return,
+                News::Revoked(id) if id == line.peer.id => return "revoked",
+                News::Revoked(_) | News::Waiting | News::Connections | News::Awake | News::Link => {}
+                News::Shutdown => break,
             }
         }
+        "stopped"
     };
-    tokio::select! { _ = write => {}, _ = read => {}, _ = hear => {} }
+    let over = async {
+        match &line.peer.phone {
+            Some(p) => p.over().await,
+            None => std::future::pending().await,
+        }
+        "replaced"
+    };
+    let end = tokio::select! { end = write => end, end = read => end, end = hear => end, end = over => end };
     line.end();
+    end
+}
+
+fn right_version(v: &Value) -> Answer<()> {
+    if v.get("version").int() == Some(protocol::VERSION as i128) {
+        return Ok(());
+    }
+    Err(Failure::new(status::UNSUPPORTED, format!("the server speaks version {} of the messages", protocol::VERSION)))
+}
+fn hello_of(b: &[u8]) -> Option<(Message, Value)> {
+    let m = Message::decode(b).filter(|m| m.kind == Kind::Call && m.function == server::HELLO && m.flags & LAST != 0 && m.flags & PACKED == 0)?;
+    let v = Value::decode(&m.body).ok()?;
+    Some((m, v))
+}
+/// Answers the hello of a device, which has shown already who it is.
+pub async fn greet(app: &App, phone: &Arc<Phone>, to: &mut impl To, from: &mut impl From) -> Option<Peer> {
+    let (m, v) = hello_of(&timeout(GREET, from.next()).await.ok()??)?;
+    let answer = right_version(&v).map(|_| {
+        map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => Value::Null, "grant" => phone.grant(), "registration" => app.link.devices.registration(), "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode()
+    });
+    let good = answer.is_ok();
+    let sent = to.send(Message::answer(0, m.call, answer).encode()).await;
+    (sent && good).then(|| Peer { id: phone.id.clone(), compress: v.get("compress").bool(), phone: Some(phone.clone()) })
 }
 
 /// Lets a site in that the user allowed. Another one waits for the user.
 async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, from: &mut SplitStream<Socket>) -> Option<Peer> {
     let Ok(Some(Ok(Frame::Binary(b)))) = timeout(ALIVE, from.next()).await else { return None };
-    let Some(m) = Message::decode(&b).filter(|m| m.kind == Kind::Call && m.function == server::HELLO && m.flags & LAST != 0 && m.flags & PACKED == 0) else { return None };
-    let v = Value::decode(&m.body).ok()?;
+    let (m, v) = hello_of(&b)?;
     let (mut key, mut id) = (None, None);
     let answer = async {
-        if v.get("version").int() != Some(protocol::VERSION as i128) {
-            return Err(Failure::new(status::UNSUPPORTED, format!("the server speaks version {} of the messages", protocol::VERSION)));
-        }
+        right_version(&v)?;
         id = v.get("key").text().and_then(|k| app.config.enter(origin, k));
         if id.is_none() {
             let (done, answered) = oneshot::channel();
@@ -190,12 +269,12 @@ async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, 
             let made = app.config.allow(origin)?;
             (id, key) = (Some(made.0), Some(made.1));
         }
-        Ok(map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => key.take(), "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode())
+        Ok(map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => key.take(), "grant" => Value::Null, "registration" => Value::Null, "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode())
     }
     .await;
     let good = answer.is_ok();
     let sent = to.send(Frame::Binary(Message::answer(0, m.call, answer).encode().into())).await.is_ok();
-    id.filter(|_| sent && good).map(|id| Peer { id, compress: v.get("compress").bool() })
+    id.filter(|_| sent && good).map(|id| Peer { id, compress: v.get("compress").bool(), phone: None })
 }
 
 impl Line {
@@ -286,6 +365,11 @@ impl Line {
         async fn work<T: Send + 'static>(f: impl FnOnce() -> Answer<T> + Send + 'static) -> Answer<T> {
             tokio::task::spawn_blocking(f).await?
         }
+        // Before it has kept its keys, a new device is nobody yet.
+        if self.peer.phone.as_ref().is_some_and(|p| p.is_new()) && !matches!(m.function, CONFIRM | PING) {
+            return Err(Failure::new(status::BAD_STATE, "the device has to confirm its key first"));
+        }
+        let phone = || self.peer.phone.as_ref().ok_or_else(|| Failure::new(status::BAD_STATE, "this line needs no relay"));
         let changed = |p: &Program| self.app.tell(News::Files(p.id.clone()));
         match m.function {
             PING => Ok(Vec::new()),
@@ -375,9 +459,23 @@ impl Line {
                 changed(&p);
                 Ok(Vec::new())
             }
+            CONFIRM => {
+                self.app.link.confirm(&self.app, phone()?)?;
+                Ok(Vec::new())
+            }
+            RENEW_ICE => {
+                phone()?;
+                done(self.app.link.relay(&self.app).await)
+            }
+            RESTART_ICE => {
+                let answer = phone()?.restart(m.call, text("offer")?).await.ok_or_else(|| Failure::new(status::BAD_STATE, "the line has no ways yet"))?;
+                done(map! { "answer" => answer })
+            }
+            RELAY_STATUS => done(self.app.link.status(&self.app).await),
             LIST_GRANTS => {
+                let devices = self.app.link.devices.list().into_iter().map(|d| map! { "own" => d.id == self.peer.id, "id" => d.id, "kind" => "device", "name" => d.name, "added" => d.added, "used" => d.used });
                 let all = self.app.config.sites().into_iter().map(|s| map! { "id" => s.id.as_str(), "kind" => "site", "name" => s.origin, "added" => s.added, "used" => s.used, "own" => s.id == self.peer.id });
-                done(map! { "grants" => all.collect::<Vec<_>>() })
+                done(map! { "grants" => all.chain(devices).collect::<Vec<_>>() })
             }
             REVOKE_GRANT => {
                 self.app.revoke(&text("id")?)?;

@@ -8,6 +8,7 @@
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 mod icon;
+mod phone;
 mod service;
 mod system;
 
@@ -31,12 +32,25 @@ struct TrayRuntime {
     home: PathBuf,
     quitting: bool,
     approval_window: Option<(String, Rc<ApprovalWindow>)>,
+    license_window: Option<Rc<LicenseWindow>>,
+    phones: Rc<phone::PhoneViewModel>,
+    phone_window: Option<Rc<phone::PhoneWindow>>,
     _subscriptions: Vec<Subscription>,
 }
 
 thread_local! {
     static RUNTIME: RefCell<Option<TrayRuntime>> = const { RefCell::new(None) };
     static SYNCING_SWITCHES: Cell<bool> = const { Cell::new(false) };
+}
+
+fn with_runtime<T>(f: impl FnOnce(&mut TrayRuntime) -> Option<T>) -> Option<T> {
+    RUNTIME.with(|rt| rt.borrow_mut().as_mut().and_then(f))
+}
+
+fn show_phones() {
+    if let Some(vm) = with_runtime(|r| Some(r.phones.clone())) {
+        phone::show(&vm);
+    }
 }
 
 fn with_switch_sync_guard(f: impl FnOnce()) {
@@ -212,7 +226,7 @@ mod tray_view_model {
         SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, current_home,
         current_options, format_connections, format_home_display, format_plugin_detail,
         format_plugin_title, icon, parse_port_input, plugin_dot_brush, request_quit, send_command,
-        status_dot_brush, system, update_runtime_home, with_switch_sync_guard,
+        show_licenses, show_phones, status_dot_brush, system, update_runtime_home, with_switch_sync_guard,
     };
 
     struct TrayViewModel {
@@ -273,6 +287,9 @@ mod tray_view_model {
         #[observable(default = false)]
         has_sites: bool,
 
+        #[observable(default = String::new())]
+        phone_line: String,
+
         #[observable(default = 0usize)]
         selected_tab: usize,
 
@@ -287,6 +304,9 @@ mod tray_view_model {
 
         #[observable(default = system::is_login_item_enabled())]
         login_item_enabled: bool,
+
+        #[observable(default = false)]
+        keep_awake: bool,
 
         #[observable(default = String::from("右クリックでメニュー表示"))]
         footer_message: String,
@@ -304,6 +324,13 @@ mod tray_view_model {
             String::from("ログイン時に起動")
         })]
         login_item_label: String,
+
+        #[computed(expr = if keep_awake {
+            String::from("✓ 起動中はスリープしない")
+        } else {
+            String::from("起動中はスリープしない")
+        })]
+        keep_awake_label: String,
 
         #[computed(expr = format!("v{}", server::VERSION))]
         version_label: String,
@@ -420,6 +447,13 @@ mod tray_view_model {
             with_switch_sync_guard(|| {
                 server_switch_on = running;
             });
+            with_switch_sync_guard(|| {
+                keep_awake = snap.keep_awake;
+            });
+            if let Some(reason) = &snap.awake_error {
+                footer_message = format!("スリープを禁止できませんでした: {reason}");
+            }
+            phone_line = crate::phone::summary(&snap.link);
             has_error = err_flag;
             error_text = err_msg;
 
@@ -624,9 +658,39 @@ mod tray_view_model {
             }
         }
 
+        fn apply_keep_awake_switch(&self) {
+            let on = keep_awake;
+            send_command(Command::KeepAwake(on));
+            footer_message = if on {
+                "起動中はスリープしません".to_string()
+            } else {
+                "スリープの禁止をやめました".to_string()
+            };
+        }
+
+        fn toggle_keep_awake(&self) {
+            keep_awake = !keep_awake;
+        }
+
+        fn open_phones(&self) {
+            show_phones();
+        }
+
+        fn open_licenses(&self) {
+            show_licenses();
+        }
+
         fn quit(&self) {
             request_quit();
         }
+    }
+}
+
+/// Only while no window is open.
+fn hide_from_dock() {
+    let open = RUNTIME.with(|rt| rt.borrow().as_ref().is_some_and(|r| r.approval_window.is_some() || r.license_window.is_some() || r.phone_window.is_some()));
+    if !open {
+        elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
     }
 }
 
@@ -641,7 +705,7 @@ fn close_approval_window(refuse_if_open: bool) {
             send_command(Command::AnswerWaiting(false));
         }
         window.close();
-        elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
+        hide_from_dock();
     }
 }
 
@@ -764,7 +828,7 @@ fn on_approval_window_unmount() {
     if was_still_pending {
         send_command(Command::AnswerWaiting(false));
     }
-    elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
+    hide_from_dock();
 }
 
 #[elwindui::component(inherits Window)]
@@ -914,6 +978,145 @@ fn sync_approval_window(vm: &Rc<TrayViewModel>, waiting: Option<&server::Waiting
             close_approval_window(false);
         }
     }
+}
+
+#[elwindui::viewmodel]
+mod license_part_view_model {
+    struct LicensePartViewModel {
+        #[observable(default = String::new())]
+        title: String,
+
+        #[observable(default = String::new())]
+        text: String,
+    }
+
+    impl LicensePartViewModel {}
+}
+
+#[elwindui::viewmodel]
+mod license_view_model {
+    use super::{LicensePartViewModel, license_part, license_parts};
+
+    struct LicenseViewModel {
+        #[observable(default = Vec::new())]
+        parts: Vec<LicensePartViewModel>,
+    }
+
+    impl LicenseViewModel {
+        fn fill(&self) {
+            parts.push(license_part(format!("SoraotoSoundServer v{}", server::VERSION), server::LICENSE.trim().to_string()));
+            for (title, text) in license_parts(server::THIRD_PARTY_LICENSES) {
+                // One block of text can only be so tall.
+                for (i, lines) in text.lines().collect::<Vec<_>>().chunks(200).enumerate() {
+                    let title = if i == 0 { title.clone() } else { format!("{title}（続き）") };
+                    parts.push(license_part(title, lines.join("\n")));
+                }
+            }
+        }
+    }
+}
+
+fn license_part(title: String, text: String) -> Rc<LicensePartViewModel> {
+    let part = LicensePartViewModel::new();
+    part.set_title(title);
+    part.set_text(text);
+    part
+}
+
+/// The titles and texts of `THIRD_PARTY_LICENSES.txt`, which have lines of `=` around the titles.
+fn license_parts(text: &str) -> Vec<(String, String)> {
+    let line = "=".repeat(80);
+    let mut parts = text.split(&line).map(|p| p.trim().to_string());
+    let mut all = vec![("含まれる第三者のソフト".to_string(), parts.next().unwrap_or_default())];
+    if let Some(list) = parts.next() {
+        all[0].1 += &format!("\n\n{list}");
+    }
+    while let (Some(title), Some(text)) = (parts.next(), parts.next()) {
+        all.push((title.lines().collect::<Vec<_>>().join(", "), text));
+    }
+    all
+}
+
+#[elwindui::component(inherits VerticalLayout)]
+struct LicensePart {
+    #[bindable]
+    item: Rc<LicensePartViewModel>,
+
+    body: view! {
+        spacing: 4.0
+
+        TextBlock {
+            text: item.title
+            font_size: 12.5
+            font_weight: FontWeight::SEMI_BOLD
+            text_wrapping: TextWrapping::Wrap
+        }
+        TextBlock {
+            text: item.text
+            font_size: 11.0
+            opacity: 0.8
+            text_wrapping: TextWrapping::Wrap
+        }
+    },
+}
+
+#[elwindui::component]
+impl LicensePart {}
+
+fn on_license_window_unmount() {
+    RUNTIME.with(|rt| rt.borrow_mut().as_mut().and_then(|r| r.license_window.take()));
+    hide_from_dock();
+}
+
+#[elwindui::component(inherits Window)]
+struct LicenseWindow {
+    #[bindable]
+    vm: Rc<LicenseViewModel>,
+
+    body: view! {
+        on_unmount: { on_license_window_unmount(); }
+
+        title: "SoraotoSoundServer — ライセンス"
+        width: 640.0
+        height: 560.0
+        content: Grid {
+            rows: vec![GridLength::Star(1.0)]
+            columns: vec![GridLength::Star(1.0)]
+
+            ScrollView {
+                content: VerticalLayout {
+                    margin: 16.0
+                    spacing: 18.0
+                    for part in vm.parts {
+                        LicensePart {
+                            item: part
+                        }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl LicenseWindow {}
+
+fn show_licenses() {
+    let open = RUNTIME.with(|rt| rt.borrow().as_ref().and_then(|r| r.license_window.clone()));
+    let window = open.unwrap_or_else(|| {
+        let vm = LicenseViewModel::new();
+        vm.fill();
+        let window = elwindui::new!(LicenseWindow(vm: vm));
+        RUNTIME.with(|rt| {
+            if let Some(rt) = rt.borrow_mut().as_mut() {
+                rt.license_window = Some(window.clone());
+            }
+        });
+        window.show();
+        window
+    });
+    system::activate_app();
+    window.base.activate();
 }
 
 #[elwindui::component(inherits Grid)]
@@ -1159,6 +1362,31 @@ struct TrayPopupView {
                     spacing: 8.0
 
                     TextBlock {
+                        text: "スマホ"
+                        font_size: 11.5
+                        font_weight: FontWeight::SEMI_BOLD
+                        opacity: 0.65
+                    }
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: vm.phone_line
+                            font_size: 12.0
+                            text_wrapping: TextWrapping::Wrap
+                        }
+                        Button {
+                            Grid::column: 1
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "スマホとつなぐ"
+                            on_click: vm.open_phones
+                        }
+                    }
+
+                    TextBlock {
                         text: "許可済みサイト"
                         font_size: 11.5
                         font_weight: FontWeight::SEMI_BOLD
@@ -1244,6 +1472,23 @@ struct TrayPopupView {
                         }
                     }
 
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "起動中はスリープしない"
+                            font_size: 12.5
+                        }
+                        ToggleSwitch {
+                            Grid::column: 1
+                            is_on <=> vm.keep_awake
+                            vertical_alignment: VerticalAlignment::Center
+                        }
+                    }
+
                     Rectangle {
                         height: 1.0
                         fill: vm.divider_brush
@@ -1280,6 +1525,12 @@ struct TrayPopupView {
                             text: "config.yaml"
                             on_click: vm.open_config_file
                         }
+                    }
+
+                    Button {
+                        horizontal_alignment: HorizontalAlignment::Stretch
+                        text: "ライセンス"
+                        on_click: vm.open_licenses
                     }
                 }
             }
@@ -1358,6 +1609,10 @@ struct SoundServerTray {
                 on_select: vm.open_allow_page
             }
             MenuItem {
+                text: "スマホとつなぐ"
+                on_select: vm.open_phones
+            }
+            MenuItem {
                 text: "プラグインを再スキャン"
                 icon: Some(IconSource::System(SystemIcon::Search))
                 enabled: vm.is_running
@@ -1376,6 +1631,14 @@ struct SoundServerTray {
             MenuItem {
                 text: vm.login_item_label
                 on_select: vm.toggle_login_item
+            }
+            MenuItem {
+                text: vm.keep_awake_label
+                on_select: vm.toggle_keep_awake
+            }
+            MenuItem {
+                text: "ライセンス"
+                on_select: vm.open_licenses
             }
             MenuItem {
                 text: "終了"
@@ -1414,6 +1677,7 @@ fn main() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
 
+    let phones = phone::PhoneViewModel::new();
     let vm = TrayViewModel::new();
     let vm_for_switches = vm.clone();
     let switch_sub = vm.subscribe_property_changed(move |prop| {
@@ -1423,6 +1687,7 @@ fn main() {
         match prop {
             TrayViewModelProperty::server_switch_on => vm_for_switches.apply_server_switch(),
             TrayViewModelProperty::login_item_enabled => vm_for_switches.apply_login_item_switch(),
+            TrayViewModelProperty::keep_awake => vm_for_switches.apply_keep_awake_switch(),
             _ => {}
         }
     });
@@ -1434,6 +1699,9 @@ fn main() {
             home: initial_home,
             quitting: false,
             approval_window: None,
+            license_window: None,
+            phones: phones.clone(),
+            phone_window: None,
             _subscriptions: vec![switch_sub],
         });
     });
@@ -1444,8 +1712,15 @@ fn main() {
     service::spawn_supervisor(options, cmd_rx, upd_tx);
 
     elwindui::core::task::spawn_local(async move {
+        let mut paired = None;
         while let Some(snapshot) = upd_rx.recv().await {
             let waiting = snapshot.waiting.clone();
+            phones.apply(&snapshot);
+            // The user has to see that somebody new came in.
+            if snapshot.link.paired.is_some() && snapshot.link.paired != paired {
+                phone::show(&phones);
+            }
+            paired = snapshot.link.paired.clone();
             vm.apply_snapshot(snapshot);
             sync_approval_window(&vm, waiting.as_ref());
         }
@@ -1474,6 +1749,14 @@ mod tests {
         assert!(parse_port_input("0").is_err());
         assert!(parse_port_input("70000").is_err());
         assert!(parse_port_input("abc").is_err());
+    }
+
+    #[test]
+    fn every_license_has_its_title() {
+        let parts = license_parts(server::THIRD_PARTY_LICENSES);
+        assert!(parts.len() > 100 && parts[0].1.contains("\ntokio 1."));
+        assert!(parts.iter().all(|(title, text)| !title.is_empty() && !text.is_empty()));
+        assert!(parts.last().unwrap().0 == "Rust standard library");
     }
 
     #[test]
@@ -1513,6 +1796,11 @@ mod tests {
                     added: i as u64,
                 })
                 .collect(),
+            keep_awake: site_count == 1,
+            awake_error: None,
+            link: Default::default(),
+            records: Vec::new(),
+            note: None,
         };
 
         vm.apply_snapshot(make_snap("ready", 2));
@@ -1526,6 +1814,7 @@ mod tests {
         assert_eq!(Rc::as_ptr(&vm.plugins()[0]), first_ptr);
         assert_eq!(vm.plugins()[0].detail(), "稼働中");
         assert_eq!(vm.sites().len(), 1);
+        assert!(vm.keep_awake() && vm.keep_awake_label().starts_with('✓'));
 
         vm.apply_snapshot(make_snap("ready", 0));
         assert_eq!(vm.plugins().len(), 1);
