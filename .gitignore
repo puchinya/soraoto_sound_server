@@ -1,3 +1,4 @@
 /target
 /local
+/.nuget
 .DS_Store

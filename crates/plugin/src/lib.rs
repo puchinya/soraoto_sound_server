@@ -166,6 +166,7 @@ impl Out {
     }
 }
 /// Keeps the pipe for the messages. What a library prints goes to the errors instead.
+#[cfg(unix)]
 fn pipe_out() -> File {
     use std::os::fd::FromRawFd;
     // SAFETY: the descriptors 1 and 2 are open, and nothing else owns the copy.
@@ -173,6 +174,39 @@ fn pipe_out() -> File {
         let own = libc::dup(1);
         libc::dup2(2, 1);
         File::from_raw_fd(own)
+    }
+}
+
+/// Keeps the pipe for the messages. What a library prints goes to the errors instead.
+#[cfg(windows)]
+fn pipe_out() -> File {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe extern "C" {
+        fn _dup2(fd1: i32, fd2: i32) -> i32;
+    }
+
+    // SAFETY: stdout is duplicated into a private handle owned solely by the returned `File`,
+    // then both Win32 STD_OUTPUT_HANDLE and UCRT fd 1 are redirected to stderr so library prints
+    // do not corrupt the framed binary pipe.
+    unsafe {
+        let process = GetCurrentProcess();
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        assert!(stdout != INVALID_HANDLE_VALUE && stdout != 0, "missing stdout handle");
+        let mut own: HANDLE = 0;
+        let ok = DuplicateHandle(process, stdout, process, &mut own, 0, 0, DUPLICATE_SAME_ACCESS);
+        assert!(ok != 0, "DuplicateHandle(stdout) failed");
+
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        if stderr != INVALID_HANDLE_VALUE && stderr != 0 {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, stderr);
+        }
+        let _ = _dup2(2, 1);
+
+        File::from_raw_handle(own as RawHandle)
     }
 }
 

@@ -595,7 +595,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "elwindui"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "elwindui-backend-appkit",
  "elwindui-backend-winui3",
@@ -607,7 +607,7 @@ dependencies = [
 [[package]]
 name = "elwindui-backend-appkit"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "block2",
  "dispatch2",
@@ -626,7 +626,7 @@ dependencies = [
 [[package]]
 name = "elwindui-backend-winui3"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "cc",
  "elwindui-core",
@@ -642,7 +642,7 @@ dependencies = [
 [[package]]
 name = "elwindui-codegen"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -652,7 +652,7 @@ dependencies = [
 [[package]]
 name = "elwindui-core"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "elwindui-macros",
  "flo_curves",
@@ -662,7 +662,7 @@ dependencies = [
 [[package]]
 name = "elwindui-custom-controls"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "elwindui-core",
  "elwindui-macros",
@@ -671,7 +671,7 @@ dependencies = [
 [[package]]
 name = "elwindui-i18n"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "fluent-bundle",
  "unic-langid",
@@ -680,7 +680,7 @@ dependencies = [
 [[package]]
 name = "elwindui-macros"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=e00b14e706f621b7ad88f34b68075280311b117e#e00b14e706f621b7ad88f34b68075280311b117e"
 dependencies = [
  "elwindui-codegen",
  "proc-macro-crate",
@@ -743,7 +743,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1831,6 +1831,7 @@ version = "0.1.1"
 dependencies = [
  "libc",
  "protocol",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2299,6 +2300,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ureq",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2498,10 +2500,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2646,6 +2648,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap 2.15.0",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "toml_writer",
+ "winnow 1.0.5",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "0.7.5+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2736,6 +2753,8 @@ dependencies = [
  "elwindui-custom-controls",
  "server",
  "tokio",
+ "windows-sys 0.52.0",
+ "winresource",
 ]
 
 [[package]]
@@ -3008,7 +3027,7 @@ dependencies = [
  "quote",
  "serde",
  "syn 2.0.119",
- "toml",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
@@ -3404,6 +3423,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
+ "version_check",
 ]
 
 [[package]]

@@ -11,13 +11,17 @@ path = "src/main.rs"
 [dependencies]
 server.workspace = true
 tokio = { version = "1", features = ["sync", "time"] }
-elwindui-custom-controls = { git = "https://github.com/puchinya/elwindui.git", rev = "6eb4d563fc295d1b75625aeb90380dcf2523a6fe" }
+elwindui-custom-controls = { git = "https://github.com/puchinya/elwindui.git", rev = "e00b14e706f621b7ad88f34b68075280311b117e" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "6eb4d563fc295d1b75625aeb90380dcf2523a6fe", features = ["backend-appkit"] }
+elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "e00b14e706f621b7ad88f34b68075280311b117e", features = ["backend-appkit"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "6eb4d563fc295d1b75625aeb90380dcf2523a6fe", features = ["backend-winui3"] }
+elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "e00b14e706f621b7ad88f34b68075280311b117e", features = ["backend-winui3"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ["cfg(rust_analyzer)"] }
