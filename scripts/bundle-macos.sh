@@ -12,7 +12,7 @@ ICON_ICNS="$ROOT_DIR/crates/tray/assets/AppIcon.icns"
 ICON_PNG="$ROOT_DIR/crates/tray/assets/soraoto-icon-512.png"
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "Building release binaries..."
@@ -127,6 +127,11 @@ if [[ -n "${ARCHIVE_PATH:-}" ]]; then
     rm -f "$ARCHIVE_PATH"
     ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ARCHIVE_PATH"
     echo "Created archive: $ARCHIVE_PATH"
+fi
+
+if [[ -n "${DMG_PATH:-}" ]]; then
+    APP_DIR="$APP_DIR" DMG_PATH="$DMG_PATH" SIGNING_IDENTITY="$SIGNING_IDENTITY" \
+        bash "$ROOT_DIR/scripts/create-dmg-macos.sh"
 fi
 
 echo "Done: $APP_DIR"
