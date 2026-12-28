@@ -305,6 +305,30 @@ async fn contents_are_packed_where_the_site_wants_it() {
     a.ask(PING, Value::Null).await.unwrap();
 }
 
+#[tokio::test]
+async fn the_line_can_be_measured() {
+    let s = start("measure");
+    let (_, key) = s.open().await;
+    let mut b = s.socket(SITE).await.unwrap();
+    b.ask(HELLO, map! { "version" => 1u32, "compress" => true, "key" => key }).await.unwrap();
+    let mut last = Vec::new();
+    for size in [0u32, 16 << 10, 1 << 20] {
+        let call = b.send(MEASURE, 0, map! { "size" => size }.encode()).await;
+        while !b.answers.iter().any(|m| m.call == call) {
+            assert!(b.step().await);
+        }
+        let m = b.answers.pop().unwrap();
+        assert!(m.status == status::OK && m.flags & PACKED == 0 && m.body.len() == size as usize);
+        assert!(size == 0 || m.body[..64] != last[..]);
+        last = m.body.iter().take(64).copied().collect();
+        // Noise does not get smaller on its way.
+        assert!(size == 0 || pack::pack(&m.body).is_none());
+    }
+    for v in [map! { "size" => (1u32 << 20) + 1 }, map! { "size" => -1i32 }, map! {}] {
+        assert_eq!(b.ask(MEASURE, v).await.unwrap_err().0, status::INVALID_ARGUMENT);
+    }
+}
+
 /// Serves the files of the downloads. `broken` is a file whose hash is wrong.
 fn shop() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -246,7 +246,8 @@ impl Line {
     }
     async fn answer(&self, m: &Message, answer: Answer<Vec<u8>>) {
         let mut answer = Message::answer(m.instance, m.call, answer);
-        if self.peer.compress && answer.status == status::OK && !answer.body.is_empty() {
+        let measures = m.instance == 0 && m.function == server::MEASURE;
+        if self.peer.compress && !measures && answer.status == status::OK && !answer.body.is_empty() {
             let (body, sings) = (std::mem::take(&mut answer.body), m.function == instance::RENDER);
             let small = tokio::task::spawn_blocking(move || {
                 let arranged = if sings { sound::filter(&body) } else { None };
@@ -292,6 +293,12 @@ impl Line {
             RESCAN => {
                 self.app.scan().await;
                 done(self.app.list())
+            }
+            MEASURE => {
+                let size = v.get("size").int().and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= PIECE).ok_or_else(|| invalid("no size up to 1 MiB"))?;
+                let mut noise = vec![0; size];
+                getrandom::fill(&mut noise).map_err(|e| Failure::new(status::BAD_STATE, e.to_string()))?;
+                Ok(noise)
             }
             GET_ARCHIVE => Ok(program()?.archive.clone()),
             RESTART => {
