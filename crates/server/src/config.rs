@@ -26,11 +26,16 @@ pub struct Settings {
     pub port: u16,
     /// The computer does not fall asleep by itself while the server runs.
     pub keep_awake: bool,
+    /// The broker between a device elsewhere and this server, and the site that the QR code opens.
+    pub broker: String,
+    pub site: String,
+    /// How long the record of each connection of a device stays.
+    pub record_days: u64,
     pub sites: Vec<Site>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: PORT, keep_awake: false, sites: Vec::new() }
+        Self { port: PORT, keep_awake: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), record_days: 90, sites: Vec::new() }
     }
 }
 pub struct Config {
@@ -72,6 +77,11 @@ impl Config {
     }
     pub fn set_keep_awake(&self, on: bool) -> io::Result<()> {
         self.change(|s| s.keep_awake = on)
+    }
+    /// The address of the broker, that of the site, and the days that records stay.
+    pub fn link(&self) -> (String, String, u64) {
+        let all = self.all.lock().unwrap();
+        (all.broker.clone(), all.site.clone(), all.record_days)
     }
     pub fn sites(&self) -> Vec<Site> {
         self.all.lock().unwrap().sites.clone()

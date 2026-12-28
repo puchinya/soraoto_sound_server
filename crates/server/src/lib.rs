@@ -1,16 +1,24 @@
 //! A server on this computer that lets the Web Player of soraotoDSL use its instruments.
 mod awake;
 pub mod config;
+pub mod devices;
 mod door;
 mod download;
 mod line;
+pub mod link;
 mod program;
+mod rtc;
+#[doc(hidden)]
+pub mod seal;
 mod shelf;
+pub mod traffic;
 mod zip;
 
 use awake::Awake;
 use config::Config;
+use devices::Devices;
 use door::Waiting;
+use link::{Link, LinkInfo};
 use program::Program;
 use protocol::{Failure, Value, map};
 use shelf::Sounds;
@@ -36,7 +44,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HOME: &str = ".soraoto_sound_server";
 /// The instruments that come with the server, beside its own file.
 const PROGRAMS: [&str; 1] = ["soraoto-voicevox"];
-pub const USAGE: &str = "soraoto-sound-server [--port NUMBER] [--home FOLDER] [--plugin PROGRAM]...";
+pub const USAGE: &str = "soraoto-sound-server [--port NUMBER] [--home FOLDER] [--plugin PROGRAM]... [--pair] [--code CODE]\nsoraoto-sound-server --licenses";
 
 /// Startup options shared by the CLI and the tray application.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +52,10 @@ pub struct Options {
     pub port: Option<u16>,
     pub home: Option<PathBuf>,
     pub plugins: Vec<PathBuf>,
+    /// Shows a QR code for a phone.
+    pub pair: bool,
+    /// Registers this server for the relay.
+    pub code: Option<String>,
 }
 
 impl Options {
@@ -65,6 +77,8 @@ impl Options {
                 }
                 "--home" => options.home = Some(PathBuf::from(next()?)),
                 "--plugin" => options.plugins.push(PathBuf::from(next()?)),
+                "--pair" => options.pair = true,
+                "--code" => options.code = Some(next()?),
                 _ => return Err(USAGE.to_string()),
             }
         }
@@ -113,6 +127,8 @@ pub enum News {
     Waiting,
     Connections,
     Awake,
+    /// Something about devices, the broker or the QR code.
+    Link,
     Shutdown,
 }
 
@@ -150,6 +166,7 @@ pub struct Snapshot {
     /// The setting, and why the system does not follow it.
     pub keep_awake: bool,
     pub awake_error: Option<String>,
+    pub link: LinkInfo,
 }
 
 pub struct ConnectionGuard {
@@ -178,6 +195,7 @@ pub struct App {
     connections: Mutex<Vec<(u64, String)>>,
     next_connection: AtomicU64,
     awake: Mutex<Result<Option<Awake>, String>>,
+    pub link: Link,
 }
 
 impl App {
@@ -257,8 +275,11 @@ impl App {
         Ok(())
     }
 
+    /// Takes the permission of a site or a device back.
     pub fn revoke(&self, id: &str) -> io::Result<()> {
-        self.config.revoke(id)?;
+        if !self.link.revoke(self, id)? {
+            self.config.revoke(id)?;
+        }
         self.tell(News::Revoked(id.to_string()));
         Ok(())
     }
@@ -312,7 +333,7 @@ impl App {
                 sites.push(SiteInfo { origin: s.origin, added: s.added });
             }
         }
-        Snapshot { port: self.port, home: self.home.clone(), connections, waiting, plugins: self.plugins(), sites, keep_awake: self.config.keep_awake(), awake_error: self.awake.lock().unwrap().as_ref().err().cloned() }
+        Snapshot { port: self.port, home: self.home.clone(), connections, waiting, plugins: self.plugins(), sites, keep_awake: self.config.keep_awake(), awake_error: self.awake.lock().unwrap().as_ref().err().cloned(), link: self.link.info() }
     }
 }
 
@@ -321,6 +342,7 @@ pub struct RunningServer {
     pub app: Arc<App>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+    link: JoinHandle<()>,
 }
 
 impl RunningServer {
@@ -333,6 +355,9 @@ impl RunningServer {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("port {port}: {e}"))?;
         let port = listener.local_addr().map_or(port, |a| a.port());
         let sounds = Sounds::open(home.join("resources/sounds")).map_err(|e| e.to_string())?;
+        let (broker, site, days) = config.link();
+        let devices = Devices::open(home.join("devices.json")).map_err(|e| e.to_string())?;
+        let link = Link::new(devices, traffic::Traffic::open(home.join("connections.jsonl"), days).map_err(|e| e.to_string())?, broker, site);
         let app = Arc::new(App {
             port,
             home,
@@ -346,6 +371,7 @@ impl RunningServer {
             connections: Mutex::default(),
             next_connection: AtomicU64::new(1),
             awake: Mutex::new(Ok(None)),
+            link,
         });
         if let Err(e) = app.follow_keep_awake() {
             eprintln!("the computer may fall asleep: {e}");
@@ -353,6 +379,7 @@ impl RunningServer {
         app.scan().await;
         let (stop, mut stopped) = oneshot::channel();
         let task_app = app.clone();
+        let link = tokio::spawn(link::keep(app.clone()));
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -364,7 +391,7 @@ impl RunningServer {
                 }
             }
         });
-        Ok(Self { app, stop: Some(stop), task: Some(task) })
+        Ok(Self { app, stop: Some(stop), task: Some(task), link })
     }
 
     pub async fn wait(mut self) {
@@ -377,6 +404,7 @@ impl RunningServer {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        self.link.abort();
         self.app.tell(News::Shutdown);
         self.app.stop_all();
         if let Some(task) = self.task.take() {
@@ -390,6 +418,7 @@ impl Drop for RunningServer {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        self.link.abort();
         self.app.tell(News::Shutdown);
         self.app.stop_all();
     }

@@ -1,0 +1,480 @@
+//! A device that comes through a broker of our own, over a real WebRTC line. Nothing leaves the computer.
+use bytes::BytesMut;
+use futures_util::{SinkExt, StreamExt};
+use protocol::{Kind, Message, Value, flow::Inbox, flow::Outbox, instance::RENDER, map, server::*, status};
+use server::{
+    Options, RunningServer,
+    link::Broker as Phase,
+    seal::{self, Seal},
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::tungstenite::{
+    Message as Frame,
+    handshake::server::{Request, Response},
+    protocol::{CloseFrame, frame::coding::CloseCode},
+};
+use webrtc::{
+    data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
+    peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCPeerConnectionIceEvent, RTCSessionDescription},
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+// The broker
+
+#[derive(Default)]
+struct Room {
+    owner: Option<mpsc::UnboundedSender<Frame>>,
+    owners: usize,
+    devices: HashMap<u32, mpsc::UnboundedSender<Frame>>,
+    next: u32,
+    code: bool,
+}
+#[derive(Clone)]
+struct Broker {
+    room: Arc<Mutex<Room>>,
+    port: u16,
+}
+impl Broker {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let own = Self { room: Arc::default(), port: listener.local_addr().unwrap().port() };
+        let broker = own.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let broker = broker.clone();
+                tokio::spawn(async move {
+                    let mut path = String::new();
+                    #[allow(clippy::result_large_err)]
+                    let ws = tokio_tungstenite::accept_hdr_async(s, |r: &Request, a: Response| {
+                        path = r.uri().path().to_string();
+                        Ok(a)
+                    })
+                    .await
+                    .unwrap();
+                    broker.line(ws, path.ends_with("/owner"), path.split('/').nth(3).unwrap().to_string()).await;
+                });
+            }
+        });
+        own
+    }
+    fn status(&self) -> Value {
+        let usage = map! { "used" => 5u32, "cap" => 10u32, "until" => 99u32, "checked" => Value::Null };
+        if self.room.lock().unwrap().code { map! { "relay" => Value::Null, "usage" => usage } } else { map! { "relay" => "none", "usage" => Value::Null } }
+    }
+    async fn line(&self, ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, owner: bool, room: String) {
+        let (mut to, mut from) = ws.split();
+        let (out, mut outs) = mpsc::unbounded_channel::<Frame>();
+        tokio::spawn(async move {
+            while let Some(f) = outs.recv().await {
+                if to.send(f).await.is_err() {
+                    return;
+                }
+            }
+            let _ = to.close().await;
+        });
+        let tell = |v: Value| drop(self.room.lock().unwrap().owner.as_ref().map(|o| o.send(Frame::Binary(v.encode().into()))));
+        if owner {
+            let Some(Ok(Frame::Binary(b))) = from.next().await else { panic!("no secret") };
+            let secret = Value::decode(&b).unwrap().get("own").bytes().unwrap().try_into().unwrap();
+            assert_eq!(seal::text(&seal::room(&secret)), room);
+            {
+                let mut r = self.room.lock().unwrap();
+                (r.owner, r.owners) = (Some(out), r.owners + 1);
+            }
+            tell(map! { "ready" => self.status() });
+            while let Some(Ok(f)) = from.next().await {
+                let Frame::Binary(b) = f else { continue };
+                let v = Value::decode(&b).unwrap();
+                if let (Some(n), Some(data)) = (v.get("peer").int(), v.get("data").bytes()) {
+                    if let Some(d) = self.room.lock().unwrap().devices.get(&(n as u32)) {
+                        let _ = d.send(Frame::Binary(data.to_vec().into()));
+                    }
+                } else if let Some(n) = v.get("left").int() {
+                    self.room.lock().unwrap().devices.remove(&(n as u32));
+                } else if let Some(n) = v.get("relay").int() {
+                    tell(map! { "relay" => n as u32, "value" => map! { "servers" => Vec::<Value>::new(), "until" => Value::Null, "reason" => "none" } });
+                } else if v.get("status").bool() {
+                    tell(map! { "status" => self.status() });
+                } else if let Some(c) = v.get("code").text() {
+                    let good = c == "GOOD";
+                    self.room.lock().unwrap().code |= good;
+                    tell(map! { "code" => good, "reason" => (!good).then_some("wrong") });
+                }
+            }
+            let mut r = self.room.lock().unwrap();
+            (r.owner, r.devices) = (None, HashMap::new());
+        } else {
+            let n = {
+                let mut r = self.room.lock().unwrap();
+                r.next += 1;
+                let n = r.next;
+                r.devices.insert(n, out);
+                n
+            };
+            tell(map! { "joined" => n });
+            while let Some(Ok(f)) = from.next().await {
+                if let Frame::Binary(b) = f {
+                    tell(map! { "peer" => n, "data" => b.to_vec() });
+                }
+            }
+            self.room.lock().unwrap().devices.remove(&n);
+            tell(map! { "left" => n });
+        }
+    }
+    fn close_owner(&self, code: u16) {
+        let r = self.room.lock().unwrap();
+        r.owner.as_ref().unwrap().send(Frame::Close(Some(CloseFrame { code: CloseCode::from(code), reason: "".into() }))).unwrap();
+    }
+}
+
+// The server
+
+struct Server {
+    own: RunningServer,
+    broker: Broker,
+    home: PathBuf,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+async fn start(name: &str) -> Server {
+    let broker = Broker::start().await;
+    let home = std::env::temp_dir().join(format!("sound-link-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), format!("broker: ws://127.0.0.1:{}\n", broker.port)).unwrap();
+    Server { own: run(&home).await, broker, home }
+}
+async fn run(home: &PathBuf) -> RunningServer {
+    let tone = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server")).with_file_name(format!("tone{}", std::env::consts::EXE_SUFFIX));
+    RunningServer::start(Options { port: Some(0), home: Some(home.clone()), plugins: vec![tone], ..Default::default() }).await.unwrap()
+}
+async fn until(what: &str, f: impl Fn() -> bool) {
+    timeout(WAIT, async {
+        while !f() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+impl Server {
+    fn info(&self) -> server::link::LinkInfo {
+        self.own.app.link.info()
+    }
+    /// The secret in a new QR code, when the broker is there.
+    async fn code(&self) -> Vec<u8> {
+        self.own.app.link.show_code(&self.own.app);
+        until("the broker is ready", || self.info().broker == Phase::Ready).await;
+        let url = self.info().qr.unwrap().0;
+        assert!(url.starts_with(&format!("https://soraoto.app/#pair=1.{}.", seal::text(&self.own.app.link.devices.room()))));
+        let last = url.rsplit('.').next().unwrap().to_string();
+        unbase(&last)
+    }
+}
+fn unbase(t: &str) -> Vec<u8> {
+    let all = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bits: Vec<u8> = t.bytes().flat_map(|c| { let v = all.iter().position(|a| *a == c).unwrap() as u8; (0..6).rev().map(move |i| v >> i & 1) }).collect();
+    bits.chunks_exact(8).map(|b| b.iter().fold(0, |a, b| a << 1 | b)).collect()
+}
+
+// The device
+
+struct Handler(mpsc::UnboundedSender<Option<String>>);
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Handler {
+    async fn on_ice_candidate(&self, e: RTCPeerConnectionIceEvent) {
+        let _ = self.0.send(Some(e.candidate.to_json().unwrap().candidate));
+    }
+    async fn on_ice_gathering_state_change(&self, s: RTCIceGatheringState) {
+        if s == RTCIceGatheringState::Complete {
+            let _ = self.0.send(None);
+        }
+    }
+}
+struct Device {
+    pc: Arc<dyn PeerConnection>,
+    line: Arc<dyn DataChannel>,
+    out: Outbox,
+    into: Inbox,
+    next: u32,
+    answers: Vec<Message>,
+}
+#[derive(Clone)]
+struct Key<'a> {
+    kind: &'a str,
+    key: Vec<u8>,
+    device: Option<Vec<u8>>,
+}
+/// Comes in as far as it can. An error is the reason of a refusal, or "gone".
+async fn come(s: &Server, key: &Key<'_>, meddle: impl Fn(String) -> String) -> Result<Device, String> {
+    let room = s.own.app.link.devices.room();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/v1/rooms/{}", s.broker.port, seal::text(&room))).await.unwrap();
+    macro_rules! hear {
+        () => {
+            match timeout(WAIT, ws.next()).await.expect("the server is silent") {
+                Some(Ok(Frame::Binary(b))) => b.to_vec(),
+                _ => return Err("gone".to_string()),
+            }
+        };
+    }
+    let refusal = |v: &Value| v.get("refuse").text().map(str::to_string);
+    let nonce: [u8; 16] = seal::random();
+    let knock = map! { "version" => 1u32, "kind" => key.kind, "device" => key.device.clone(), "nonce" => nonce.to_vec() };
+    ws.send(Frame::Binary(knock.encode().into())).await.unwrap();
+    let v = Value::decode(&hear!()).unwrap();
+    if let Some(r) = refusal(&v) {
+        return Err(r);
+    }
+    let mut seal = Seal::of_device(&key.key, &nonce, v.get("nonce").bytes().unwrap(), key.kind, &room, key.device.as_deref().unwrap_or_default());
+    ws.send(Frame::Binary(seal.close(&map! { "name" => "iPhone" }.encode()).into())).await.unwrap();
+    let v = Value::decode(&seal.open(hear!()).unwrap()).unwrap();
+    if let Some(r) = refusal(&v) {
+        return Err(r);
+    }
+    assert_eq!(v.get("relay").get("reason").text(), Some("none"));
+    let (to, mut found) = mpsc::unbounded_channel();
+    let pc = PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_handler(Arc::new(Handler(to))).with_udp_addrs(vec!["127.0.0.1:0".to_string()]).build().await.unwrap();
+    let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+    let line = pc.create_data_channel("line", Some(RTCDataChannelInit::default())).await.unwrap();
+    let offer = pc.create_offer(None).await.unwrap();
+    let sdp = meddle(offer.sdp.clone());
+    pc.set_local_description(offer).await.unwrap();
+    ws.send(Frame::Binary(seal.close(&map! { "offer" => sdp }.encode()).into())).await.unwrap();
+    let v = Value::decode(&seal.open(hear!()).unwrap()).unwrap();
+    pc.set_remote_description(RTCSessionDescription::answer(v.get("answer").text().unwrap().to_string()).unwrap()).await.unwrap();
+    let mut more = true;
+    let opened = timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                c = found.recv(), if more => {
+                    more = !matches!(c, Some(None) | None);
+                    ws.send(Frame::Binary(seal.close(&map! { "candidate" => c.flatten() }.encode()).into())).await.unwrap();
+                }
+                f = ws.next() => {
+                    let Some(Ok(Frame::Binary(b))) = f else { continue };
+                    let v = Value::decode(&seal.open(b.to_vec()).unwrap()).unwrap();
+                    if let Some(c) = v.get("candidate").text() {
+                        let _ = pc.add_ice_candidate(RTCIceCandidateInit { candidate: c.into(), sdp_mid: Some("0".into()), sdp_mline_index: Some(0), ..Default::default() }).await;
+                    }
+                }
+                e = line.poll() => match e {
+                    Some(DataChannelEvent::OnOpen) => return,
+                    Some(_) => {}
+                    None => std::future::pending().await,
+                }
+            }
+        }
+    })
+    .await;
+    if opened.is_err() {
+        let _ = pc.close().await;
+        return Err("no line".into());
+    }
+    Ok(Device { pc, line, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, answers: Vec::new() })
+}
+impl Device {
+    async fn flush(&mut self) {
+        while let Some(m) = self.out.pop() {
+            let _ = self.line.send(BytesMut::from(&m.encode()[..])).await;
+        }
+    }
+    async fn send(&mut self, function: u16, instance: u32, body: Vec<u8>) -> u32 {
+        self.next += 1;
+        self.out.push(Message::call(function, instance, self.next, body));
+        self.flush().await;
+        self.next
+    }
+    /// False when the line is closed.
+    async fn step(&mut self) -> bool {
+        let b = match timeout(WAIT, self.line.poll()).await.expect("nothing came") {
+            Some(DataChannelEvent::OnMessage(m)) => m.data,
+            Some(DataChannelEvent::OnClose) | None => return false,
+            _ => return true,
+        };
+        let (whole, back) = self.into.take(Message::decode(&b).unwrap()).unwrap();
+        back.into_iter().for_each(|m| self.out.push(m));
+        match whole {
+            Some(m) if m.kind == Kind::Credit => self.out.credit(m.instance, u32::from_le_bytes(m.body.try_into().unwrap()) as usize),
+            Some(m) if m.kind == Kind::Return => self.answers.push(m),
+            _ => {}
+        }
+        self.flush().await;
+        true
+    }
+    async fn answer(&mut self, call: u32) -> Result<Vec<u8>, (i32, String)> {
+        loop {
+            if let Some(i) = self.answers.iter().position(|m| m.call == call) {
+                let m = self.answers.remove(i);
+                return if m.status < 0 { Err((m.status, String::from_utf8(m.body).unwrap())) } else { Ok(m.body) };
+            }
+            assert!(self.step().await, "the line was closed");
+        }
+    }
+    async fn ask(&mut self, function: u16, v: Value) -> Result<Value, (i32, String)> {
+        let call = self.send(function, 0, v.encode()).await;
+        self.answer(call).await.map(|b| if b.is_empty() { Value::Null } else { Value::decode(&b).unwrap() })
+    }
+    async fn hello(&mut self) -> Value {
+        self.ask(HELLO, map! { "version" => 1u32 }).await.unwrap()
+    }
+    async fn ends(&mut self) {
+        while self.step().await {}
+        let _ = self.pc.close().await;
+    }
+}
+fn same(s: String) -> String {
+    s
+}
+/// The keys that a new device gets.
+fn keys(hello: &Value) -> (Key<'static>, Key<'static>) {
+    let (g, r) = (hello.get("grant"), hello.get("registration"));
+    (Key { kind: "device", key: g.get("key").bytes().unwrap().to_vec(), device: Some(g.get("device").bytes().unwrap().to_vec()) }, Key { kind: "registration", key: r.get("key").bytes().unwrap().to_vec(), device: None })
+}
+fn pair(secret: Vec<u8>) -> Key<'static> {
+    Key { kind: "pair", key: secret, device: None }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_pairs_sings_comes_again_and_goes() {
+    let s = start("pair").await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(s.broker.room.lock().unwrap().owners == 0 && s.info().broker == Phase::Off);
+    let code = pair(s.code().await);
+    let mut a = come(&s, &code, same).await.unwrap();
+    let v = a.hello().await;
+    let (key, registration) = keys(&v);
+    assert_eq!(v.get("registration").get("room").bytes().unwrap(), s.own.app.link.devices.room());
+    // Until it has kept its keys, it can do nothing, and nobody else can use the code.
+    assert_eq!(a.ask(LIST_PLUGINS, Value::Null).await.unwrap_err().0, status::BAD_STATE);
+    assert_eq!(come(&s, &code, same).await.err().unwrap(), "busy");
+    assert!(s.info().devices.is_empty() && come(&s, &key, same).await.err().unwrap() == "unknown");
+    a.ask(CONFIRM, Value::Null).await.unwrap();
+    let info = s.info();
+    assert!(info.qr.is_none() && info.devices.len() == 1 && info.devices[0].online && info.advise_awake && info.paired.unwrap().1 == "iPhone");
+    assert_eq!(come(&s, &code, same).await.err().unwrap(), "unknown");
+
+    // The same calls as on a WebSocket, also with much to send.
+    let v = a.ask(CREATE, map! { "plugin" => "tone" }).await.unwrap();
+    let x = v.get("instance").int().unwrap() as u32;
+    let setup = [&2i32.to_le_bytes()[..], &map! { "sample_rate" => 48000.0, "role" => "processor" }.encode()].concat();
+    let call = a.send(protocol::instance::CONTROL, x, setup).await;
+    a.answer(call).await.unwrap();
+    let note = map! { "start" => 0u32, "end" => 48000u32, "pitch" => 60.0, "velocity" => 1.0, "lyric" => map! { "reading" => "long" } };
+    let call = a.send(RENDER, x, map! { "sample_rate" => 48000.0, "length" => 48000u32, "notes" => vec![note] }.encode()).await;
+    assert_eq!(a.answer(call).await.unwrap().len(), 32 + 48000 * 21 * 4);
+    let v = a.ask(LIST_GRANTS, Value::Null).await.unwrap();
+    assert!(v.get("grants").list().len() == 1 && v.get("grants").list()[0].get("own").bool() && v.get("grants").list()[0].get("kind").text() == Some("device"));
+    assert_eq!(a.ask(RENEW_ICE, Value::Null).await.unwrap().get("reason").text(), Some("none"));
+
+    // It looks for the ways again, and the line stays.
+    // Our library drops the way of now with the offer, so it is only set when the answer is there. A browser keeps the way.
+    a.pc.restart_ice().await.unwrap();
+    let offer = a.pc.create_offer(None).await.unwrap();
+    let v = a.ask(RESTART_ICE, map! { "offer" => offer.sdp.clone() }).await.unwrap();
+    let answer = v.get("answer").text().unwrap().to_string();
+    assert!(answer.contains("a=candidate:") && !a.pc.remote_description().await.unwrap().sdp.contains(answer.lines().find(|l| l.starts_with("a=ice-ufrag")).unwrap()));
+    a.pc.set_local_description(offer).await.unwrap();
+    a.pc.set_remote_description(RTCSessionDescription::answer(answer).unwrap()).await.unwrap();
+    a.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+
+    // Its next line takes the place of this one, and the server knows it after a new start as well.
+    let mut b = come(&s, &key, same).await.unwrap();
+    let v = b.hello().await;
+    assert!(*v.get("grant") == Value::Null && v.get("registration").get("generation").int() == Some(1));
+    a.ends().await;
+    until("one is online", || s.info().devices.iter().filter(|d| d.online).count() == 1).await;
+    assert_eq!(server::devices::Devices::open(s.home.join("devices.json")).unwrap().list().len(), 1);
+
+    // Another device of the same user comes without a code.
+    let mut c = come(&s, &registration, same).await.unwrap();
+    let (_, _) = keys(&c.hello().await);
+    c.ask(CONFIRM, Value::Null).await.unwrap();
+    assert_eq!(s.info().devices.len(), 2);
+    // Without its permission the first one goes at once, and the keys that it knows are worth nothing.
+    let id = s.info().devices[0].id.clone();
+    c.ask(REVOKE_GRANT, map! { "id" => id.as_str() }).await.unwrap();
+    b.ends().await;
+    assert_eq!(come(&s, &key, same).await.err().unwrap(), "unknown");
+    assert_eq!(come(&s, &registration, same).await.err().unwrap(), "gone");
+    until("the records", || s.own.app.link.traffic.list().iter().filter(|r| r.end.is_some()).count() == 2).await;
+    let records = s.own.app.link.traffic.list();
+    assert_eq!([records[0].end.as_deref(), records[1].end.as_deref()], [Some("replaced"), Some("revoked")]);
+    assert!(records[0].lan.sent > 4_000_000 && records[0].lan.received > 100 && records[0].relay.sent == 0, "{:?}", records[0]);
+    c.pc.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_else_comes_in() {
+    let s = start("else").await;
+    let code = pair(s.code().await);
+    // A code that was not finished can be used again.
+    let mut a = come(&s, &code, same).await.unwrap();
+    a.hello().await;
+    a.line.close().await.unwrap();
+    a.pc.close().await.unwrap();
+    until("the code is free again", || s.own.app.snapshot().connections.is_empty()).await;
+    assert!(s.info().devices.is_empty());
+    let mut a = come(&s, &code, same).await.unwrap();
+    let (_, registration) = keys(&a.hello().await);
+    // The user has closed the code in the meantime.
+    s.own.app.link.hide_code(&s.own.app);
+    assert_eq!(a.ask(CONFIRM, Value::Null).await.unwrap_err().0, status::BAD_STATE);
+    a.pc.close().await.unwrap();
+    assert!(s.info().devices.is_empty());
+
+    let code = pair(s.code().await);
+    assert_eq!(come(&s, &pair(vec![7; 16]), same).await.err().unwrap(), "gone");
+    // Another certificate than the one in the offer.
+    let other = |sdp: String| sdp.lines().map(|l| if l.starts_with("a=fingerprint:") { format!("a=fingerprint:sha-256 {}\r\n", ["AB"; 32].join(":")) } else { format!("{l}\r\n") }).collect();
+    assert_eq!(come(&s, &code, other).await.err().unwrap(), "no line");
+    // Five devices at once, and not one more.
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        let mut d = come(&s, &registration, same).await.unwrap();
+        d.hello().await;
+        d.ask(CONFIRM, Value::Null).await.unwrap();
+        all.push(d);
+    }
+    assert_eq!(come(&s, &registration, same).await.err().unwrap(), "full");
+    for d in all {
+        d.pc.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_broker_is_there_only_when_it_is_needed() {
+    let s = start("broker").await;
+    let (app, link) = (&s.own.app, &s.own.app.link);
+    assert_eq!(link.register(app, "BAD").await, Err("wrong".into()));
+    assert_eq!(link.register(app, " GOOD ").await, Ok(()));
+    let relay = s.info().relay.unwrap();
+    assert!(relay.reason.is_none() && relay.usage.unwrap().cap == 10);
+    assert_eq!(s.broker.room.lock().unwrap().owners, 1);
+    // Another server uses the code now. This one does not fight for it.
+    s.broker.close_owner(4410);
+    until("the code moved", || s.info().broker == Phase::Moved).await;
+    assert_eq!(link.status(app).await.get("relay").text(), Some("unreachable"));
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(s.broker.room.lock().unwrap().owners, 1);
+    s.code().await;
+    assert_eq!(s.broker.room.lock().unwrap().owners, 2);
+    // A line that breaks off comes again by itself.
+    s.broker.close_owner(1001);
+    until("it comes again", || s.broker.room.lock().unwrap().owners == 3 && s.info().broker == Phase::Ready).await;
+    s.broker.close_owner(4409);
+    until("another program has the room", || s.info().broker == Phase::Replaced).await;
+}

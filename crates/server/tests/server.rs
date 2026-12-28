@@ -421,6 +421,7 @@ async fn in_process_server_tracks_snapshot_and_shuts_down() {
         port: Some(0),
         home: Some(home.clone()),
         plugins: vec![tone],
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -455,6 +456,7 @@ async fn in_process_server_can_answer_waiting_directly() {
         port: Some(0),
         home: Some(home.clone()),
         plugins: vec![tone],
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -510,7 +512,7 @@ async fn the_computer_stays_awake_only_as_long_as_asked() {
     assert!(!keeps_awake(s.child.id()));
 
     // Changed while it runs, and kept for the next time.
-    let options = || server::Options { port: Some(0), home: Some(s.home.clone()), plugins: vec![tone_path()] };
+    let options = || server::Options { port: Some(0), home: Some(s.home.clone()), plugins: vec![tone_path()], ..Default::default() };
     let own = std::process::id();
     let running = server::RunningServer::start(options()).await.unwrap();
     assert!(keeps_awake(own) && running.app.snapshot().keep_awake && running.app.snapshot().awake_error.is_none());
