@@ -18,6 +18,7 @@ elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "6eb4d563fc
 
 [target.'cfg(target_os = "windows")'.dependencies]
 elwindui = { git = "https://github.com/puchinya/elwindui.git", rev = "6eb4d563fc295d1b75625aeb90380dcf2523a6fe", features = ["backend-winui3"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Registry"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ["cfg(rust_analyzer)"] }

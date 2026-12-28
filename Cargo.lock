@@ -1831,6 +1831,7 @@ version = "0.1.1"
 dependencies = [
  "libc",
  "protocol",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2299,6 +2300,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ureq",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2736,6 +2738,7 @@ dependencies = [
  "elwindui-custom-controls",
  "server",
  "tokio",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

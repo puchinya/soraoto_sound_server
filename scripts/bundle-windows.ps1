@@ -1,0 +1,67 @@
+param(
+    [switch]$SkipBuild,
+    [string]$OutputDir = "",
+    [string]$ArchivePath = ""
+)
+
+$ErrorActionPreference = 'Stop'
+
+$RootDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $OutputDir = Join-Path $RootDir 'target\release'
+} else {
+    $OutputDir = [IO.Path]::GetFullPath($OutputDir)
+}
+if ([string]::IsNullOrWhiteSpace($ArchivePath)) {
+    $ArchivePath = Join-Path $OutputDir 'SoraotoSoundServer-windows-x64.zip'
+} else {
+    $ArchivePath = [IO.Path]::GetFullPath($ArchivePath)
+}
+
+if (-not $SkipBuild) {
+    . (Join-Path $PSScriptRoot 'restore-winui3.ps1')
+    Write-Host 'Building Windows release binaries...'
+    & cargo build --release --locked --manifest-path (Join-Path $RootDir 'Cargo.toml') `
+        -p tray --bin soraoto-sound-server-tray `
+        -p server --bin soraoto-sound-server `
+        -p voicevox --bin soraoto-voicevox
+    if ($LASTEXITCODE -ne 0) {
+        throw 'cargo build failed'
+    }
+}
+
+$StageDir = Join-Path $OutputDir 'SoraotoSoundServer'
+if (Test-Path -LiteralPath $StageDir) {
+    Remove-Item -LiteralPath $StageDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+
+$CopyMap = @(
+    @{ Source = (Join-Path $OutputDir 'soraoto-sound-server-tray.exe'); Dest = 'SoraotoSoundServer.exe' },
+    @{ Source = (Join-Path $OutputDir 'soraoto-sound-server.exe'); Dest = 'soraoto-sound-server.exe' },
+    @{ Source = (Join-Path $OutputDir 'soraoto-voicevox.exe'); Dest = 'soraoto-voicevox.exe' },
+    @{ Source = (Join-Path $OutputDir 'Microsoft.Graphics.Canvas.dll'); Dest = 'Microsoft.Graphics.Canvas.dll' },
+    @{ Source = (Join-Path $OutputDir 'Microsoft.WindowsAppRuntime.Bootstrap.dll'); Dest = 'Microsoft.WindowsAppRuntime.Bootstrap.dll' },
+    @{ Source = (Join-Path $OutputDir 'resources.pri'); Dest = 'resources.pri' },
+    @{ Source = (Join-Path $OutputDir 'Elwindui.WinUI3.Accessibility.winmd'); Dest = 'Elwindui.WinUI3.Accessibility.winmd' },
+    @{ Source = (Join-Path $RootDir 'LICENSE'); Dest = 'LICENSE' }
+)
+
+foreach ($item in $CopyMap) {
+    if (-not (Test-Path -LiteralPath $item.Source -PathType Leaf)) {
+        throw "Missing required bundle file: $($item.Source)"
+    }
+    Copy-Item -LiteralPath $item.Source -Destination (Join-Path $StageDir $item.Dest) -Force
+}
+
+$ArchiveParent = Split-Path -Parent $ArchivePath
+if (-not [string]::IsNullOrWhiteSpace($ArchiveParent)) {
+    New-Item -ItemType Directory -Path $ArchiveParent -Force | Out-Null
+}
+if (Test-Path -LiteralPath $ArchivePath) {
+    Remove-Item -LiteralPath $ArchivePath -Force
+}
+
+Write-Host "Creating archive: $ArchivePath..."
+Compress-Archive -Path $StageDir -DestinationPath $ArchivePath -CompressionLevel Optimal
+Write-Host "Done: $ArchivePath"

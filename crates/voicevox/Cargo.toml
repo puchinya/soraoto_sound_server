@@ -15,4 +15,5 @@ serde_json.workspace = true
 voicevox_core = { git = "https://github.com/VOICEVOX/voicevox_core.git", tag = "0.17.2", features = ["load-onnxruntime"] }
 
 [build-dependencies]
+protocol.workspace = true
 soraoto-plugin-build = { git = "https://github.com/puchinya/soraoto_dsl.git", rev = "81b13d5" }

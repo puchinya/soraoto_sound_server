@@ -4,6 +4,7 @@
 //! presenting a status icon in the menu bar / system tray with both a left-click status popup
 //! and a right-click native menu.
 
+#![cfg_attr(all(target_os = "windows", not(debug_assertions), not(test)), windows_subsystem = "windows")]
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 mod icon;

@@ -26,9 +26,13 @@ impl Drop for Server {
         let _ = fs::remove_dir_all(&self.home);
     }
 }
+fn tone_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"))
+        .with_file_name(format!("tone{}", std::env::consts::EXE_SUFFIX))
+}
 fn run(home: &PathBuf) -> (Child, u16) {
     let own = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"));
-    let mut child = Command::new(&own).args(["--port", "0", "--home"]).arg(home).arg("--plugin").arg(own.with_file_name("tone")).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = Command::new(&own).args(["--port", "0", "--home"]).arg(home).arg("--plugin").arg(tone_path()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let port = line.trim().rsplit(':').next().and_then(|p| p.strip_suffix("/v1")).and_then(|p| p.parse().ok()).expect("cargo build first, so that the program tone is there");
@@ -186,7 +190,8 @@ async fn only_an_allowed_site_comes_in() {
     let mut d = s.socket(SITE).await.unwrap();
     let call = d.send(HELLO, 0, map! { "version" => 1u32, "key" => key.as_str() }.encode()).await;
     let v = Value::decode(&d.answer(call).await.unwrap()).unwrap();
-    assert!(v.get("resources").text().unwrap().ends_with("/resources") && *v.get("key") == Value::Null);
+    let resources = v.get("resources").text().unwrap();
+    assert!((resources.ends_with("/resources") || resources.ends_with("\\resources")) && *v.get("key") == Value::Null);
     d.send(REVOKE_GRANT, 0, map! { "origin" => SITE }.encode()).await;
     while d.step().await {}
     let mut e = s.socket(SITE).await.unwrap();
@@ -344,7 +349,7 @@ async fn files_need_consent_and_stay_on_the_server() {
 async fn in_process_server_tracks_snapshot_and_shuts_down() {
     let home = std::env::temp_dir().join(format!("sound-server-inproc-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
-    let tone = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server")).with_file_name("tone");
+    let tone = tone_path();
     let running = server::RunningServer::start(server::Options {
         port: Some(0),
         home: Some(home.clone()),
@@ -378,7 +383,7 @@ async fn in_process_server_tracks_snapshot_and_shuts_down() {
 async fn in_process_server_can_answer_waiting_directly() {
     let home = std::env::temp_dir().join(format!("sound-server-approve-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
-    let tone = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server")).with_file_name("tone");
+    let tone = tone_path();
     let running = server::RunningServer::start(server::Options {
         port: Some(0),
         home: Some(home.clone()),

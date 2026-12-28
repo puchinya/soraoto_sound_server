@@ -139,3 +139,31 @@ jobs:
           name: SoraotoSoundServer-macos
           path: target/release/SoraotoSoundServer-macos.dmg
           if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - run: |
+          rustup update stable
+          rustup default stable
+      - name: Restore WinUI 3 / Win2D NuGet packages
+        run: ./scripts/restore-winui3.ps1
+      - run: cargo build --release --locked
+      - run: cargo build --locked --bin tone
+      - run: cargo test --locked --workspace
+      - name: Bundle Windows release archive
+        run: ./scripts/bundle-windows.ps1 -SkipBuild -ArchivePath target/release/SoraotoSoundServer-windows-x64.zip
+      - name: Upload Windows zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoraotoSoundServer-windows-x64
+          path: target/release/SoraotoSoundServer-windows-x64.zip
+          if-no-files-found: error

@@ -109,7 +109,32 @@ impl Shelf {
         Ok(())
     }
     pub fn free(&self) -> u64 {
-        rustix::fs::statvfs(&self.folder).map_or(u64::MAX, |s| s.f_bavail * s.f_frsize)
+        #[cfg(unix)]
+        {
+            rustix::fs::statvfs(&self.folder).map_or(u64::MAX, |s| s.f_bavail * s.f_frsize)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+            let wide: Vec<u16> = self.folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let mut free_bytes_available: u64 = 0;
+            // SAFETY: `wide` is null-terminated UTF-16 and `free_bytes_available` is a valid out-pointer.
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut free_bytes_available,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 { free_bytes_available } else { u64::MAX }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            u64::MAX
+        }
     }
 
     /// Makes the index right again: files may come and go while the server is not there.

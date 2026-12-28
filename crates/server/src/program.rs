@@ -70,7 +70,11 @@ impl Program {
     /// Asks the program what it is.
     pub async fn open(path: &Path, homes: &Path, told: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
-        let out = Command::new(path).arg("--describe").stdin(Stdio::null()).stderr(Stdio::inherit()).output().await.map_err(|e| fail(e.to_string()))?;
+        let mut cmd = Command::new(path);
+        cmd.arg("--describe").stdin(Stdio::null()).stderr(Stdio::inherit());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd.output().await.map_err(|e| fail(e.to_string()))?;
         let v = Value::decode(&out.stdout).map_err(|_| fail("it does not say what it is".into()))?;
         let bytes = |key: &str| v.get(key).bytes().map(<[u8]>::to_vec).ok_or_else(|| fail(format!("it has no {key}")));
         let (descriptor_bytes, archive) = (bytes("descriptor")?, bytes("archive")?);
@@ -105,7 +109,11 @@ impl Program {
     }
 
     fn start(self: &Arc<Self>, s: &mut State) -> io::Result<()> {
-        let mut child = Command::new(&self.path).env("SORAOTO_HOME", &self.shelf.folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
+        let mut cmd = Command::new(&self.path);
+        cmd.env("SORAOTO_HOME", &self.shelf.folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let mut child = cmd.spawn()?;
         let (mut input, mut output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let (to, mut from) = mpsc::unbounded_channel::<Message>();
         let (stop, stopped) = oneshot::channel();
