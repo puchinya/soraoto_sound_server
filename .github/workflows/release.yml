@@ -187,13 +187,19 @@ jobs:
       - run: cargo build --release --locked
       - run: cargo build --locked --bin tone
       - run: cargo test --locked --workspace
-      - name: Bundle Windows release archive
-        run: ./scripts/bundle-windows.ps1 -SkipBuild -ArchivePath target/release/SoraotoSoundServer-windows-x64.zip
+      - name: Ensure Inno Setup 6 is installed
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup" }
+          }
+      - name: Stage Windows bundle and build Inno Setup installer
+        run: ./scripts/bundle-windows.ps1 -SkipBuild -SkipArchive -CreateInstaller
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
           name: SoraotoSoundServer-windows-x64-${{ steps.meta.outputs.tag }}
-          path: target/release/SoraotoSoundServer-windows-x64.zip
+          path: target/release/SoraotoSoundServer-windows-x64-setup.exe
           if-no-files-found: error
 
   publish:
@@ -229,12 +235,12 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               dist/SoraotoSoundServer-macos.dmg \
-              dist/SoraotoSoundServer-windows-x64.zip \
+              dist/SoraotoSoundServer-windows-x64-setup.exe \
               --clobber
           else
             gh release create "$TAG" \
               dist/SoraotoSoundServer-macos.dmg \
-              dist/SoraotoSoundServer-windows-x64.zip \
+              dist/SoraotoSoundServer-windows-x64-setup.exe \
               --title "$TAG" \
               --generate-notes
           fi

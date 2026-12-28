@@ -1,5 +1,7 @@
 param(
     [switch]$SkipBuild,
+    [switch]$SkipArchive,
+    [switch]$CreateInstaller,
     [string]$OutputDir = "",
     [string]$ArchivePath = ""
 )
@@ -54,14 +56,22 @@ foreach ($item in $CopyMap) {
     Copy-Item -LiteralPath $item.Source -Destination (Join-Path $StageDir $item.Dest) -Force
 }
 
-$ArchiveParent = Split-Path -Parent $ArchivePath
-if (-not [string]::IsNullOrWhiteSpace($ArchiveParent)) {
-    New-Item -ItemType Directory -Path $ArchiveParent -Force | Out-Null
-}
-if (Test-Path -LiteralPath $ArchivePath) {
-    Remove-Item -LiteralPath $ArchivePath -Force
+if (-not $SkipArchive) {
+    $ArchiveParent = Split-Path -Parent $ArchivePath
+    if (-not [string]::IsNullOrWhiteSpace($ArchiveParent)) {
+        New-Item -ItemType Directory -Path $ArchiveParent -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $ArchivePath) {
+        Remove-Item -LiteralPath $ArchivePath -Force
+    }
+
+    Write-Host "Creating archive: $ArchivePath..."
+    Compress-Archive -Path $StageDir -DestinationPath $ArchivePath -CompressionLevel Optimal
+    Write-Host "Done: $ArchivePath"
+} else {
+    Write-Host "Staged directory ready: $StageDir"
 }
 
-Write-Host "Creating archive: $ArchivePath..."
-Compress-Archive -Path $StageDir -DestinationPath $ArchivePath -CompressionLevel Optimal
-Write-Host "Done: $ArchivePath"
+if ($CreateInstaller) {
+    & (Join-Path $PSScriptRoot 'create-installer-windows.ps1') -SourceDir $StageDir -OutputDir $OutputDir
+}
