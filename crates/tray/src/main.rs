@@ -8,6 +8,7 @@
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 mod icon;
+mod phone;
 mod service;
 mod system;
 
@@ -32,12 +33,24 @@ struct TrayRuntime {
     quitting: bool,
     approval_window: Option<(String, Rc<ApprovalWindow>)>,
     license_window: Option<Rc<LicenseWindow>>,
+    phones: Rc<phone::PhoneViewModel>,
+    phone_window: Option<Rc<phone::PhoneWindow>>,
     _subscriptions: Vec<Subscription>,
 }
 
 thread_local! {
     static RUNTIME: RefCell<Option<TrayRuntime>> = const { RefCell::new(None) };
     static SYNCING_SWITCHES: Cell<bool> = const { Cell::new(false) };
+}
+
+fn with_runtime<T>(f: impl FnOnce(&mut TrayRuntime) -> Option<T>) -> Option<T> {
+    RUNTIME.with(|rt| rt.borrow_mut().as_mut().and_then(f))
+}
+
+fn show_phones() {
+    if let Some(vm) = with_runtime(|r| Some(r.phones.clone())) {
+        phone::show(&vm);
+    }
 }
 
 fn with_switch_sync_guard(f: impl FnOnce()) {
@@ -213,7 +226,7 @@ mod tray_view_model {
         SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, current_home,
         current_options, format_connections, format_home_display, format_plugin_detail,
         format_plugin_title, icon, parse_port_input, plugin_dot_brush, request_quit, send_command,
-        show_licenses, status_dot_brush, system, update_runtime_home, with_switch_sync_guard,
+        show_licenses, show_phones, status_dot_brush, system, update_runtime_home, with_switch_sync_guard,
     };
 
     struct TrayViewModel {
@@ -273,6 +286,9 @@ mod tray_view_model {
 
         #[observable(default = false)]
         has_sites: bool,
+
+        #[observable(default = String::new())]
+        phone_line: String,
 
         #[observable(default = 0usize)]
         selected_tab: usize,
@@ -437,6 +453,7 @@ mod tray_view_model {
             if let Some(reason) = &snap.awake_error {
                 footer_message = format!("スリープを禁止できませんでした: {reason}");
             }
+            phone_line = crate::phone::summary(&snap.link);
             has_error = err_flag;
             error_text = err_msg;
 
@@ -655,6 +672,10 @@ mod tray_view_model {
             keep_awake = !keep_awake;
         }
 
+        fn open_phones(&self) {
+            show_phones();
+        }
+
         fn open_licenses(&self) {
             show_licenses();
         }
@@ -667,7 +688,7 @@ mod tray_view_model {
 
 /// Only while no window is open.
 fn hide_from_dock() {
-    let open = RUNTIME.with(|rt| rt.borrow().as_ref().is_some_and(|r| r.approval_window.is_some() || r.license_window.is_some()));
+    let open = RUNTIME.with(|rt| rt.borrow().as_ref().is_some_and(|r| r.approval_window.is_some() || r.license_window.is_some() || r.phone_window.is_some()));
     if !open {
         elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
     }
@@ -1341,6 +1362,31 @@ struct TrayPopupView {
                     spacing: 8.0
 
                     TextBlock {
+                        text: "スマホ"
+                        font_size: 11.5
+                        font_weight: FontWeight::SEMI_BOLD
+                        opacity: 0.65
+                    }
+                    Grid {
+                        columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                        column_spacing: 8.0
+
+                        TextBlock {
+                            Grid::column: 0
+                            vertical_alignment: VerticalAlignment::Center
+                            text: vm.phone_line
+                            font_size: 12.0
+                            text_wrapping: TextWrapping::Wrap
+                        }
+                        Button {
+                            Grid::column: 1
+                            vertical_alignment: VerticalAlignment::Center
+                            text: "スマホとつなぐ"
+                            on_click: vm.open_phones
+                        }
+                    }
+
+                    TextBlock {
                         text: "許可済みサイト"
                         font_size: 11.5
                         font_weight: FontWeight::SEMI_BOLD
@@ -1563,6 +1609,10 @@ struct SoundServerTray {
                 on_select: vm.open_allow_page
             }
             MenuItem {
+                text: "スマホとつなぐ"
+                on_select: vm.open_phones
+            }
+            MenuItem {
                 text: "プラグインを再スキャン"
                 icon: Some(IconSource::System(SystemIcon::Search))
                 enabled: vm.is_running
@@ -1627,6 +1677,7 @@ fn main() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
 
+    let phones = phone::PhoneViewModel::new();
     let vm = TrayViewModel::new();
     let vm_for_switches = vm.clone();
     let switch_sub = vm.subscribe_property_changed(move |prop| {
@@ -1649,6 +1700,8 @@ fn main() {
             quitting: false,
             approval_window: None,
             license_window: None,
+            phones: phones.clone(),
+            phone_window: None,
             _subscriptions: vec![switch_sub],
         });
     });
@@ -1659,8 +1712,15 @@ fn main() {
     service::spawn_supervisor(options, cmd_rx, upd_tx);
 
     elwindui::core::task::spawn_local(async move {
+        let mut paired = None;
         while let Some(snapshot) = upd_rx.recv().await {
             let waiting = snapshot.waiting.clone();
+            phones.apply(&snapshot);
+            // The user has to see that somebody new came in.
+            if snapshot.link.paired.is_some() && snapshot.link.paired != paired {
+                phone::show(&phones);
+            }
+            paired = snapshot.link.paired.clone();
             vm.apply_snapshot(snapshot);
             sync_approval_window(&vm, waiting.as_ref());
         }
@@ -1738,6 +1798,9 @@ mod tests {
                 .collect(),
             keep_awake: site_count == 1,
             awake_error: None,
+            link: Default::default(),
+            records: Vec::new(),
+            note: None,
         };
 
         vm.apply_snapshot(make_snap("ready", 2));

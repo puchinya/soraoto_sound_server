@@ -2364,7 +2364,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
  "protocol",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flate2",
 ]
@@ -3230,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3730,7 +3730,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tone"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "plugin",
  "protocol",
@@ -3768,8 +3768,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tray"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
+ "chrono",
  "elwindui",
  "elwindui-custom-controls",
  "server",
@@ -3993,7 +3994,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicevox"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "plugin",
  "protocol",

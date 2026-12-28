@@ -194,6 +194,12 @@ impl Link {
     pub fn show_code(&self, app: &App) {
         let code = Code { secret: seal::random(), ends: Instant::now() + QR, until: now() + QR.as_millis() as u64, user: None };
         self.want(app, |s| (s.qr, s.paired) = (Some(code), None));
+        // Nothing else says that its time is over.
+        let news = app.news.clone();
+        tokio::spawn(async move {
+            sleep(QR + Duration::from_millis(10)).await;
+            let _ = news.send(News::Link);
+        });
     }
     pub fn hide_code(&self, app: &App) {
         self.set(app, |s| s.qr = None);
@@ -381,12 +387,21 @@ static TLS: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
     Arc::new(config.with_root_certificates(roots).with_no_client_auth())
 });
 
-/// Keeps the line to the broker as long as somebody needs it.
+/// Keeps the line to the broker as long as somebody needs it, and lets go of what is old once a day.
 pub async fn keep(app: Arc<App>) {
+    let tidy = async {
+        let mut day = interval(Duration::from_secs(86_400));
+        loop {
+            day.tick().await;
+            old(&app);
+        }
+    };
+    tokio::join!(tidy, stay(app.clone()));
+}
+async fn stay(app: Arc<App>) {
     let link = &app.link;
     let Some(mut asked) = link.asked.lock().unwrap().take() else { return };
     let mut failures = 0u32;
-    let mut tidy = interval(Duration::from_secs(86_400));
     loop {
         while !link.wanted() {
             let now = link.state.lock().unwrap().broker.clone();
@@ -398,7 +413,6 @@ pub async fn keep(app: Arc<App>) {
                 _ = link.changed.notified() => {}
                 // Whoever asks without being allowed to connect hears nothing, and so knows it.
                 Some(ask) = asked.recv(), if taken => drop(ask),
-                _ = tidy.tick() => old(&app),
             }
         }
         link.set(&app, |s| s.broker = Broker::Connecting);

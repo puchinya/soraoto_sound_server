@@ -1,7 +1,7 @@
 //! Background server supervisor bridging `server::RunningServer` and the ElwindUI UI thread.
 
-use server::{Options, PluginInfo, RunningServer, SiteInfo, WaitingInfo};
-use std::path::PathBuf;
+use server::{App, Options, PluginInfo, RunningServer, SiteInfo, WaitingInfo, link::LinkInfo, traffic::Record};
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +23,10 @@ pub struct UiSnapshot {
     pub sites: Vec<SiteInfo>,
     pub keep_awake: bool,
     pub awake_error: Option<String>,
+    pub link: LinkInfo,
+    pub records: Vec<Record>,
+    /// The answer to what the user asked of the broker.
+    pub note: Option<String>,
 }
 
 impl UiSnapshot {
@@ -40,11 +44,18 @@ impl UiSnapshot {
             sites: Vec::new(),
             keep_awake: config.is_some_and(|c| c.keep_awake()),
             awake_error: None,
+            link: LinkInfo::default(),
+            records: Vec::new(),
+            note: None,
         }
     }
 
     fn from_running(running: &RunningServer) -> Self {
-        let snap = running.app.snapshot();
+        Self::from_app(&running.app)
+    }
+
+    fn from_app(app: &App) -> Self {
+        let snap = app.snapshot();
         Self {
             phase: ServerPhase::Running,
             port: Some(snap.port),
@@ -55,6 +66,9 @@ impl UiSnapshot {
             sites: snap.sites,
             keep_awake: snap.keep_awake,
             awake_error: snap.awake_error,
+            link: snap.link,
+            records: app.link.traffic.list(),
+            note: None,
         }
     }
 }
@@ -69,7 +83,21 @@ pub enum Command {
     RestartPlugin(String),
     RevokeSite(String),
     AnswerWaiting(bool),
+    ShowCode,
+    HideCode,
+    Reconnect,
+    /// The user has seen the device that came in, and the advice.
+    SeenPhone,
+    RevokeDevice(String),
+    RegisterCode(String),
+    CheckRelay,
     Shutdown(oneshot::Sender<()>),
+}
+
+fn with(running: &Option<RunningServer>, f: impl FnOnce(&Arc<App>)) {
+    if let Some(server) = running {
+        f(&server.app);
+    }
 }
 
 pub fn spawn_supervisor(
@@ -235,6 +263,32 @@ pub fn spawn_supervisor(
                         send(UiSnapshot::from_running(server));
                     }
                 }
+                // The news of these come by themselves.
+                Command::ShowCode => with(&running, |app| app.link.show_code(app)),
+                Command::HideCode => with(&running, |app| {
+                    if app.link.info().qr.is_some() {
+                        app.link.hide_code(app);
+                    }
+                }),
+                Command::Reconnect => with(&running, |app| app.link.reconnect(app)),
+                Command::SeenPhone => with(&running, |app| app.link.seen(app)),
+                Command::RevokeDevice(id) => with(&running, |app| drop(app.revoke(&id))),
+                // The broker may take a while, and the rest goes on.
+                Command::RegisterCode(code) => with(&running, |app| {
+                    let (app, updates) = (app.clone(), updates.clone());
+                    elwindui::core::task::spawn_background(async move {
+                        let note = crate::phone::code_line(&app.link.register(&app, &code).await);
+                        let _ = updates.send(UiSnapshot { note: Some(note), ..UiSnapshot::from_app(&app) });
+                    });
+                }),
+                Command::CheckRelay => with(&running, |app| {
+                    let (app, updates) = (app.clone(), updates.clone());
+                    elwindui::core::task::spawn_background(async move {
+                        let status = app.link.status(&app).await;
+                        let note = if status.get("relay").text() == Some("unreachable") { "仲介サーバーにつながりません" } else { "確認しました" };
+                        let _ = updates.send(UiSnapshot { note: Some(note.into()), ..UiSnapshot::from_app(&app) });
+                    });
+                }),
                 Command::Shutdown(done) => {
                     stop_server(&mut running, &mut news_rx).await;
                     let _ = done.send(());
