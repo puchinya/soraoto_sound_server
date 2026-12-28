@@ -595,7 +595,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "elwindui"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "elwindui-backend-appkit",
  "elwindui-backend-winui3",
@@ -607,7 +607,7 @@ dependencies = [
 [[package]]
 name = "elwindui-backend-appkit"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "block2",
  "dispatch2",
@@ -626,7 +626,7 @@ dependencies = [
 [[package]]
 name = "elwindui-backend-winui3"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "cc",
  "elwindui-core",
@@ -642,7 +642,7 @@ dependencies = [
 [[package]]
 name = "elwindui-codegen"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -652,7 +652,7 @@ dependencies = [
 [[package]]
 name = "elwindui-core"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "elwindui-macros",
  "flo_curves",
@@ -662,7 +662,7 @@ dependencies = [
 [[package]]
 name = "elwindui-custom-controls"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "elwindui-core",
  "elwindui-macros",
@@ -671,7 +671,7 @@ dependencies = [
 [[package]]
 name = "elwindui-i18n"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "fluent-bundle",
  "unic-langid",
@@ -680,7 +680,7 @@ dependencies = [
 [[package]]
 name = "elwindui-macros"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=bd7b3d532ec3827fd334f180429ff387337047fe#bd7b3d532ec3827fd334f180429ff387337047fe"
+source = "git+https://github.com/puchinya/elwindui.git?rev=6eb4d563fc295d1b75625aeb90380dcf2523a6fe#6eb4d563fc295d1b75625aeb90380dcf2523a6fe"
 dependencies = [
  "elwindui-codegen",
  "proc-macro-crate",
@@ -1827,7 +1827,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "protocol",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "quote"
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "futures-util",
@@ -2692,7 +2692,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tone"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin",
  "protocol",
@@ -2730,7 +2730,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tray"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "elwindui",
  "elwindui-custom-controls",
@@ -2918,7 +2918,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicevox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin",
  "protocol",
