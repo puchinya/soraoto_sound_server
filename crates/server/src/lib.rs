@@ -87,11 +87,21 @@ impl Options {
     }
 }
 
+/// The name of this computer, as people know it.
+pub fn computer() -> String {
+    #[cfg(unix)]
+    let name = rustix::system::uname().nodename().to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    name.trim_end_matches(".local").to_string()
+}
+
 /// What every line and status observer hears.
 #[derive(Clone)]
 pub enum News {
     Files(String),
     Plugins,
+    /// The permission with this ID is gone.
     Revoked(String),
     Waiting,
     Connections,
@@ -235,10 +245,15 @@ impl App {
         Ok(())
     }
 
-    pub fn revoke_site(&self, origin: &str) -> io::Result<()> {
-        self.config.revoke(origin)?;
-        self.tell(News::Revoked(origin.to_string()));
+    pub fn revoke(&self, id: &str) -> io::Result<()> {
+        self.config.revoke(id)?;
+        self.tell(News::Revoked(id.to_string()));
         Ok(())
+    }
+
+    /// Takes the permission back from all browsers of a site.
+    pub fn revoke_site(&self, origin: &str) -> io::Result<()> {
+        self.config.sites().iter().filter(|s| s.origin == origin).try_for_each(|s| self.revoke(&s.id))
     }
 
     /// Directly answers the currently waiting site approval request without going through `/allow`.

@@ -7,13 +7,18 @@ use std::{fs, io, path::PathBuf, sync::Mutex};
 pub const PORT: u16 = 47810;
 const HEAD: &str = "# The settings of soraoto_sound_server. The server writes this file again when a site is allowed or removed.\n";
 
-/// A site that the user allowed. Only the hash of its key is kept.
+/// A browser that the user allowed to use the server from a site. Only the hash of its key is kept.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Site {
+    #[serde(default = "id")]
+    pub id: String,
     pub origin: String,
     pub key_sha256: String,
     /// Milliseconds since 1970.
     pub added: u64,
+    /// When it came in the last time.
+    #[serde(default)]
+    pub used: u64,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,6 +39,9 @@ pub fn random(bytes: usize) -> String {
     let mut b = vec![0; bytes];
     getrandom::fill(&mut b).expect("random numbers of the system");
     hex(&b)
+}
+fn id() -> String {
+    random(16)
 }
 fn hash(key: &str) -> String {
     hex(&Sha256::digest(key))
@@ -69,18 +77,22 @@ impl Config {
         fs::set_permissions(&self.file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         Ok(())
     }
-    pub fn knows(&self, origin: &str, key: &str) -> bool {
+    /// The ID of a site that comes in, when the user has allowed it with this key.
+    pub fn enter(&self, origin: &str, key: &str) -> Option<String> {
         let hash = hash(key);
-        self.all.lock().unwrap().sites.iter().any(|s| s.origin == origin && s.key_sha256 == hash)
+        let id = self.sites().into_iter().find(|s| s.origin == origin && s.key_sha256 == hash)?.id;
+        // It may come in even if nobody can note when.
+        let _ = self.change(|s| s.sites.iter_mut().filter(|s| s.id == id).for_each(|s| s.used = now()));
+        Some(id)
     }
-    /// Gives the site a new key. Another browser on this computer keeps its own.
-    pub fn allow(&self, origin: &str) -> io::Result<String> {
-        let key = random(32);
-        self.change(|s| s.sites.push(Site { origin: origin.into(), key_sha256: hash(&key), added: now() }))?;
-        Ok(key)
+    /// Gives the site an ID and a new key. Another browser on this computer keeps its own.
+    pub fn allow(&self, origin: &str) -> io::Result<(String, String)> {
+        let (id, key, now) = (id(), random(32), now());
+        self.change(|s| s.sites.push(Site { id: id.clone(), origin: origin.into(), key_sha256: hash(&key), added: now, used: now }))?;
+        Ok((id, key))
     }
-    pub fn revoke(&self, origin: &str) -> io::Result<()> {
-        self.change(|s| s.sites.retain(|s| s.origin != origin))
+    pub fn revoke(&self, id: &str) -> io::Result<()> {
+        self.change(|s| s.sites.retain(|s| s.id != id))
     }
 }
 
@@ -103,6 +115,21 @@ mod tests {
         assert_eq!(reloaded.port(), 47811);
         assert_eq!(reloaded.sites().len(), 1);
         assert_eq!(reloaded.sites()[0].origin, "https://example.com");
+        assert_eq!(reloaded.sites()[0].id, cfg.sites()[0].id);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_site_without_an_id_gets_one_that_stays() {
+        let file = std::env::temp_dir().join(format!("soraoto_config_test_{}.yaml", random(8)));
+        fs::write(&file, format!("port: 47810\nsites:\n- origin: https://example.com\n  key_sha256: {}\n  added: 5\n", hash("k"))).unwrap();
+        let first = Config::open(file.clone()).unwrap();
+        let id = first.enter("https://example.com", "k").unwrap();
+        assert!(first.enter("https://example.com", "other").is_none() && first.enter("https://other.example", "k").is_none());
+        let again = Config::open(file.clone()).unwrap();
+        assert!(id.len() == 32 && again.sites()[0].id == id && again.sites()[0].used > 5);
+        again.revoke(&id).unwrap();
+        assert!(again.sites().is_empty());
+        let _ = fs::remove_file(&file);
     }
 }

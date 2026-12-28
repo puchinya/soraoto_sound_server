@@ -1,5 +1,5 @@
 //! Contents in parts: those of one instance never hold up the others (spec §71.3).
-use crate::{Kind, LAST, Message, PART, WINDOW};
+use crate::{Kind, LAST, Message, PACKED, PART, WINDOW};
 use std::collections::{HashMap, VecDeque};
 
 /// What waits to go out.
@@ -56,7 +56,7 @@ impl Outbox {
             let n = PART.min(whole.body.len() - *sent).min(*credit);
             *credit -= n;
             let last = *sent + n == whole.body.len();
-            let mut m = Message { kind: whole.kind, flags: if last { LAST } else { 0 }, function: whole.function, instance, call: whole.call, status: whole.status, body: whole.body[*sent..*sent + n].to_vec() };
+            let mut m = Message { kind: whole.kind, flags: if last { LAST } else { 0 } | if *sent == 0 { whole.flags & PACKED } else { 0 }, function: whole.function, instance, call: whole.call, status: whole.status, body: whole.body[*sent..*sent + n].to_vec() };
             if *sent > 0 {
                 (m.kind, m.function) = (Kind::Part, part_of(whole));
             }
@@ -99,7 +99,7 @@ impl Inbox {
                 }
                 open.body.extend(m.body);
                 if last {
-                    open.flags = LAST;
+                    open.flags |= LAST;
                     self.open.remove(&key)
                 } else {
                     None
@@ -146,7 +146,8 @@ mod tests {
     #[test]
     fn contents_come_back_whole_and_wait_for_credit() {
         let (mut out, mut into) = (Outbox::default(), Inbox::new(1 << 24));
-        out.push(answer(1, 5, 3_000_000));
+        let large = Message { flags: LAST | PACKED, ..answer(1, 5, 3_000_000) };
+        out.push(large.clone());
         out.push(answer(1, 6, 0));
         let mut sent = 0;
         let mut back = Vec::new();
@@ -167,12 +168,12 @@ mod tests {
             got.extend(whole);
             back.extend(credit);
         }
-        assert!(got.pop() == Some(answer(1, 5, 3_000_000)));
+        assert!(got.pop() == Some(large));
     }
     #[test]
     fn a_content_has_a_limit() {
-        let (mut out, mut into) = (Outbox::default(), Inbox::new(100_000));
-        out.push(answer(1, 5, 200_000));
+        let (mut out, mut into) = (Outbox::default(), Inbox::new(20_000));
+        out.push(answer(1, 5, 40_000));
         assert_eq!(into.take(out.pop().unwrap()), Ok((None, None)));
         assert_eq!(into.take(out.pop().unwrap()), Err(TooLarge));
     }

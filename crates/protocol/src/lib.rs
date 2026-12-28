@@ -1,6 +1,8 @@
 //! What the Web Player and the server say to each other (spec §71), and the server and the program of an instrument.
 pub mod cbor;
 pub mod flow;
+pub mod pack;
+pub mod sound;
 pub use cbor::Value;
 
 /// The version of the messages.
@@ -8,7 +10,7 @@ pub const VERSION: u32 = 1;
 /// Bytes of a message without its content.
 pub const HEAD: usize = 16;
 /// The most content in one message.
-pub const PART: usize = 64 << 10;
+pub const PART: usize = 16 << 10;
 /// Bytes that may be under way for one call in one direction.
 pub const WINDOW: usize = 1 << 20;
 
@@ -24,6 +26,8 @@ pub enum Kind {
 }
 /// The last message of a content.
 pub const LAST: u8 = 1;
+/// The content is packed. The first message says it.
+pub const PACKED: u8 = 2;
 
 /// Functions of the server itself, whose instance is 0.
 pub mod server {

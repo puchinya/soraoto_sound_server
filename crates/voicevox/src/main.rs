@@ -3,7 +3,7 @@
 mod score;
 mod voice;
 
-use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, invalid};
+use plugin::{Answer, Begin, Call, Instrument, Samples, SlotFile, Sound, invalid};
 use protocol::{Value, map};
 use score::{BEFORE, FRAMES, Phrase};
 use std::path::PathBuf;
@@ -276,15 +276,15 @@ impl Instrument for Voicevox {
             invalid(if self.models().is_empty() { "まだ声がありません。音源の画面の「声と規約」で、音声モデルと歌を作る部品を入れてください" } else { "歌う声が選ばれていません。音源の画面で選んでください" })
         })?;
         let made = voice::sing(&self.home, &chosen.file.path, chosen.style, chosen.teacher, &phrase, request, call)?;
-        // Each sample of the song from the sound of the engine.
-        let lead = (BEFORE as f64 / FRAMES * phrase.rate).round() as usize;
-        let mut out = voice::resample(&made.audio, made.rate, phrase.rate);
-        out.truncate(lead + phrase.length + phrase.rate as usize);
-        for (i, s) in out.iter_mut().enumerate() {
-            let db = phrase.lane(VOLUME, 0.0, (i as f64 - lead as f64) / phrase.rate);
-            *s *= 10f64.powf(db / 20.0) as f32;
+        let lead = (BEFORE as f64 / FRAMES * phrase.rate).round();
+        // A second after the phrase is enough for its end.
+        let seconds = (lead + phrase.length as f64) / phrase.rate + 1.0;
+        let mut audio = made.audio;
+        if audio.len() as f64 > seconds * made.rate {
+            audio = audio[..(seconds * made.rate) as usize].to_vec().into();
         }
+        let (gain_hz, gain) = phrase.volume(VOLUME, lead / phrase.rate, audio.len() as f64 / made.rate);
         call.progress(1.0, "")?;
-        Ok(Sound { lead: lead as u32, audio: vec![out] })
+        Ok(Sound { lead: lead as u32, rate: made.rate, samples: Samples::S16(vec![audio]), gain_hz, gain })
     }
 }

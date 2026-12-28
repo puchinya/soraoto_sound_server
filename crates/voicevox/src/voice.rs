@@ -5,7 +5,6 @@ use protocol::{Failure, Value, status};
 use serde_json::{Value as Json, json};
 use std::{
     collections::HashMap,
-    f64::consts::PI,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -70,7 +69,8 @@ struct Engine {
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 #[derive(Clone)]
 pub struct Made {
-    pub audio: Arc<Vec<f32>>,
+    /// As the engine gives it.
+    pub audio: Arc<Vec<i16>>,
     pub rate: f64,
 }
 static MADE: Mutex<Vec<(Vec<u8>, Made)>> = Mutex::new(Vec::new());
@@ -148,39 +148,16 @@ fn read(wav: &[u8]) -> Option<Made> {
     loop {
         let (name, size) = (wav.get(at..at + 4)?, word(at + 4)? as usize);
         match name {
-            b"fmt " => form = Some((wav.get(at + 10).copied()? as usize, word(at + 12)?)),
+            b"fmt " => form = Some((wav.get(at + 10).copied()? as usize, word(at + 12)?)).filter(|_| wav.get(at + 22) == Some(&16)),
             b"data" => {
                 let (channels, rate) = form.filter(|f| f.0 > 0)?;
-                let audio = wav.get(at + 8..(at + 8 + size).min(wav.len()))?.chunks_exact(2 * channels).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+                let audio = wav.get(at + 8..(at + 8 + size).min(wav.len()))?.chunks_exact(2 * channels).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                 return Some(Made { audio: Arc::new(audio), rate: rate as f64 });
             }
             _ => {}
         }
         at += 8 + size + size % 2;
     }
-}
-
-/// To another sample rate, with a windowed sinc.
-pub fn resample(from: &[f32], rate: f64, to: f64) -> Vec<f32> {
-    if rate == to {
-        return from.to_vec();
-    }
-    const HALF: isize = 16;
-    let (step, cut) = (rate / to, (to / rate).min(1.0) * 0.97);
-    let wide = (HALF as f64 / cut).ceil();
-    let n = (from.len() as f64 / step).floor() as usize;
-    (0..n)
-        .map(|i| {
-            let x = i as f64 * step;
-            let mid = x.floor() as isize;
-            let sum = (mid - wide as isize + 1..=mid + wide as isize).filter(|k| (0..from.len() as isize).contains(k)).map(|k| {
-                let d = x - k as f64;
-                let sinc = if d == 0.0 { cut } else { (PI * d * cut).sin() / (PI * d) };
-                from[k as usize] as f64 * sinc * (0.5 + 0.5 * (PI * d / wide).cos())
-            });
-            sum.sum::<f64>() as f32
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -193,13 +170,10 @@ mod tests {
         assert_eq!(credit("だれか"), "VOICEVOX:だれか");
     }
     #[test]
-    fn another_rate_keeps_the_sound() {
-        let wave = |rate: f64, i: usize| (2.0 * PI * 1000.0 * i as f64 / rate).sin();
-        let from: Vec<f32> = (0..2400).map(|i| wave(24000.0, i) as f32).collect();
-        for to in [44100.0, 48000.0, 16000.0] {
-            let out = resample(&from, 24000.0, to);
-            let worst = (400..out.len() - 400).map(|i| (out[i] as f64 - wave(to, i)).abs()).fold(0.0, f64::max);
-            assert!(worst < 0.005, "{to}: {worst}");
-        }
+    fn only_sound_of_16_bits_is_read() {
+        let wav = |bits: u8| [&b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0"[..], &24000u32.to_le_bytes(), &[0, 0, 0, 0, 4, 0, bits, 0], b"data\x08\0\0\0", &[1, 0, 9, 9, 254, 255, 9, 9]].concat();
+        let made = read(&wav(16)).unwrap();
+        assert_eq!((&made.audio[..], made.rate), (&[1, -2][..], 24000.0));
+        assert!(read(&wav(24)).is_none());
     }
 }

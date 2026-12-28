@@ -1,6 +1,7 @@
 //! The program of an instrument: it speaks the messages of the server over its standard input and output, and has one
 //! thread for each instance, so that a screen answers while another instance sings.
 pub mod block;
+pub use protocol::sound::{Samples, Sound};
 use protocol::{Failure, Kind, Message, Value, event, instance, map, pipe, status};
 use std::{
     collections::HashMap,
@@ -50,23 +51,6 @@ impl SlotFile {
     }
     fn listed(&self) -> Value {
         map! { "slot" => self.slot.as_str(), "name" => self.name.as_str(), "size" => self.size, "revision" => 0u32 }
-    }
-}
-
-/// Sound from a renderer (spec §31.16): one or two channels.
-pub struct Sound {
-    pub lead: u32,
-    pub audio: Vec<Vec<f32>>,
-}
-impl Sound {
-    fn encode(&self) -> Vec<u8> {
-        let length = self.audio.first().map_or(0, Vec::len);
-        let mut out = Vec::with_capacity(16 + self.audio.len() * length * 4);
-        for n in [self.lead, self.audio.len() as u32, length as u32, 0] {
-            out.extend(n.to_le_bytes());
-        }
-        out.extend(self.audio.iter().flatten().flat_map(|s| s.to_le_bytes()));
-        out
     }
 }
 
@@ -121,6 +105,7 @@ pub trait Instrument {
     fn ui_output(&self) -> Value {
         map! { "actions" => Vec::<Value>::new(), "drawings" => Vec::<Value>::new(), "next_timer_ms" => Value::Null }
     }
+    /// Makes the sound of a phrase (spec §31.16), as its source has it: the Host changes the rate and the volume.
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
         unsupported("render")
     }

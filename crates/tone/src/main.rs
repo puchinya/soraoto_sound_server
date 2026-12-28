@@ -1,6 +1,6 @@
 //! The instrument of the tests. `process` is Example Tone of soraotoDSL, so its sound can be compared. `render` is a
 //! simple voice, and some words let the tests see what a faulty program does.
-use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event, invalid};
+use plugin::{Answer, Begin, Call, Instrument, Samples, SlotFile, Sound, block::Event, invalid};
 use protocol::{Value, map};
 use soraoto_dsp::{math, simd::F32x4};
 use std::{f64::consts::TAU, thread::sleep, time::Duration};
@@ -155,13 +155,25 @@ impl Instrument for Tone {
             }
         }
         let cents = self.file.as_ref().and_then(|f| std::fs::read(&f.path).ok()).and_then(|b| b.first().copied()).unwrap_or(0) as f64;
-        let mut out = vec![0f32; length + if said("long") { rate as usize * 20 } else { 0 }];
+        // The words for sound of another form: 16 bits at another rate, two channels and a volume, or 24 bits.
+        let (small, fine) = (said("small"), said("fine"));
+        let own = if small { 24000.0 } else { rate };
+        let length = (length as f64 * own / rate) as usize;
+        let mut out = vec![0f32; length + if said("long") { own as usize * 20 } else { 0 }];
         for n in notes {
-            let step = 440.0 * 2f64.powf((n.get("pitch").number().unwrap_or(60.0) + cents / 100.0 - 69.0) / 12.0) / rate;
-            let (from, to) = (whole(n.get("start")), whole(n.get("end")).min(length));
+            let step = 440.0 * 2f64.powf((n.get("pitch").number().unwrap_or(60.0) + cents / 100.0 - 69.0) / 12.0) / own;
+            let [from, to] = ["start", "end"].map(|k| ((whole(n.get(k)) as f64 * own / rate) as usize).min(length));
             out.iter_mut().enumerate().take(to).skip(from).for_each(|(i, s)| *s += 0.2 * (TAU * step * i as f64).sin() as f32);
         }
         call.progress(1.0, "")?;
-        Ok(Sound { lead: 0, audio: vec![out] })
+        let samples = if small {
+            let left: Vec<i16> = out.iter().map(|s| (s * 32768.0) as i16).collect();
+            Samples::S16(vec![left.iter().map(|s| s / 2).collect::<Vec<_>>().into(), left.into()])
+        } else if fine {
+            Samples::S24(vec![out.iter().map(|s| (s * 8388608.0) as i32).collect::<Vec<_>>().into()])
+        } else {
+            Samples::F32(vec![out.into()])
+        };
+        Ok(Sound { lead: 0, rate: own, samples, gain_hz: 10.0, gain: if small { vec![-6.0, 0.0, -12.0] } else { Vec::new() } })
     }
 }
