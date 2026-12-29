@@ -13,7 +13,7 @@ ICON_ICNS="$ROOT_DIR/crates/tray/assets/AppIcon.icns"
 ICON_PNG="$ROOT_DIR/crates/tray/assets/soraoto-icon-512.png"
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.2.1}"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "Building release binaries..."
