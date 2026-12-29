@@ -3,7 +3,7 @@
 [soraotoDSL](https://github.com/puchinya/soraoto_dsl)のWeb Playerから、このPCの音源を使うためのサーバー。Rustで書く。
 
 - 音源は、WASM Pluginと同じIFを持つ。WebSocketは、その呼び出しを運ぶ。
-- 今ある音源は、VOICEVOXの歌である。VST3とAUは後で加える。
+- 内蔵音源の VOICEVOX の歌に加え、PC にインストール済みの VST3（macOS / Windows）および Audio Unit（macOS）のインストゥルメント音源を使える（既定はオフ。トレイの「設定」タブまたは `config.yaml` で有効化）。
 - `127.0.0.1`だけで待ち受け、利用者が許可したサイトだけが接続できる。
 - QRコードで登録したスマホは、外出先からもWebRTCで接続できる。
 
@@ -35,7 +35,7 @@ elwinduiのタスクトレイ機能を使い、ウィンドウを出さずにメ
 
 #### macOS (`SoraotoSoundServer.app` / `.dmg`)
 
-macOSアプリバンドル（`SoraotoSoundServer.app`、`soraoto-voicevox`同梱・署名済み）および配布用 `.dmg` を作るには次を実行する。
+macOSアプリバンドル（`SoraotoSoundServer.app`、`soraoto-voicevox`・`soraoto-au`・`soraoto-vst3` 同梱・署名済み）および配布用 `.dmg` を作るには次を実行する。
 
 ```bash
 bash scripts/bundle-macos.sh
@@ -136,10 +136,11 @@ ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への
 
 | 場所 | 中身 |
 |---|---|
-| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、開発モード、許可したサイト |
+| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、開発モード、VST3/AU有効設定、許可したサイト |
 | `~/.soraoto_sound_server/devices.json` | 登録した端末と、その鍵。ほかの人に渡さない |
 | `~/.soraoto_sound_server/connections.jsonl` | スマホの接続ごとの通信量の記録 |
-| `~/.soraoto_sound_server/resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約 |
+| `~/.soraoto_sound_server/resources/plugin-scan-cache.json` | VST3 / AU のスキャン結果・詳細メタデータキャッシュ・ブラックリスト |
+| `~/.soraoto_sound_server/resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約、大容量プラグインステート |
 | `~/.soraoto_sound_server/resources/sounds` | 作った音。1 GBを超えると古いものから消す |
 
 Web Playerの「音源サーバー」の設定でも、場所の確認と、許可の取り消しができる。
@@ -152,6 +153,9 @@ Web Playerの「音源サーバー」の設定でも、場所の確認と、許�
 | `crates/server` | WebSocket、WebRTC、許可、ダウンロード、音の保存、音源のプロセスの管理、CLI版 |
 | `crates/tray` | elwinduiを使ったタスクトレイ常駐版（`SoraotoSoundServer`） |
 | `crates/plugin` | 音源のプログラムを書くための部品 |
+| `crates/plugin-host-common` | 外部プラグイン（VST3 / AU）共通のオフラインレンダリング、ステート管理、動的 `.soraotoui` 生成 |
+| `crates/au` | macOS Audio Unit (AU) スキャナ・ホスト（`soraoto-au`） |
+| `crates/vst3` | macOS / Windows VST3 スキャナ・ホスト（`soraoto-vst3`） |
 | `crates/voicevox` | VOICEVOXの音源 |
 | `crates/tone` | 試験用の音源 |
 

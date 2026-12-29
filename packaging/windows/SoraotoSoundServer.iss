@@ -125,6 +125,7 @@ var
 begin
   Exec('taskkill.exe', '/F /T /IM SoraotoSoundServer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /T /IM soraoto-voicevox.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /T /IM soraoto-vst3.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure InitializeWizard();
