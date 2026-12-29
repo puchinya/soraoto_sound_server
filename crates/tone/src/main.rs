@@ -3,7 +3,7 @@
 use plugin::{Answer, Begin, Call, Instrument, Samples, SlotFile, Sound, block::Event, invalid};
 use protocol::{Value, map};
 use soraoto_dsp::{math, simd::F32x4};
-use std::{f64::consts::TAU, thread::sleep, time::Duration};
+use std::{borrow::Cow, f64::consts::TAU, io::Write, thread::sleep, time::Duration};
 
 #[derive(Copy, Clone)]
 struct Voice {
@@ -22,12 +22,107 @@ struct Tone {
     square: bool,
     voices: [Voice; 16],
     file: Option<SlotFile>,
+    local: bool,
     result: Value,
     changed: bool,
 }
 
+fn make_tone(b: &Begin) -> Answer<Box<dyn Instrument>> {
+    Ok(Box::new(Tone {
+        rate: b.sample_rate as f32,
+        level: 0.25,
+        decay: 0.0,
+        square: false,
+        voices: [IDLE; 16],
+        file: None,
+        local: b.local,
+        result: Value::Null,
+        changed: false,
+    }))
+}
+
+fn mock_scan() -> Value {
+    let is_au = std::env::var("SORAOTO_MOCK_FORMAT").as_deref() == Ok("au");
+    if is_au {
+        map! {
+            "plugins" => vec![
+                map! {
+                    "id" => "au.aumu.646c7320.6170706c",
+                    "name" => "Mock DLSMusicDevice",
+                    "vendor" => "Apple",
+                    "version" => "1.0.0",
+                    "kind" => "instrument",
+                },
+                map! {
+                    "id" => "au.invalid",
+                    "name" => "Should Be Ignored",
+                },
+            ],
+            "blacklist" => Vec::<Value>::new(),
+        }
+    } else {
+        map! {
+            "plugins" => vec![
+                map! {
+                    "id" => "vst.56535456697461766974616c00000000",
+                    "name" => "Mock Vital",
+                    "vendor" => "Mock Audio",
+                    "version" => "1.5.5",
+                    "kind" => "instrument",
+                    "bundle_path" => "/mock/Vital.vst3",
+                    "mtime" => 1700000000u64,
+                    "size" => 4096u64,
+                },
+                map! {
+                    "id" => "vst.56535453757267655854000000000000",
+                    "name" => "Mock Surge",
+                    "vendor" => "Mock Audio",
+                    "version" => "1.3.0",
+                    "kind" => "instrument",
+                    "bundle_path" => "/mock/Surge.vst3",
+                    "mtime" => 1700000001u64,
+                    "size" => 8192u64,
+                },
+                map! {
+                    "id" => "vst.NOT_VALID_HEX",
+                    "name" => "Should Be Ignored",
+                },
+            ],
+            "blacklist" => vec![
+                map! {
+                    "path" => "/mock/Broken.vst3",
+                    "mtime" => 1700000002u64,
+                    "size" => 512u64,
+                    "reason" => "probe timed out",
+                },
+            ],
+        }
+    }
+}
+
 fn main() {
-    plugin::main(plugin::program!(|b: &Begin| Ok(Box::new(Tone { rate: b.sample_rate as f32, level: 0.25, decay: 0.0, square: false, voices: [IDLE; 16], file: None, result: Value::Null, changed: false }))));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--scan") {
+        std::io::stdout().write_all(&mock_scan().encode()).expect("stdout");
+        return;
+    }
+    let mut program = plugin::program!(make_tone);
+    if let Some(pos) = args.iter().position(|a| a == "--plugin")
+        && let Some(id) = args.get(pos + 1)
+    {
+        let mut desc = Value::decode(program.descriptor.as_ref()).expect("descriptor");
+        if let Value::Map(entries) = &mut desc {
+            for (k, v) in entries.iter_mut() {
+                if k == "id" {
+                    *v = Value::from(id.as_str());
+                } else if k == "name" {
+                    *v = Value::from(format!("Detailed {id}"));
+                }
+            }
+        }
+        program.descriptor = Cow::Owned(desc.encode());
+    }
+    plugin::main(program);
 }
 
 impl Instrument for Tone {
@@ -91,7 +186,10 @@ impl Instrument for Tone {
         }
         Ok(())
     }
-    fn state(&self, _: &str) -> Value {
+    fn state(&self, target: &str) -> Value {
+        if target == "user" {
+            return map! { "local" => self.local };
+        }
         self.file.as_ref().map_or(map! {}, |f| map! { "voice" => f.name.as_str() })
     }
     fn set_file(&mut self, file: SlotFile) -> Answer {

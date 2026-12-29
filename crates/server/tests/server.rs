@@ -528,3 +528,116 @@ async fn the_computer_stays_awake_only_as_long_as_asked() {
     drop(again);
     assert!(!keeps_awake(own));
 }
+
+#[tokio::test]
+async fn dynamic_catalog_toggle_lazy_details_idle_spindown_and_local_flag() {
+    let home = std::env::temp_dir().join(format!("sound-server-dynamic-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let tone = tone_path();
+    let running = server::RunningServer::start(server::Options {
+        port: Some(0),
+        home: Some(home.clone()),
+        plugins: vec![tone.clone()],
+        vst3_host: Some(tone),
+        idle_timeout: Some(Duration::from_millis(120)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // VST3 and AU default to OFF, so only builtin `tone` is listed.
+    let snap = running.app.snapshot();
+    assert!(!snap.vst3 && !snap.au);
+    assert_eq!(snap.plugins.len(), 1);
+    assert_eq!(snap.plugins[0].id.as_deref(), Some("tone"));
+
+    // Connect a local WebSocket client.
+    let (_, key) = running.app.config.allow(SITE).unwrap();
+    let mut req = format!("ws://127.0.0.1:{}/v1", snap.port).into_client_request().unwrap();
+    req.headers_mut().insert("origin", SITE.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut site = Site { ws, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, events: Vec::new(), answers: Vec::new() };
+    site.ask(HELLO, map! { "version" => 1u32, "key" => key }).await.unwrap();
+
+    // Enable VST3 at runtime without restarting the server.
+    running.app.set_vst3(true).await.unwrap();
+    let _ = site.event(event::PLUGINS).await;
+
+    let vst_id = "vst.56535456697461766974616c00000000";
+    let listed = site.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    let plugins = listed.get("plugins").list();
+    // 1 builtin (`tone`) + 2 valid mock VST3 plugins (invalid ID filtered out).
+    assert_eq!(plugins.len(), 3);
+    let vst_entry = plugins.iter().find(|p| p.get("id").text() == Some(vst_id)).expect("vst plugin listed");
+    assert_eq!(vst_entry.get("state").text(), Some("ready"));
+    let light_desc = Value::decode(vst_entry.get("descriptor").bytes().unwrap()).unwrap();
+    // Lightweight descriptor has empty parameters before first use, and no plugin folder on disk yet.
+    assert!(light_desc.get("parameters").list().is_empty());
+    assert!(!home.join("resources/plugins").join(vst_id).exists());
+
+    // Scan cache & blacklist are persisted on disk.
+    let cache_path = home.join("resources").join(server::catalog::CACHE_FILE);
+    let cache = server::catalog::ScanCache::open(&cache_path);
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.blacklist.len(), 1);
+    assert_eq!(cache.blacklist[0].path, "/mock/Broken.vst3");
+
+    // First CREATE triggers lazy detail refresh (full descriptor + archive) and spawns the child process.
+    let created = site.ask(CREATE, map! { "plugin" => vst_id }).await.unwrap();
+    let inst = created.get("instance").int().unwrap() as u32;
+
+    let listed_after = site.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    let vst_after = listed_after.get("plugins").list().iter().find(|p| p.get("id").text() == Some(vst_id)).unwrap();
+    assert_eq!(vst_after.get("state").text(), Some("running"));
+    let full_desc = Value::decode(vst_after.get("descriptor").bytes().unwrap()).unwrap();
+    assert!(!full_desc.get("parameters").list().is_empty());
+    assert_eq!(full_desc.get("name").text(), Some("Detailed vst.56535456697461766974616c00000000"));
+
+    // Detailed descriptor is now persisted in scan cache.
+    let cache_after = server::catalog::ScanCache::open(&cache_path);
+    assert!(cache_after.entries[vst_id].detailed_descriptor.is_some());
+
+    // GET_ARCHIVE returns the plugin's ZIP bytes.
+    let archive_call = site.send(GET_ARCHIVE, 0, map! { "plugin" => vst_id }.encode()).await;
+    let archive = site.answer(archive_call).await.unwrap();
+    assert!(!archive.is_empty());
+
+    // CONFIGURE on local WebSocket always sets `local: true`, even if client attempts to send `local: false`.
+    let configure_body = [&2i32.to_le_bytes()[..], &map! { "sample_rate" => 48000.0, "role" => "editor", "local" => false }.encode()].concat();
+    let cfg_call = site.send(CONTROL, inst, configure_body).await;
+    site.answer(cfg_call).await.unwrap();
+    let get_state_body = [&36i32.to_le_bytes()[..], &map! { "target" => "user" }.encode()].concat();
+    let st_call = site.send(CONTROL, inst, get_state_body).await;
+    let st = Value::decode(&site.answer(st_call).await.unwrap()).unwrap();
+    assert_eq!(st.get("state").get("local").bool(), true);
+
+    // DESTROY drops active instance count to 0 -> idle spin-down stops the child cleanly back to `ready`.
+    site.ask(DESTROY, map! { "instance" => inst }).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let plugins = running.app.plugins();
+            if plugins.iter().any(|p| p.id.as_deref() == Some(vst_id) && p.state == "ready") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("dynamic plugin did not spin down to ready after idle timeout");
+    let info = running.app.plugins().into_iter().find(|p| p.id.as_deref() == Some(vst_id)).unwrap();
+    assert_eq!(info.state, "ready");
+    assert!(info.reason.is_empty());
+
+    // Recreate works cleanly after idle spin-down, then disabling VST3 immediately stops & removes it.
+    let created2 = site.ask(CREATE, map! { "plugin" => vst_id }).await.unwrap();
+    assert!(created2.get("instance").int().unwrap() > 0);
+    assert_eq!(running.app.plugins().into_iter().find(|p| p.id.as_deref() == Some(vst_id)).unwrap().state, "running");
+
+    running.app.set_vst3(false).await.unwrap();
+    let listed_off = site.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    assert_eq!(listed_off.get("plugins").list().len(), 1);
+    assert_eq!(listed_off.get("plugins").list()[0].get("id").text(), Some("tone"));
+
+    running.shutdown().await;
+    let _ = fs::remove_dir_all(&home);
+}

@@ -4,6 +4,7 @@ pub mod block;
 pub use protocol::sound::{Samples, Sound};
 use protocol::{Failure, Kind, Message, Value, event, instance, map, pipe, status};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::File,
     io::{self, BufReader, Write},
@@ -122,21 +123,27 @@ pub struct Begin<'a> {
     pub config: &'a Value,
     pub sample_rate: f64,
     pub editor: bool,
+    /// True when the client is connected directly over local WebSocket, false over remote WebRTC.
+    pub local: bool,
     /// The folder with the places of the user, `<slot>/<name>`.
     pub home: PathBuf,
 }
 pub struct Program {
     /// CBOR of `PluginDescriptorV1`.
-    pub descriptor: &'static [u8],
+    pub descriptor: Cow<'static, [u8]>,
     /// The ZIP of spec §70.1.
-    pub archive: &'static [u8],
+    pub archive: Cow<'static, [u8]>,
     pub make: fn(&Begin) -> Answer<Box<dyn Instrument>>,
 }
 /// Takes what `soraoto_plugin_build::generate` wrote.
 #[macro_export]
 macro_rules! program {
     ($make:expr) => {
-        $crate::Program { descriptor: include_bytes!(concat!(env!("OUT_DIR"), "/descriptor.cbor")), archive: include_bytes!(concat!(env!("OUT_DIR"), "/archive.zip")), make: $make }
+        $crate::Program {
+            descriptor: std::borrow::Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/descriptor.cbor"))),
+            archive: std::borrow::Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/archive.zip"))),
+            make: $make,
+        }
     };
 }
 
@@ -198,7 +205,7 @@ fn pipe_out() -> File {
 /// With `--describe` it writes its descriptor and its archive, and otherwise works until its input ends.
 pub fn main(program: Program) {
     let home = PathBuf::from(std::env::var_os("SORAOTO_HOME").unwrap_or_default());
-    if std::env::args().nth(1).as_deref() == Some("--describe") {
+    if std::env::args().skip(1).any(|a| a == "--describe") {
         let v = map! { "descriptor" => program.descriptor.to_vec(), "archive" => program.archive.to_vec() };
         io::stdout().write_all(&v.encode()).expect("stdout");
         return;
@@ -253,7 +260,7 @@ struct Instance {
 }
 
 fn work(program: Arc<Program>, out: Out, home: PathBuf, calls: mpsc::Receiver<(Message, Arc<AtomicBool>)>) {
-    let descriptor = Value::decode(program.descriptor).expect("descriptor");
+    let descriptor = Value::decode(program.descriptor.as_ref()).expect("descriptor");
     let mut own = Instance { program, home, made: None, descriptor, editor: false, state: State::Initialized };
     for (m, cancelled) in calls {
         let call = Call { number: m.call, instance: m.instance, cancelled, out: out.clone() };
@@ -317,7 +324,13 @@ impl Instance {
         match op {
             GET_DESCRIPTOR => return Ok(self.program.descriptor.to_vec()),
             CONFIGURE => {
-                let begin = Begin { config: request, sample_rate: request.get("sample_rate").number().ok_or_else(|| invalid("no sample rate"))?, editor: request.get("role").text() == Some("editor"), home: self.home.clone() };
+                let begin = Begin {
+                    config: request,
+                    sample_rate: request.get("sample_rate").number().ok_or_else(|| invalid("no sample rate"))?,
+                    editor: request.get("role").text() == Some("editor"),
+                    local: request.get("local") != &Value::Bool(false),
+                    home: self.home.clone(),
+                };
                 self.editor = begin.editor;
                 self.made = Some((self.program.make)(&begin)?);
                 self.state = State::Configured;

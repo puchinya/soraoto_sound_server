@@ -311,6 +311,15 @@ mod tray_view_model {
         #[observable(default = false)]
         development: bool,
 
+        #[observable(default = false)]
+        vst3_enabled: bool,
+
+        #[observable(default = false)]
+        au_enabled: bool,
+
+        #[observable(default = cfg!(target_os = "macos"))]
+        supports_au: bool,
+
         #[observable(default = String::from("右クリックでメニュー表示"))]
         footer_message: String,
 
@@ -453,6 +462,8 @@ mod tray_view_model {
             with_switch_sync_guard(|| {
                 keep_awake = snap.keep_awake;
                 development = snap.development;
+                vst3_enabled = snap.vst3;
+                au_enabled = snap.au;
             });
             if let Some(reason) = &snap.awake_error {
                 footer_message = format!("スリープを禁止できませんでした: {reason}");
@@ -687,6 +698,26 @@ mod tray_view_model {
 
         fn toggle_keep_awake(&self) {
             keep_awake = !keep_awake;
+        }
+
+        fn apply_vst3_switch(&self) {
+            let on = vst3_enabled;
+            send_command(Command::SetVst3(on));
+            footer_message = if on {
+                "VST3 プラグインを有効にしました".to_string()
+            } else {
+                "VST3 プラグインを無効にしました".to_string()
+            };
+        }
+
+        fn apply_au_switch(&self) {
+            let on = au_enabled;
+            send_command(Command::SetAu(on));
+            footer_message = if on {
+                "Audio Unit (AU) プラグインを有効にしました".to_string()
+            } else {
+                "Audio Unit (AU) プラグインを無効にしました".to_string()
+            };
         }
 
         fn open_phones(&self) {
@@ -1545,6 +1576,54 @@ struct TrayPopupView {
                             fill: vm.divider_brush
                         }
 
+                        TextBlock {
+                            text: "外部プラグイン"
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "VST3 プラグインを使う"
+                                font_size: 12.5
+                            }
+                            ToggleSwitch {
+                                Grid::column: 1
+                                is_on <=> vm.vst3_enabled
+                                vertical_alignment: VerticalAlignment::Center
+                            }
+                        }
+
+                        if vm.supports_au {
+                            Grid {
+                                columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                                column_spacing: 8.0
+
+                                TextBlock {
+                                    Grid::column: 0
+                                    vertical_alignment: VerticalAlignment::Center
+                                    text: "Audio Unit (AU) プラグインを使う"
+                                    font_size: 12.5
+                                }
+                                ToggleSwitch {
+                                    Grid::column: 1
+                                    is_on <=> vm.au_enabled
+                                    vertical_alignment: VerticalAlignment::Center
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1.0
+                            fill: vm.divider_brush
+                        }
+
                         VerticalLayout {
                             spacing: 2.0
                             TextBlock {
@@ -1741,6 +1820,8 @@ fn main() {
             TrayViewModelProperty::login_item_enabled => vm_for_switches.apply_login_item_switch(),
             TrayViewModelProperty::keep_awake => vm_for_switches.apply_keep_awake_switch(),
             TrayViewModelProperty::development => vm_for_switches.apply_development_switch(),
+            TrayViewModelProperty::vst3_enabled => vm_for_switches.apply_vst3_switch(),
+            TrayViewModelProperty::au_enabled => vm_for_switches.apply_au_switch(),
             _ => {}
         }
     });
@@ -1853,6 +1934,8 @@ mod tests {
             development: site_count == 1,
             awake_error: None,
             setting_error: None,
+            vst3: site_count == 1,
+            au: cfg!(target_os = "macos") && site_count == 1,
             link: Default::default(),
             records: Vec::new(),
             note: None,

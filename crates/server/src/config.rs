@@ -28,6 +28,10 @@ pub struct Settings {
     pub port: u16,
     /// The computer does not fall asleep by itself while the server runs.
     pub keep_awake: bool,
+    /// Scans and exposes installed VST3 plugins (off by default).
+    pub vst3: bool,
+    /// Scans and exposes installed Audio Unit (AU) plugins on macOS (off by default; inactive on other OSes).
+    pub au: bool,
     /// The broker between a device elsewhere and this server, and the site that the QR code opens.
     pub broker: String,
     pub site: String,
@@ -39,7 +43,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: PORT, keep_awake: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), development: false, record_days: 90, sites: Vec::new() }
+        Self { port: PORT, keep_awake: false, vst3: false, au: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), development: false, record_days: 90, sites: Vec::new() }
     }
 }
 pub struct Config {
@@ -81,6 +85,19 @@ impl Config {
     }
     pub fn set_keep_awake(&self, on: bool) -> io::Result<()> {
         self.change(|s| s.keep_awake = on)
+    }
+    pub fn vst3(&self) -> bool {
+        self.all.lock().unwrap().vst3
+    }
+    pub fn set_vst3(&self, on: bool) -> io::Result<()> {
+        self.change(|s| s.vst3 = on)
+    }
+    /// Whether Audio Unit (AU) scanning is active. Always `false` outside macOS.
+    pub fn au(&self) -> bool {
+        cfg!(target_os = "macos") && self.all.lock().unwrap().au
+    }
+    pub fn set_au(&self, on: bool) -> io::Result<()> {
+        self.change(|s| s.au = on)
     }
     /// The address of the broker, that of the site, and the days that records stay.
     pub fn link(&self) -> (String, String, u64) {
@@ -176,5 +193,36 @@ mod tests {
         again.revoke(&id).unwrap();
         assert!(again.sites().is_empty());
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn vst3_and_au_default_off_and_persist() {
+        let dir = std::env::temp_dir().join(format!("soraoto_config_vst3_au_{}", random(8)));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.yaml");
+
+        let cfg = Config::open(file.clone()).unwrap();
+        assert!(!cfg.vst3());
+        assert!(!cfg.au());
+
+        cfg.set_vst3(true).unwrap();
+        cfg.set_au(true).unwrap();
+        assert!(cfg.vst3());
+        assert_eq!(cfg.au(), cfg!(target_os = "macos"));
+
+        let reloaded = Config::open(file.clone()).unwrap();
+        assert!(reloaded.vst3());
+        assert_eq!(reloaded.au(), cfg!(target_os = "macos"));
+
+        // `deny_unknown_fields` must accept `au: true` even when moved across OSes.
+        let yaml = fs::read_to_string(&file).unwrap();
+        assert!(yaml.contains("vst3: true"));
+        assert!(yaml.contains("au: true"));
+
+        reloaded.set_vst3(false).unwrap();
+        reloaded.set_au(false).unwrap();
+        assert!(!reloaded.vst3());
+        assert!(!reloaded.au());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

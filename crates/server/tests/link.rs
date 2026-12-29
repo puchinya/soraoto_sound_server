@@ -378,6 +378,18 @@ async fn a_device_pairs_sings_comes_again_and_goes() {
     let note = map! { "start" => 0u32, "end" => 48000u32, "pitch" => 60.0, "velocity" => 1.0, "lyric" => map! { "reading" => "long" } };
     let call = a.send(RENDER, x, map! { "sample_rate" => 48000.0, "length" => 48000u32, "notes" => vec![note] }.encode()).await;
     assert_eq!(a.answer(call).await.unwrap().len(), 32 + 48000 * 21 * 4);
+
+    // A remote WebRTC editor always receives `local: false` even if the client sends `local: true`.
+    let ed = a.ask(CREATE, map! { "plugin" => "tone" }).await.unwrap().get("instance").int().unwrap() as u32;
+    let ed_cfg = [&2i32.to_le_bytes()[..], &map! { "sample_rate" => 48000.0, "role" => "editor", "local" => true }.encode()].concat();
+    let call = a.send(protocol::instance::CONTROL, ed, ed_cfg).await;
+    a.answer(call).await.unwrap();
+    let get_user = [&36i32.to_le_bytes()[..], &map! { "target" => "user" }.encode()].concat();
+    let call = a.send(protocol::instance::CONTROL, ed, get_user).await;
+    let user_state = Value::decode(&a.answer(call).await.unwrap()).unwrap();
+    assert!(!user_state.get("state").get("local").bool());
+    a.ask(DESTROY, map! { "instance" => ed }).await.unwrap();
+
     let v = a.ask(LIST_GRANTS, Value::Null).await.unwrap();
     assert!(v.get("grants").list().len() == 1 && v.get("grants").list()[0].get("own").bool() && v.get("grants").list()[0].get("kind").text() == Some("device"));
     assert_eq!(a.ask(RENEW_ICE, Value::Null).await.unwrap().get("reason").text(), Some("none"));

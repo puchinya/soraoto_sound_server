@@ -1,5 +1,6 @@
 //! A server on this computer that lets the Web Player of soraotoDSL use its instruments.
 mod awake;
+pub mod catalog;
 pub mod config;
 pub mod devices;
 mod door;
@@ -15,12 +16,14 @@ pub mod traffic;
 mod zip;
 
 use awake::Awake;
+use catalog::{PluginFormat, ScanCache};
 use config::Config;
 use devices::Devices;
 use door::Waiting;
 use link::{Link, LinkInfo};
-use program::Program;
+use program::{DEFAULT_IDLE_TIMEOUT, DynamicProgramSpec, Program};
 use protocol::{Failure, Value, map};
+use sha2::{Digest, Sha256};
 use shelf::Sounds;
 use std::{
     io,
@@ -52,6 +55,12 @@ pub struct Options {
     pub port: Option<u16>,
     pub home: Option<PathBuf>,
     pub plugins: Vec<PathBuf>,
+    /// Override dynamic VST3 host binary path (defaults to `soraoto-vst3` beside current exe).
+    pub vst3_host: Option<PathBuf>,
+    /// Override dynamic AU host binary path on macOS (defaults to `soraoto-au` beside current exe).
+    pub au_host: Option<PathBuf>,
+    /// Idle spin-down timeout for dynamic plugin child processes (defaults to 60s).
+    pub idle_timeout: Option<Duration>,
     /// Shows a QR code for a phone.
     pub pair: bool,
     /// Registers this server for the relay.
@@ -168,6 +177,8 @@ pub struct Snapshot {
     /// Whether the broker and the site for development are used.
     pub development: bool,
     pub awake_error: Option<String>,
+    pub vst3: bool,
+    pub au: bool,
     pub link: LinkInfo,
 }
 
@@ -183,6 +194,12 @@ impl Drop for ConnectionGuard {
     }
 }
 
+struct ProgramEntry {
+    format: PluginFormat,
+    path: PathBuf,
+    program: Result<Arc<Program>, String>,
+}
+
 pub struct App {
     pub port: u16,
     pub home: PathBuf,
@@ -192,8 +209,13 @@ pub struct App {
     pub news: broadcast::Sender<News>,
     pub downloads: tokio::sync::Mutex<()>,
     paths: Vec<PathBuf>,
+    vst3_host: Option<PathBuf>,
+    au_host: Option<PathBuf>,
+    idle_timeout: Duration,
+    scan_lock: tokio::sync::Mutex<()>,
+    scan_cache: Arc<Mutex<ScanCache>>,
     /// Each program, or why it cannot be used.
-    programs: Mutex<Vec<(PathBuf, Result<Arc<Program>, String>)>>,
+    programs: Mutex<Vec<ProgramEntry>>,
     connections: Mutex<Vec<(u64, String)>>,
     next_connection: AtomicU64,
     awake: Mutex<Result<Option<Awake>, String>>,
@@ -223,37 +245,272 @@ impl App {
     }
 
     pub fn program(&self, id: &str) -> Result<Arc<Program>, Failure> {
-        self.programs.lock().unwrap().iter().filter_map(|(_, p)| p.as_ref().ok()).find(|p| p.id == id).cloned().ok_or_else(|| shelf::invalid(format!("the server has no plugin {id}")))
+        self.programs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.program.as_ref().ok())
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| shelf::invalid(format!("the server has no plugin {id}")))
     }
 
-    /// Looks for the programs that did not work before.
+    fn cache_path(&self) -> PathBuf {
+        self.home.join("resources").join(catalog::CACHE_FILE)
+    }
+
+    fn host_override(&self, format: PluginFormat) -> Option<&std::path::Path> {
+        match format {
+            PluginFormat::Vst3 => self.vst3_host.as_deref(),
+            PluginFormat::Au => self.au_host.as_deref(),
+            PluginFormat::Builtin => None,
+        }
+    }
+
+    fn format_enabled(&self, format: PluginFormat) -> bool {
+        match format {
+            PluginFormat::Builtin => true,
+            PluginFormat::Vst3 => self.config.vst3(),
+            PluginFormat::Au => self.config.au(),
+        }
+    }
+
+    /// Scans builtin programs that did not work before and any enabled dynamic formats (VST3 / AU).
     pub async fn scan(&self) {
-        for path in &self.paths {
-            if self.programs.lock().unwrap().iter().any(|(p, r)| p == path && r.is_ok()) {
-                continue;
-            }
-            let news = self.news.clone();
-            let mut made = Program::open(path, &self.home.join("resources/plugins"), move || drop(news.send(News::Plugins))).await.map(Arc::new);
-            let mut all = self.programs.lock().unwrap();
-            if let Ok(p) = &made
-                && all.iter().any(|(_, r)| r.as_ref().is_ok_and(|q| q.id == p.id))
-            {
-                made = Err(format!("{} is there already", p.id));
-            }
-            all.retain(|(p, _)| p != path);
-            all.push((path.clone(), made));
+        self.scan_inner(false).await;
+    }
+
+    /// Explicit user/client rescan: retries previously blacklisted bundles as well.
+    pub async fn rescan(&self) {
+        self.scan_inner(true).await;
+    }
+
+    async fn scan_inner(&self, force: bool) {
+        let _guard = self.scan_lock.lock().await;
+        self.scan_builtins_locked().await;
+        for format in [PluginFormat::Au, PluginFormat::Vst3] {
+            self.sync_dynamic_format_locked(format, force).await;
         }
         self.tell(News::Plugins);
     }
 
+    async fn scan_builtins_locked(&self) {
+        for path in &self.paths {
+            if self
+                .programs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.format == PluginFormat::Builtin && &e.path == path && e.program.is_ok())
+            {
+                continue;
+            }
+            let news = self.news.clone();
+            let mut made = Program::open(path, &self.home.join("resources/plugins"), move || drop(news.send(News::Plugins)))
+                .await
+                .map(Arc::new);
+            let mut all = self.programs.lock().unwrap();
+            if let Ok(p) = &made
+                && all.iter().any(|e| e.program.as_ref().is_ok_and(|q| q.id == p.id))
+            {
+                made = Err(format!("{} is there already", p.id));
+            }
+            all.retain(|e| !(e.format == PluginFormat::Builtin && &e.path == path));
+            all.push(ProgramEntry { format: PluginFormat::Builtin, path: path.clone(), program: made });
+        }
+    }
+
+    fn remove_dynamic_format_locked(&self, format: PluginFormat) {
+        let removed: Vec<Arc<Program>> = {
+            let mut all = self.programs.lock().unwrap();
+            let mut to_stop = Vec::new();
+            all.retain(|e| {
+                if e.format == format {
+                    if let Ok(p) = &e.program {
+                        to_stop.push(p.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            to_stop
+        };
+        for p in removed {
+            p.stop();
+        }
+    }
+
+    async fn sync_dynamic_format_locked(&self, format: PluginFormat, force: bool) {
+        if !self.format_enabled(format) {
+            self.remove_dynamic_format_locked(format);
+            return;
+        }
+        let Some(host_path) = catalog::resolve_host_binary(format, self.host_override(format)) else {
+            self.remove_dynamic_format_locked(format);
+            return;
+        };
+        if !host_path.exists() {
+            self.remove_dynamic_format_locked(format);
+            return;
+        }
+        let cache_path = self.cache_path();
+        let outcome = match catalog::scan_host(format, &host_path, &cache_path, force).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.remove_dynamic_format_locked(format);
+                self.programs.lock().unwrap().push(ProgramEntry {
+                    format,
+                    path: host_path,
+                    program: Err(err),
+                });
+                return;
+            }
+        };
+
+        let cached_map = {
+            let mut cache = self.scan_cache.lock().unwrap();
+            cache.merge_scan(format, &outcome.plugins, outcome.blacklist);
+            if let Err(e) = cache.save(&cache_path) {
+                eprintln!("{}: {e}", cache_path.display());
+            }
+            cache.entries.clone()
+        };
+
+        let existing: std::collections::HashMap<String, Arc<Program>> = {
+            let all = self.programs.lock().unwrap();
+            all.iter()
+                .filter(|e| e.format == format)
+                .filter_map(|e| e.program.as_ref().ok().map(|p| (p.id.clone(), p.clone())))
+                .collect()
+        };
+        let other_ids: std::collections::HashSet<String> = {
+            let all = self.programs.lock().unwrap();
+            all.iter()
+                .filter(|e| e.format != format)
+                .filter_map(|e| e.program.as_ref().ok().map(|p| p.id.clone()))
+                .collect()
+        };
+
+        let homes = self.home.join("resources/plugins");
+        let mut next_entries: Vec<ProgramEntry> = Vec::with_capacity(outcome.plugins.len());
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for scanned in outcome.plugins {
+            if other_ids.contains(&scanned.id) || !seen_ids.insert(scanned.id.clone()) {
+                continue;
+            }
+            if let Some(prev) = existing.get(&scanned.id)
+                && prev.path() == host_path
+            {
+                next_entries.push(ProgramEntry { format, path: host_path.clone(), program: Ok(prev.clone()) });
+                continue;
+            }
+
+            let cached = cached_map.get(&scanned.id).cloned().unwrap_or_else(|| scanned.to_cached(format));
+            let (descriptor, descriptor_bytes, detailed) = if scanned.detailed
+                && let Some(raw) = &scanned.descriptor_bytes
+                && let Ok(val) = Value::decode(raw)
+            {
+                (val, raw.clone(), true)
+            } else if let Some(hex_desc) = &cached.detailed_descriptor
+                && let Some(raw) = catalog::unhex(hex_desc)
+                && let Ok(val) = Value::decode(&raw)
+            {
+                (val, raw, true)
+            } else if let Some(raw) = &scanned.descriptor_bytes
+                && let Ok(val) = Value::decode(raw)
+            {
+                (val, raw.clone(), false)
+            } else {
+                let val = catalog::lightweight_descriptor(&cached);
+                let raw = val.encode();
+                (val, raw, false)
+            };
+
+            let (archive, archive_loaded, archive_sha256) = match scanned.archive {
+                Some(bytes) => {
+                    let sha = shelf::hex(&Sha256::digest(&bytes));
+                    (bytes, true, sha)
+                }
+                None => {
+                    let sha = cached.archive_sha256.clone().unwrap_or_else(|| shelf::hex(&Sha256::digest([])));
+                    (Vec::new(), false, sha)
+                }
+            };
+
+            let news = self.news.clone();
+            let cache_arc = self.scan_cache.clone();
+            let cache_file = cache_path.clone();
+            let spec = DynamicProgramSpec {
+                format,
+                id: scanned.id,
+                path: host_path.clone(),
+                args: scanned.args,
+                descriptor,
+                descriptor_bytes,
+                archive,
+                archive_sha256,
+                detailed,
+                archive_loaded,
+                idle_timeout: Some(self.idle_timeout),
+            };
+            let made = Program::open_dynamic(
+                spec,
+                &homes,
+                move || drop(news.send(News::Plugins)),
+                move |id, desc_bytes, sha| {
+                    let mut cache = cache_arc.lock().unwrap();
+                    if cache.record_detailed(id, desc_bytes, sha) {
+                        let _ = cache.save(&cache_file);
+                    }
+                },
+            )
+            .map(Arc::new);
+            next_entries.push(ProgramEntry { format, path: host_path.clone(), program: made });
+        }
+
+        let to_stop: Vec<Arc<Program>> = existing
+            .into_iter()
+            .filter(|(id, _)| !seen_ids.contains(id))
+            .map(|(_, p)| p)
+            .collect();
+        {
+            let mut all = self.programs.lock().unwrap();
+            all.retain(|e| e.format != format);
+            all.extend(next_entries);
+        }
+        for p in to_stop {
+            p.stop();
+        }
+    }
+
+    pub async fn set_vst3(&self, on: bool) -> Result<(), String> {
+        self.config.set_vst3(on).map_err(|e| e.to_string())?;
+        let _guard = self.scan_lock.lock().await;
+        self.sync_dynamic_format_locked(PluginFormat::Vst3, false).await;
+        self.tell(News::Plugins);
+        Ok(())
+    }
+
+    pub async fn set_au(&self, on: bool) -> Result<(), String> {
+        self.config.set_au(on).map_err(|e| e.to_string())?;
+        let _guard = self.scan_lock.lock().await;
+        self.sync_dynamic_format_locked(PluginFormat::Au, false).await;
+        self.tell(News::Plugins);
+        Ok(())
+    }
+
     pub fn list(&self) -> Value {
         let all = self.programs.lock().unwrap();
-        let plugins = all.iter().map(|(path, p)| match p {
+        let plugins = all.iter().map(|e| match &e.program {
             Ok(p) => {
                 let (state, reason) = p.state();
-                map! { "id" => p.id.as_str(), "name" => p.text("name"), "state" => state, "reason" => reason, "descriptor" => p.descriptor_bytes.clone(), "archive_sha256" => p.archive_sha256.as_str() }
+                let meta = p.meta();
+                let name = meta.descriptor.get("name").text().unwrap_or_default().to_string();
+                map! { "id" => p.id.as_str(), "name" => name, "state" => state, "reason" => reason, "descriptor" => meta.descriptor_bytes, "archive_sha256" => meta.archive_sha256 }
             }
-            Err(e) => map! { "id" => Value::Null, "name" => path.file_name().unwrap_or_default().to_string_lossy().into_owned(), "state" => "broken", "reason" => e.as_str() },
+            Err(err) => map! { "id" => Value::Null, "name" => e.path.file_name().unwrap_or_default().to_string_lossy().into_owned(), "state" => "broken", "reason" => err.as_str() },
         });
         map! { "plugins" => plugins.collect::<Vec<_>>() }
     }
@@ -261,12 +518,12 @@ impl App {
     pub fn plugins(&self) -> Vec<PluginInfo> {
         let all = self.programs.lock().unwrap();
         all.iter()
-            .map(|(path, p)| match p {
+            .map(|e| match &e.program {
                 Ok(p) => {
                     let (state, reason) = p.state();
-                    PluginInfo { id: Some(p.id.clone()), name: p.text("name").to_string(), version: p.text("version").to_string(), state: state.to_string(), reason, path: path.clone() }
+                    PluginInfo { id: Some(p.id.clone()), name: p.text("name"), version: p.text("version"), state: state.to_string(), reason, path: e.path.clone() }
                 }
-                Err(e) => PluginInfo { id: None, name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), version: String::new(), state: "broken".to_string(), reason: e.clone(), path: path.clone() },
+                Err(err) => PluginInfo { id: None, name: e.path.file_name().unwrap_or_default().to_string_lossy().into_owned(), version: String::new(), state: "broken".to_string(), reason: err.clone(), path: e.path.clone() },
             })
             .collect()
     }
@@ -324,7 +581,7 @@ impl App {
     pub fn stop_all(&self) {
         *self.awake.lock().unwrap() = Ok(None);
         self.waiting.lock().unwrap().take();
-        let programs: Vec<Arc<Program>> = self.programs.lock().unwrap().iter().filter_map(|(_, p)| p.as_ref().ok().cloned()).collect();
+        let programs: Vec<Arc<Program>> = self.programs.lock().unwrap().iter().filter_map(|e| e.program.as_ref().ok().cloned()).collect();
         for p in programs {
             p.stop();
         }
@@ -343,7 +600,20 @@ impl App {
                 sites.push(SiteInfo { origin: s.origin, added: s.added });
             }
         }
-        Snapshot { port: self.port, home: self.home.clone(), connections, waiting, plugins: self.plugins(), sites, keep_awake: self.config.keep_awake(), development: self.config.development(), awake_error: self.awake.lock().unwrap().as_ref().err().cloned(), link: self.link.info() }
+        Snapshot {
+            port: self.port,
+            home: self.home.clone(),
+            connections,
+            waiting,
+            plugins: self.plugins(),
+            sites,
+            keep_awake: self.config.keep_awake(),
+            development: self.config.development(),
+            awake_error: self.awake.lock().unwrap().as_ref().err().cloned(),
+            vst3: self.config.vst3(),
+            au: self.config.au(),
+            link: self.link.info(),
+        }
     }
 }
 
@@ -368,6 +638,7 @@ impl RunningServer {
         let (broker, site, days) = config.link();
         let devices = Devices::open(home.join("devices.json")).map_err(|e| e.to_string())?;
         let link = Link::new(devices, traffic::Traffic::open(home.join("connections.jsonl"), days).map_err(|e| e.to_string())?, broker, site);
+        let scan_cache = Arc::new(Mutex::new(ScanCache::open(&home.join("resources").join(catalog::CACHE_FILE))));
         let app = Arc::new(App {
             port,
             home,
@@ -377,6 +648,11 @@ impl RunningServer {
             news: broadcast::channel(256).0,
             downloads: Default::default(),
             paths,
+            vst3_host: options.vst3_host,
+            au_host: options.au_host,
+            idle_timeout: options.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT),
+            scan_lock: tokio::sync::Mutex::new(()),
+            scan_cache,
             programs: Mutex::default(),
             connections: Mutex::default(),
             next_connection: AtomicU64::new(1),
