@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use rtc::ice::mdns::MulticastDnsMode;
 use tokio::sync::{mpsc, watch};
@@ -15,7 +15,7 @@ use webrtc::{
     error::Result,
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent, RTCSessionDescription,
-        RTCStatsReportEntry, SettingEngineBuilder, StatsSelector,
+        SettingEngineBuilder,
     },
 };
 
@@ -158,13 +158,11 @@ impl Rtc {
     }
     /// The way that the line takes now.
     pub async fn route(&self) -> Option<Route> {
-        let all = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
-        let id = all.transport()?.selected_candidate_pair_id.clone();
-        let pair = all.candidate_pairs().find(|p| p.stats.id == id)?;
-        let RTCStatsReportEntry::LocalCandidate(own) = all.get(&pair.local_candidate_id)? else { return None };
-        let RTCStatsReportEntry::RemoteCandidate(other) = all.get(&pair.remote_candidate_id)? else { return None };
-        let (a, b): (IpAddr, IpAddr) = (own.address.as_ref()?.parse().ok()?, other.address.as_ref()?.parse().ok()?);
-        let relayed = other.candidate_type == RTCIceCandidateType::Relay || self.relays.lock().unwrap().contains(&SocketAddr::new(b, other.port));
+        // The statistics leave out the address of a browser that does not tell it.
+        let pair = self.pc.sctp().await?.transport().ice_transport().get_selected_candidate_pair().await.ok()??;
+        let (own, other) = (pair.local(), pair.remote());
+        let (a, b): (IpAddr, IpAddr) = (own.address.parse().ok()?, other.address.parse().ok()?);
+        let relayed = other.typ == RTCIceCandidateType::Relay || self.relays.lock().unwrap().contains(&SocketAddr::new(b, other.port));
         Some(if relayed { Route::Relay } else if near(a, b) { Route::Lan } else { Route::Direct })
     }
     pub async fn close(&self) {
