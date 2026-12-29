@@ -69,14 +69,20 @@ pub fn generate_soraotoui(
 ) -> String {
     let ui_name = safe_ui_name(&meta.name);
     let visible: Vec<&ParamSpec> = params.iter().filter(|p| !p.hidden).collect();
-    let truncated = visible.len() > MAX_VISIBLE_PARAMS;
-    let shown: &[&ParamSpec] = &visible[..visible.len().min(MAX_VISIBLE_PARAMS)];
+    // Always preserve host-provided MIDI Program controls even when a plugin exposes > MAX_VISIBLE_PARAMS parameters.
+    let (midi_visible, regular_visible): (Vec<&ParamSpec>, Vec<&ParamSpec>) = visible
+        .into_iter()
+        .partition(|p| p.unit_id == crate::presets::MIDI_UNIT_ID);
+    let regular_limit = MAX_VISIBLE_PARAMS.saturating_sub(midi_visible.len());
+    let truncated = regular_visible.len() > regular_limit;
+    let mut shown: Vec<&ParamSpec> = regular_visible.into_iter().take(regular_limit).collect();
+    shown.extend(midi_visible);
 
     // Group parameters by unit_id (preserving unit display names).
     let unit_names: BTreeMap<u32, String> = units.iter().map(|u| (u.id, u.name.clone())).collect();
     let mut groups: Vec<(String, Vec<&ParamSpec>)> = Vec::new();
     let mut by_unit: BTreeMap<u32, Vec<&ParamSpec>> = BTreeMap::new();
-    for &p in shown {
+    for p in shown {
         by_unit.entry(p.unit_id).or_default().push(p);
     }
 
@@ -109,7 +115,7 @@ pub fn generate_soraotoui(
     out.push_str("      open_editor: \"プラグイン画面を開く\"\n");
     out.push_str("      audition: \"C4 試聴\"\n");
     out.push_str("      params_title: \"パラメータ\"\n");
-    out.push_str("      factory_presets: \"ファクトリープリセット\"\n");
+    out.push_str("      factory_presets: \"プリセット\"\n");
     out.push_str("      no_params: \"操作可能なパラメータはありません。プリセットまたはプラグイン画面から音色を設定してください。\"\n");
     out.push_str("      truncated: \"パラメータ数が多いため主要な項目のみ表示しています。全項目はプラグイン画面で編集してください。\"\n");
     out.push_str("    }\n");
@@ -117,7 +123,7 @@ pub fn generate_soraotoui(
     out.push_str("      open_editor: \"Open Plugin Window\"\n");
     out.push_str("      audition: \"Preview C4\"\n");
     out.push_str("      params_title: \"Parameters\"\n");
-    out.push_str("      factory_presets: \"Factory Presets\"\n");
+    out.push_str("      factory_presets: \"Presets\"\n");
     out.push_str("      no_params: \"No editable parameters exposed. Use presets or open the plugin window.\"\n");
     out.push_str("      truncated: \"Showing primary parameters. Open the plugin window for all controls.\"\n");
     out.push_str("    }\n");
