@@ -39,7 +39,7 @@ jobs:
 
       - run: rustup update stable && rustup default stable
       - run: cargo build --release --locked
-      - run: cargo build --locked --bin tone
+      - run: cargo build --locked --bin tone --bin soraoto-au
       - run: cargo test --locked --workspace
 
       - name: Import Apple Developer ID certificate

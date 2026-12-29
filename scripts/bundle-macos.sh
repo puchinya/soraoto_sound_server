@@ -8,6 +8,7 @@ OUTPUT_DIR="${OUTPUT_DIR:-$ROOT_DIR/target/release}"
 APP_DIR="$OUTPUT_DIR/$APP_NAME"
 SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
 ENTITLEMENTS="$ROOT_DIR/packaging/macos/entitlements.plist"
+HOST_ENTITLEMENTS="$ROOT_DIR/packaging/macos/entitlements-plugin-host.plist"
 ICON_ICNS="$ROOT_DIR/crates/tray/assets/AppIcon.icns"
 ICON_PNG="$ROOT_DIR/crates/tray/assets/soraoto-icon-512.png"
 
@@ -18,11 +19,13 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "Building release binaries..."
     cargo build --release --locked --manifest-path "$ROOT_DIR/Cargo.toml" \
         -p tray --bin soraoto-sound-server-tray \
-        -p voicevox --bin soraoto-voicevox
+        -p voicevox --bin soraoto-voicevox \
+        -p au --bin soraoto-au
 fi
 
 TRAY_BIN="$ROOT_DIR/target/release/soraoto-sound-server-tray"
 VOICEVOX_BIN="$ROOT_DIR/target/release/soraoto-voicevox"
+AU_BIN="$ROOT_DIR/target/release/soraoto-au"
 
 if [[ ! -x "$TRAY_BIN" ]]; then
     echo "error: missing binary: $TRAY_BIN" >&2
@@ -32,6 +35,10 @@ if [[ ! -x "$VOICEVOX_BIN" ]]; then
     echo "error: missing binary: $VOICEVOX_BIN" >&2
     exit 1
 fi
+if [[ ! -x "$AU_BIN" ]]; then
+    echo "error: missing binary: $AU_BIN" >&2
+    exit 1
+fi
 
 echo "Assembling $APP_DIR (v$VERSION)..."
 rm -rf "$APP_DIR"
@@ -39,7 +46,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$TRAY_BIN" "$APP_DIR/Contents/MacOS/SoraotoSoundServer"
 cp "$VOICEVOX_BIN" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
-chmod +x "$APP_DIR/Contents/MacOS/SoraotoSoundServer" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
+cp "$AU_BIN" "$APP_DIR/Contents/MacOS/soraoto-au"
+chmod +x "$APP_DIR/Contents/MacOS/SoraotoSoundServer" "$APP_DIR/Contents/MacOS/soraoto-voicevox" "$APP_DIR/Contents/MacOS/soraoto-au"
 
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$APP_DIR/Contents/Resources/"
 
@@ -110,16 +118,20 @@ EOF
 xattr -cr "$APP_DIR"
 
 SIGN_ARGS=(--force --sign "$SIGNING_IDENTITY")
+HOST_SIGN_ARGS=(--force --sign "$SIGNING_IDENTITY")
 if [[ "$SIGNING_IDENTITY" != "-" ]]; then
     echo "Signing with Developer ID identity: $SIGNING_IDENTITY"
     SIGN_ARGS+=(--options runtime --timestamp --entitlements "$ENTITLEMENTS")
+    HOST_SIGN_ARGS+=(--options runtime --timestamp --entitlements "$HOST_ENTITLEMENTS")
 else
     echo "Ad-hoc signing (set SIGNING_IDENTITY for Developer ID signing)..."
     SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+    HOST_SIGN_ARGS+=(--entitlements "$HOST_ENTITLEMENTS")
 fi
 
-# Sign nested executable first, then main executable, then the bundle itself.
+# Sign nested executables first, then main executable, then the bundle itself.
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
+codesign "${HOST_SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/soraoto-au"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/SoraotoSoundServer"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 
