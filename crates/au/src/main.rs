@@ -46,11 +46,13 @@ fn main() {
         return;
     }
 
-    // Live host mode: pipe & rendering run on a worker thread while AppKit owns the main thread.
-    thread::spawn(move || {
-        plugin::main(program);
+    // Live host mode: initialize AppKit + main-thread dispatcher FIRST, then start the pipe worker
+    // so every AU lifecycle call runs on `com.apple.main-thread` from the very first instance.
+    editor::run_appkit_main_loop(|| {
+        thread::spawn(move || {
+            plugin::main(program);
+        });
     });
-    editor::run_appkit_main_loop();
 }
 
 #[cfg(not(target_os = "macos"))]
