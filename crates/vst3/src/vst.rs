@@ -57,6 +57,11 @@ const MAX_FRAMES_PER_BLOCK: i32 = 4096;
 const MAX_INSPECTED_PARAMS: usize = 1024;
 static NEXT_INSTANCE_KEY: AtomicU64 = AtomicU64::new(1);
 
+/// Transfers non-`Send` VST3 COM wrappers/pointers synchronously across `editor::run_on_main`.
+/// Safe because the calling worker thread blocks until the main-thread closure finishes.
+struct SyncSend<T>(T);
+unsafe impl<T> Send for SyncSend<T> {}
+
 impl ScannedVst3 {
     pub fn to_plugin_meta(&self) -> PluginMeta {
         PluginMeta {
@@ -489,26 +494,41 @@ pub struct Vst3Instance {
     input_params: ComWrapper<ParameterChanges>,
     output_params: ComWrapper<ParameterChanges>,
     _handler: ComWrapper<ComponentHandler>,
-    core: LoadedCore,
+    core_inner: Option<LoadedCore>,
 }
 
 impl Drop for Vst3Instance {
     fn drop(&mut self) {
-        // Close native IPlugView/NSWindow synchronously BEFORE terminating controller & component.
-        editor::close_editor_window(self.instance_key);
-        if self.processing {
-            unsafe { let _ = self.core.processor.setProcessing(0); }
-            self.processing = false;
-        }
-        if self.active {
-            unsafe { let _ = self.core.component.setActive(0); }
-            self.active = false;
-        }
-        self.core.shutdown();
+        let instance_key = self.instance_key;
+        let processing = self.processing;
+        let active = self.active;
+        self.processing = false;
+        self.active = false;
+        let core = self.core_inner.take().map(SyncSend);
+        // Close native IPlugView/window, terminate component/controller, and drop all `ComPtr`s
+        // (`IUnknown::Release`) atomically on the main UI thread so JUCE/AppKit/Win32 UI callbacks
+        // cannot execute against a freed VST3 plugin (`SIGBUS`).
+        editor::run_on_main(move || {
+            editor::close_editor_window(instance_key);
+            if let Some(SyncSend(mut core)) = core {
+                if processing {
+                    unsafe { let _ = core.processor.setProcessing(0); }
+                }
+                if active {
+                    unsafe { let _ = core.component.setActive(0); }
+                }
+                core.shutdown();
+                drop(core);
+            }
+        });
     }
 }
 
 impl Vst3Instance {
+    fn core_ref(&self) -> &LoadedCore {
+        self.core_inner.as_ref().expect("Vst3Instance core is live until Drop")
+    }
+
     pub fn new(
         info: &ScannedVst3,
         params_by_id: HashMap<u32, ParamSpec>,
@@ -517,14 +537,20 @@ impl Vst3Instance {
         midi_params: MidiProgramParamIds,
         begin: &Begin,
     ) -> Answer<Self> {
-        let core = LoadedCore::open(Path::new(&info.bundle_path), &info.id)?;
+        let bundle_path = info.bundle_path.clone();
+        let plugin_id = info.id.clone();
         let handler_events = Arc::new(Mutex::new(HandlerEvents::default()));
-        let handler = ComWrapper::new(ComponentHandler::new(Arc::clone(&handler_events)));
-        if let Some(ctrl) = &core.controller
-            && let Some(href) = handler.as_com_ref::<IComponentHandler>()
-        {
-            unsafe { let _ = ctrl.setComponentHandler(href.as_ptr()); }
-        }
+        let handler_events_for_main = Arc::clone(&handler_events);
+        let SyncSend((core, handler)) = editor::run_on_main(move || -> Answer<SyncSend<(LoadedCore, ComWrapper<ComponentHandler>)>> {
+            let core = LoadedCore::open(Path::new(&bundle_path), &plugin_id)?;
+            let handler = ComWrapper::new(ComponentHandler::new(handler_events_for_main));
+            if let Some(ctrl) = &core.controller
+                && let Some(href) = handler.as_com_ref::<IComponentHandler>()
+            {
+                unsafe { let _ = ctrl.setComponentHandler(href.as_ptr()); }
+            }
+            Ok(SyncSend((core, handler)))
+        })?;
 
         let rate = if begin.sample_rate.is_finite() && begin.sample_rate >= 8000.0 {
             begin.sample_rate
@@ -568,127 +594,134 @@ impl Vst3Instance {
             input_params: ComWrapper::new(ParameterChanges::new()),
             output_params: ComWrapper::new(ParameterChanges::new()),
             _handler: handler,
-            core,
+            core_inner: Some(core),
         };
         inst.configure_audio(rate)?;
         Ok(inst)
     }
 
     fn configure_audio(&mut self, rate: f64) -> Answer<()> {
-        if self.processing {
-            unsafe { let _ = self.core.processor.setProcessing(0); }
-            self.processing = false;
-        }
-        if self.active {
-            unsafe { let _ = self.core.component.setActive(0); }
-            self.active = false;
-        }
+        let was_processing = self.processing;
+        let was_active = self.active;
+        let process_mode = self.process_mode();
+        self.processing = false;
+        self.active = false;
+        let core_addr = self.core_ref() as *const LoadedCore as usize;
+        let (num_audio_outputs, extra_output_channels) = editor::run_on_main(move || -> Answer<(usize, Vec<usize>)> {
+            let core = unsafe { &*(core_addr as *const LoadedCore) };
+            if was_processing {
+                unsafe { let _ = core.processor.setProcessing(0); }
+            }
+            if was_active {
+                unsafe { let _ = core.component.setActive(0); }
+            }
 
-        // Request stereo arrangement on main audio output bus.
-        let mut out_arr = [SpeakerArr::kStereo];
-        unsafe {
-            let _ = self.core.processor.setBusArrangements(
-                ptr::null_mut(),
-                0,
-                out_arr.as_mut_ptr(),
-                1,
-            );
-        }
-
-        // Activate main audio output bus (index 0) and deactivate auxiliary audio buses.
-        let out_count = unsafe {
-            self.core
-                .component
-                .getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32)
-        }
-        .max(0);
-        self.num_audio_outputs = out_count.max(1) as usize;
-        self.extra_output_channels.clear();
-        for i in 0..out_count {
-            let enable = if i == 0 { 1 } else { 0 };
+            // Request stereo arrangement on main audio output bus.
+            let mut out_arr = [SpeakerArr::kStereo];
             unsafe {
-                let _ = self.core.component.activateBus(
-                    MediaTypes_::kAudio as i32,
-                    BusDirections_::kOutput as i32,
-                    i,
-                    enable,
+                let _ = core.processor.setBusArrangements(
+                    ptr::null_mut(),
+                    0,
+                    out_arr.as_mut_ptr(),
+                    1,
                 );
             }
-            if i > 0 {
-                let mut binfo = MaybeUninit::<BusInfo>::zeroed();
-                let ch = if unsafe {
-                    self.core.component.getBusInfo(
+
+            // Activate main audio output bus (index 0) and deactivate auxiliary audio buses.
+            let out_count = unsafe {
+                core.component
+                    .getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32)
+            }
+            .max(0);
+            let num_audio_outputs = out_count.max(1) as usize;
+            let mut extra_output_channels = Vec::new();
+            for i in 0..out_count {
+                let enable = if i == 0 { 1 } else { 0 };
+                unsafe {
+                    let _ = core.component.activateBus(
                         MediaTypes_::kAudio as i32,
                         BusDirections_::kOutput as i32,
                         i,
-                        binfo.as_mut_ptr(),
-                    )
-                } == kResultOk
-                {
-                    unsafe { binfo.assume_init() }.channelCount.clamp(0, 8) as usize
-                } else {
-                    2
-                };
-                self.extra_output_channels.push(ch);
+                        enable,
+                    );
+                }
+                if i > 0 {
+                    let mut binfo = MaybeUninit::<BusInfo>::zeroed();
+                    let ch = if unsafe {
+                        core.component.getBusInfo(
+                            MediaTypes_::kAudio as i32,
+                            BusDirections_::kOutput as i32,
+                            i,
+                            binfo.as_mut_ptr(),
+                        )
+                    } == kResultOk
+                    {
+                        unsafe { binfo.assume_init() }.channelCount.clamp(0, 8) as usize
+                    } else {
+                        2
+                    };
+                    extra_output_channels.push(ch);
+                }
             }
-        }
 
-        let in_audio_count = unsafe {
-            self.core
-                .component
-                .getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kInput as i32)
-        }
-        .max(0);
-        for i in 0..in_audio_count {
-            unsafe {
-                let _ = self.core.component.activateBus(
-                    MediaTypes_::kAudio as i32,
-                    BusDirections_::kInput as i32,
-                    i,
-                    0,
-                );
+            let in_audio_count = unsafe {
+                core.component
+                    .getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kInput as i32)
             }
-        }
-
-        // Activate main event input bus (index 0) for NoteOn/NoteOff events.
-        let in_event_count = unsafe {
-            self.core
-                .component
-                .getBusCount(MediaTypes_::kEvent as i32, BusDirections_::kInput as i32)
-        }
-        .max(0);
-        for i in 0..in_event_count {
-            unsafe {
-                let _ = self.core.component.activateBus(
-                    MediaTypes_::kEvent as i32,
-                    BusDirections_::kInput as i32,
-                    i,
-                    if i == 0 { 1 } else { 0 },
-                );
+            .max(0);
+            for i in 0..in_audio_count {
+                unsafe {
+                    let _ = core.component.activateBus(
+                        MediaTypes_::kAudio as i32,
+                        BusDirections_::kInput as i32,
+                        i,
+                        0,
+                    );
+                }
             }
-        }
 
-        let mut setup = ProcessSetup {
-            processMode: self.process_mode(),
-            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
-            maxSamplesPerBlock: MAX_FRAMES_PER_BLOCK,
-            sampleRate: rate,
-        };
-        let st = unsafe { self.core.processor.setupProcessing(&mut setup) };
-        if st != kResultOk {
-            return Err(vst_err("IAudioProcessor::setupProcessing", st));
-        }
+            // Activate main event input bus (index 0) for NoteOn/NoteOff events.
+            let in_event_count = unsafe {
+                core.component
+                    .getBusCount(MediaTypes_::kEvent as i32, BusDirections_::kInput as i32)
+            }
+            .max(0);
+            for i in 0..in_event_count {
+                unsafe {
+                    let _ = core.component.activateBus(
+                        MediaTypes_::kEvent as i32,
+                        BusDirections_::kInput as i32,
+                        i,
+                        if i == 0 { 1 } else { 0 },
+                    );
+                }
+            }
 
-        let st = unsafe { self.core.component.setActive(1) };
-        if st != kResultOk {
-            return Err(vst_err("IComponent::setActive(true)", st));
-        }
+            let mut setup = ProcessSetup {
+                processMode: process_mode,
+                symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+                maxSamplesPerBlock: MAX_FRAMES_PER_BLOCK,
+                sampleRate: rate,
+            };
+            let st = unsafe { core.processor.setupProcessing(&mut setup) };
+            if st != kResultOk {
+                return Err(vst_err("IAudioProcessor::setupProcessing", st));
+            }
+
+            let st = unsafe { core.component.setActive(1) };
+            if st != kResultOk {
+                return Err(vst_err("IComponent::setActive(true)", st));
+            }
+
+            let st = unsafe { core.processor.setProcessing(1) };
+            if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
+                return Err(vst_err("IAudioProcessor::setProcessing(true)", st));
+            }
+            Ok((num_audio_outputs, extra_output_channels))
+        })?;
+        self.num_audio_outputs = num_audio_outputs;
+        self.extra_output_channels = extra_output_channels;
         self.active = true;
-
-        let st = unsafe { self.core.processor.setProcessing(1) };
-        if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
-            return Err(vst_err("IAudioProcessor::setProcessing(true)", st));
-        }
         self.processing = true;
         self.sample_rate = rate;
         Ok(())
@@ -699,32 +732,36 @@ impl Vst3Instance {
     }
 
     fn capture_raw_state(&self) -> (Vec<u8>, Option<Vec<u8>>) {
-        let comp_stream = ComWrapper::new(MemoryStream::new());
-        let comp_bytes = if let Some(sref) = comp_stream.as_com_ref::<IBStream>()
-            && unsafe { self.core.component.getState(sref.as_ptr()) } == kResultOk
-        {
-            comp_stream.bytes()
-        } else {
-            Vec::new()
-        };
-
-        let ctrl_bytes = if self.core.split_controller
-            && let Some(ctrl) = &self.core.controller
-        {
-            let ctrl_stream = ComWrapper::new(MemoryStream::new());
-            if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>()
-                && unsafe { ctrl.getState(sref.as_ptr()) } == kResultOk
+        let core_addr = self.core_ref() as *const LoadedCore as usize;
+        editor::run_on_main(move || {
+            let core = unsafe { &*(core_addr as *const LoadedCore) };
+            let comp_stream = ComWrapper::new(MemoryStream::new());
+            let comp_bytes = if let Some(sref) = comp_stream.as_com_ref::<IBStream>()
+                && unsafe { core.component.getState(sref.as_ptr()) } == kResultOk
             {
-                let b = ctrl_stream.bytes();
-                if b.is_empty() { None } else { Some(b) }
+                comp_stream.bytes()
+            } else {
+                Vec::new()
+            };
+
+            let ctrl_bytes = if core.split_controller
+                && let Some(ctrl) = &core.controller
+            {
+                let ctrl_stream = ComWrapper::new(MemoryStream::new());
+                if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>()
+                    && unsafe { ctrl.getState(sref.as_ptr()) } == kResultOk
+                {
+                    let b = ctrl_stream.bytes();
+                    if b.is_empty() { None } else { Some(b) }
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
-        (comp_bytes, ctrl_bytes)
+            (comp_bytes, ctrl_bytes)
+        })
     }
 
     fn current_state_digest(&self) -> Option<[u8; 32]> {
@@ -754,7 +791,7 @@ impl Vst3Instance {
             return cached;
         }
         let param_id = self
-            .core
+            .core_ref()
             .controller
             .as_ref()
             .and_then(|ctrl| ctrl.cast::<IMidiMapping>())
@@ -832,26 +869,31 @@ impl Vst3Instance {
     }
 
     fn apply_raw_state(&mut self, comp_bytes: Vec<u8>, ctrl_bytes: Option<Vec<u8>>) -> Answer<()> {
-        let comp_stream = ComWrapper::new(MemoryStream::from_bytes(comp_bytes));
-        if let Some(sref) = comp_stream.as_com_ref::<IBStream>() {
-            let st = unsafe { self.core.component.setState(sref.as_ptr()) };
-            if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
-                return Err(vst_err("IComponent::setState", st));
+        let core_addr = self.core_ref() as *const LoadedCore as usize;
+        editor::run_on_main(move || -> Answer<()> {
+            let core = unsafe { &*(core_addr as *const LoadedCore) };
+            let comp_stream = ComWrapper::new(MemoryStream::from_bytes(comp_bytes));
+            if let Some(sref) = comp_stream.as_com_ref::<IBStream>() {
+                let st = unsafe { core.component.setState(sref.as_ptr()) };
+                if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
+                    return Err(vst_err("IComponent::setState", st));
+                }
+                if let Some(ctrl) = &core.controller {
+                    comp_stream.reset();
+                    unsafe { let _ = ctrl.setComponentState(sref.as_ptr()); }
+                }
             }
-            if let Some(ctrl) = &self.core.controller {
-                comp_stream.reset();
-                unsafe { let _ = ctrl.setComponentState(sref.as_ptr()); }
+            if core.split_controller
+                && let Some(ctrl) = &core.controller
+                && let Some(cb) = ctrl_bytes
+            {
+                let ctrl_stream = ComWrapper::new(MemoryStream::from_bytes(cb));
+                if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>() {
+                    unsafe { let _ = ctrl.setState(sref.as_ptr()); }
+                }
             }
-        }
-        if self.core.split_controller
-            && let Some(ctrl) = &self.core.controller
-            && let Some(cb) = ctrl_bytes
-        {
-            let ctrl_stream = ComWrapper::new(MemoryStream::from_bytes(cb));
-            if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>() {
-                unsafe { let _ = ctrl.setState(sref.as_ptr()); }
-            }
-        }
+            Ok(())
+        })?;
         self.overridden_params.clear();
         self.warmed_up = false;
         self.handler_events.lock().unwrap().dirty = false;
@@ -871,7 +913,7 @@ impl Vst3Instance {
         }
         let norm = normalized.clamp(0.0, 1.0);
         self.input_params.add_point(id, offset, norm);
-        if let Some(ctrl) = &self.core.controller {
+        if let Some(ctrl) = &self.core_ref().controller {
             unsafe { let _ = ctrl.setParamNormalized(id, norm); }
         }
     }
@@ -907,8 +949,8 @@ impl Vst3Instance {
         self.active_notes.clear();
         if self.processing {
             unsafe {
-                let _ = self.core.processor.setProcessing(0);
-                let _ = self.core.processor.setProcessing(1);
+                let _ = self.core_ref().processor.setProcessing(0);
+                let _ = self.core_ref().processor.setProcessing(1);
             }
         }
         self.send_midi_program(0);
@@ -921,11 +963,11 @@ impl OfflineHost for Vst3Instance {
     }
 
     fn latency_samples(&self) -> usize {
-        unsafe { self.core.processor.getLatencySamples() as usize }
+        unsafe { self.core_ref().processor.getLatencySamples() as usize }
     }
 
     fn tail_samples(&self) -> usize {
-        let raw = unsafe { self.core.processor.getTailSamples() };
+        let raw = unsafe { self.core_ref().processor.getTailSamples() };
         if raw == kInfiniteTail {
             // Bounded cap handled by plugin_host_common::timeline (early silence trim).
             (self.sample_rate * 8.0) as usize
@@ -1049,7 +1091,7 @@ impl OfflineHost for Vst3Instance {
             processContext: &mut ctx,
         };
 
-        let st = unsafe { self.core.processor.process(&mut data) };
+        let st = unsafe { self.core_ref().processor.process(&mut data) };
         self.input_events.clear();
         self.output_events.clear();
         self.input_params.clear();
@@ -1126,7 +1168,7 @@ impl Instrument for Vst3Instance {
                         "native plugin editor is only available on local connections",
                     ));
                 }
-                let Some(ctrl) = self.core.controller.clone() else {
+                let Some(ctrl) = self.core_ref().controller.clone() else {
                     return Err(Failure::new(
                         status::UNSUPPORTED,
                         "VST3 plugin does not expose an IEditController",

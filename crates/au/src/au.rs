@@ -571,15 +571,23 @@ pub struct AuInstance {
 
 impl Drop for AuInstance {
     fn drop(&mut self) {
-        // Close native NSWindow synchronously BEFORE disposing the underlying AudioUnit.
-        editor::close_editor_window(self.instance_key);
-        if !self.unit.is_null() {
-            if self.initialized {
-                unsafe { AudioUnitUninitialize(self.unit) };
+        let instance_key = self.instance_key;
+        let unit_addr = self.unit as usize;
+        let initialized = self.initialized;
+        self.unit = ptr::null_mut();
+        self.initialized = false;
+        // Close native NSWindow AND dispose the AudioUnit atomically on `com.apple.main-thread`
+        // via `CFRunLoopSource0` so JUCE/AppKit callbacks cannot run on a freed AudioUnit (`SIGBUS`).
+        editor::run_on_main(move || {
+            editor::close_editor_window(instance_key);
+            let unit = unit_addr as AudioUnit;
+            if !unit.is_null() {
+                if initialized {
+                    unsafe { AudioUnitUninitialize(unit) };
+                }
+                unsafe { AudioComponentInstanceDispose(unit) };
             }
-            unsafe { AudioComponentInstanceDispose(self.unit) };
-            self.unit = ptr::null_mut();
-        }
+        });
     }
 }
 
@@ -591,15 +599,21 @@ impl AuInstance {
         midi_params: MidiProgramParamIds,
         begin: &Begin,
     ) -> Answer<Self> {
-        let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &info.desc) };
-        if comp.is_null() {
-            return Err(Failure::new(status::ASSET_UNAVAILABLE, format!("Audio Unit {} is not installed", info.id)));
-        }
-        let mut unit: AudioComponentInstance = ptr::null_mut();
-        let st = unsafe { AudioComponentInstanceNew(comp, &mut unit) };
-        if st != 0 || unit.is_null() {
-            return Err(os_err("AudioComponentInstanceNew", st));
-        }
+        let desc = info.desc;
+        let id_str = info.id.clone();
+        let unit_addr = editor::run_on_main(move || -> Answer<usize> {
+            let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &desc) };
+            if comp.is_null() {
+                return Err(Failure::new(status::ASSET_UNAVAILABLE, format!("Audio Unit {id_str} is not installed")));
+            }
+            let mut unit: AudioComponentInstance = ptr::null_mut();
+            let st = unsafe { AudioComponentInstanceNew(comp, &mut unit) };
+            if st != 0 || unit.is_null() {
+                return Err(os_err("AudioComponentInstanceNew", st));
+            }
+            Ok(unit as usize)
+        })?;
+        let unit = unit_addr as AudioUnit;
 
         let rate = if begin.sample_rate.is_finite() && begin.sample_rate >= 8000.0 {
             begin.sample_rate
@@ -637,75 +651,81 @@ impl AuInstance {
     }
 
     fn configure_audio(&mut self, rate: f64) -> Answer<()> {
-        if self.initialized {
-            unsafe { AudioUnitUninitialize(self.unit) };
-            self.initialized = false;
-        }
-
+        let unit_addr = self.unit as usize;
+        let was_initialized = self.initialized;
         let offline = !self.realtime as u32;
-        unsafe {
-            let _ = AudioUnitSetProperty(
-                self.unit,
-                kAudioUnitProperty_OfflineRender,
-                kAudioUnitScope_Global,
-                0,
-                &offline as *const u32 as *const c_void,
-                size_of::<u32>() as u32,
-            );
-        }
+        self.initialized = false;
+        editor::run_on_main(move || -> Answer<()> {
+            let unit = unit_addr as AudioUnit;
+            if was_initialized {
+                unsafe { AudioUnitUninitialize(unit) };
+            }
 
-        let max_frames = MAX_FRAMES_PER_SLICE;
-        let _ = unsafe {
-            AudioUnitSetProperty(
-                self.unit,
-                kAudioUnitProperty_MaximumFramesPerSlice,
-                kAudioUnitScope_Global,
-                0,
-                &max_frames as *const u32 as *const c_void,
-                size_of::<u32>() as u32,
-            )
-        };
+            unsafe {
+                let _ = AudioUnitSetProperty(
+                    unit,
+                    kAudioUnitProperty_OfflineRender,
+                    kAudioUnitScope_Global,
+                    0,
+                    &offline as *const u32 as *const c_void,
+                    size_of::<u32>() as u32,
+                );
+            }
 
-        let _ = unsafe {
-            AudioUnitSetProperty(
-                self.unit,
-                kAudioUnitProperty_SampleRate,
-                kAudioUnitScope_Output,
-                0,
-                &rate as *const f64 as *const c_void,
-                size_of::<f64>() as u32,
-            )
-        };
+            let max_frames = MAX_FRAMES_PER_SLICE;
+            let _ = unsafe {
+                AudioUnitSetProperty(
+                    unit,
+                    kAudioUnitProperty_MaximumFramesPerSlice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &max_frames as *const u32 as *const c_void,
+                    size_of::<u32>() as u32,
+                )
+            };
 
-        let asbd = AudioStreamBasicDescription {
-            sample_rate: rate,
-            format_id: kAudioFormatLinearPCM,
-            format_flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
-            bytes_per_packet: size_of::<f32>() as u32,
-            frames_per_packet: 1,
-            bytes_per_frame: size_of::<f32>() as u32,
-            channels_per_frame: 2,
-            bits_per_channel: 32,
-            reserved: 0,
-        };
-        let st = unsafe {
-            AudioUnitSetProperty(
-                self.unit,
-                kAudioUnitProperty_StreamFormat,
-                kAudioUnitScope_Output,
-                0,
-                &asbd as *const AudioStreamBasicDescription as *const c_void,
-                size_of::<AudioStreamBasicDescription>() as u32,
-            )
-        };
-        if st != 0 {
-            return Err(os_err("AudioUnitSetProperty(StreamFormat)", st));
-        }
+            let _ = unsafe {
+                AudioUnitSetProperty(
+                    unit,
+                    kAudioUnitProperty_SampleRate,
+                    kAudioUnitScope_Output,
+                    0,
+                    &rate as *const f64 as *const c_void,
+                    size_of::<f64>() as u32,
+                )
+            };
 
-        let st = unsafe { AudioUnitInitialize(self.unit) };
-        if st != 0 {
-            return Err(os_err("AudioUnitInitialize", st));
-        }
+            let asbd = AudioStreamBasicDescription {
+                sample_rate: rate,
+                format_id: kAudioFormatLinearPCM,
+                format_flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+                bytes_per_packet: size_of::<f32>() as u32,
+                frames_per_packet: 1,
+                bytes_per_frame: size_of::<f32>() as u32,
+                channels_per_frame: 2,
+                bits_per_channel: 32,
+                reserved: 0,
+            };
+            let st = unsafe {
+                AudioUnitSetProperty(
+                    unit,
+                    kAudioUnitProperty_StreamFormat,
+                    kAudioUnitScope_Output,
+                    0,
+                    &asbd as *const AudioStreamBasicDescription as *const c_void,
+                    size_of::<AudioStreamBasicDescription>() as u32,
+                )
+            };
+            if st != 0 {
+                return Err(os_err("AudioUnitSetProperty(StreamFormat)", st));
+            }
+
+            let st = unsafe { AudioUnitInitialize(unit) };
+            if st != 0 {
+                return Err(os_err("AudioUnitInitialize", st));
+            }
+            Ok(())
+        })?;
         self.sample_rate = rate;
         self.initialized = true;
         Ok(())
@@ -728,48 +748,52 @@ impl AuInstance {
     }
 
     fn get_class_info_plist(&self) -> Answer<Vec<u8>> {
-        let mut plist: CFPropertyListRef = ptr::null();
-        let mut size = size_of::<CFPropertyListRef>() as u32;
-        let st = unsafe {
-            AudioUnitGetProperty(
-                self.unit,
-                kAudioUnitProperty_ClassInfo,
-                kAudioUnitScope_Global,
-                0,
-                &mut plist as *mut CFPropertyListRef as *mut c_void,
-                &mut size,
-            )
-        };
-        if st != 0 {
-            return Err(os_err("AudioUnitGetProperty(ClassInfo)", st));
-        }
-        let Some(plist_owned) = (unsafe { CfOwned::from_raw(plist) }) else {
-            return Ok(Vec::new());
-        };
-        let mut cf_err: CFErrorRef = ptr::null();
-        let data = unsafe {
-            CFPropertyListCreateData(
-                ptr::null(),
-                plist_owned.as_ptr(),
-                kCFPropertyListBinaryFormat_v1_0,
-                0,
-                &mut cf_err,
-            )
-        };
-        let _err_owned = unsafe { CfOwned::from_raw(cf_err) };
-        let Some(data_owned) = (unsafe { CfOwned::from_raw(data) }) else {
-            return Err(Failure::new(status::INTERNAL, "CFPropertyListCreateData failed"));
-        };
-        let len = unsafe { CFDataGetLength(data_owned.as_ptr()) };
-        if len <= 0 {
-            return Ok(Vec::new());
-        }
-        let ptr = unsafe { CFDataGetBytePtr(data_owned.as_ptr()) };
-        if ptr.is_null() {
-            return Ok(Vec::new());
-        }
-        let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-        Ok(slice.to_vec())
+        let unit_addr = self.unit as usize;
+        editor::run_on_main(move || {
+            let unit = unit_addr as AudioUnit;
+            let mut plist: CFPropertyListRef = ptr::null();
+            let mut size = size_of::<CFPropertyListRef>() as u32;
+            let st = unsafe {
+                AudioUnitGetProperty(
+                    unit,
+                    kAudioUnitProperty_ClassInfo,
+                    kAudioUnitScope_Global,
+                    0,
+                    &mut plist as *mut CFPropertyListRef as *mut c_void,
+                    &mut size,
+                )
+            };
+            if st != 0 {
+                return Err(os_err("AudioUnitGetProperty(ClassInfo)", st));
+            }
+            let Some(plist_owned) = (unsafe { CfOwned::from_raw(plist) }) else {
+                return Ok(Vec::new());
+            };
+            let mut cf_err: CFErrorRef = ptr::null();
+            let data = unsafe {
+                CFPropertyListCreateData(
+                    ptr::null(),
+                    plist_owned.as_ptr(),
+                    kCFPropertyListBinaryFormat_v1_0,
+                    0,
+                    &mut cf_err,
+                )
+            };
+            let _err_owned = unsafe { CfOwned::from_raw(cf_err) };
+            let Some(data_owned) = (unsafe { CfOwned::from_raw(data) }) else {
+                return Err(Failure::new(status::INTERNAL, "CFPropertyListCreateData failed"));
+            };
+            let len = unsafe { CFDataGetLength(data_owned.as_ptr()) };
+            if len <= 0 {
+                return Ok(Vec::new());
+            }
+            let ptr = unsafe { CFDataGetBytePtr(data_owned.as_ptr()) };
+            if ptr.is_null() {
+                return Ok(Vec::new());
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            Ok(slice.to_vec())
+        })
     }
 
     fn current_plist_hash(&self) -> Option<[u8; 32]> {
@@ -777,39 +801,44 @@ impl AuInstance {
     }
 
     fn set_class_info_plist(&mut self, bytes: &[u8]) -> Answer<()> {
-        let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
-        let Some(data_owned) = (unsafe { CfOwned::from_raw(data) }) else {
-            return Err(Failure::new(status::INTERNAL, "CFDataCreate failed"));
-        };
-        let mut cf_err: CFErrorRef = ptr::null();
-        let plist = unsafe {
-            CFPropertyListCreateWithData(
-                ptr::null(),
-                data_owned.as_ptr(),
-                kCFPropertyListImmutable,
-                ptr::null_mut(),
-                &mut cf_err,
-            )
-        };
-        let _err_owned = unsafe { CfOwned::from_raw(cf_err) };
-        let Some(plist_owned) = (unsafe { CfOwned::from_raw(plist) }) else {
-            return Err(Failure::new(status::INVALID_ARGUMENT, "invalid AU ClassInfo plist bytes"));
-        };
-        let raw_plist = plist_owned.as_ptr();
-        let st = unsafe {
-            AudioUnitSetProperty(
-                self.unit,
-                kAudioUnitProperty_ClassInfo,
-                kAudioUnitScope_Global,
-                0,
-                &raw_plist as *const CFPropertyListRef as *const c_void,
-                size_of::<CFPropertyListRef>() as u32,
-            )
-        };
-        if st != 0 {
-            return Err(os_err("AudioUnitSetProperty(ClassInfo)", st));
-        }
-        Ok(())
+        let unit_addr = self.unit as usize;
+        let owned_bytes = bytes.to_vec();
+        editor::run_on_main(move || {
+            let unit = unit_addr as AudioUnit;
+            let data = unsafe { CFDataCreate(ptr::null(), owned_bytes.as_ptr(), owned_bytes.len() as CFIndex) };
+            let Some(data_owned) = (unsafe { CfOwned::from_raw(data) }) else {
+                return Err(Failure::new(status::INTERNAL, "CFDataCreate failed"));
+            };
+            let mut cf_err: CFErrorRef = ptr::null();
+            let plist = unsafe {
+                CFPropertyListCreateWithData(
+                    ptr::null(),
+                    data_owned.as_ptr(),
+                    kCFPropertyListImmutable,
+                    ptr::null_mut(),
+                    &mut cf_err,
+                )
+            };
+            let _err_owned = unsafe { CfOwned::from_raw(cf_err) };
+            let Some(plist_owned) = (unsafe { CfOwned::from_raw(plist) }) else {
+                return Err(Failure::new(status::INVALID_ARGUMENT, "invalid AU ClassInfo plist bytes"));
+            };
+            let raw_plist = plist_owned.as_ptr();
+            let st = unsafe {
+                AudioUnitSetProperty(
+                    unit,
+                    kAudioUnitProperty_ClassInfo,
+                    kAudioUnitScope_Global,
+                    0,
+                    &raw_plist as *const CFPropertyListRef as *const c_void,
+                    size_of::<CFPropertyListRef>() as u32,
+                )
+            };
+            if st != 0 {
+                return Err(os_err("AudioUnitSetProperty(ClassInfo)", st));
+            }
+            Ok(())
+        })
     }
 
     fn midi(&self, status_byte: u32, data1: u32, data2: u32, offset: u32) {
@@ -1045,20 +1074,25 @@ impl Instrument for AuInstance {
                             Some(PresetSource::Factory(num)) => num,
                             _ => preset_id,
                         };
-                        let preset = AUPreset { preset_number, preset_name: ptr::null() };
-                        let st = unsafe {
-                            AudioUnitSetProperty(
-                                self.unit,
-                                kAudioUnitProperty_PresentPreset,
-                                kAudioUnitScope_Global,
-                                0,
-                                &preset as *const AUPreset as *const c_void,
-                                size_of::<AUPreset>() as u32,
-                            )
-                        };
-                        if st != 0 {
-                            return Err(os_err("AudioUnitSetProperty(PresentPreset)", st));
-                        }
+                        let unit_addr = self.unit as usize;
+                        editor::run_on_main(move || -> Answer<()> {
+                            let unit = unit_addr as AudioUnit;
+                            let preset = AUPreset { preset_number, preset_name: ptr::null() };
+                            let st = unsafe {
+                                AudioUnitSetProperty(
+                                    unit,
+                                    kAudioUnitProperty_PresentPreset,
+                                    kAudioUnitScope_Global,
+                                    0,
+                                    &preset as *const AUPreset as *const c_void,
+                                    size_of::<AUPreset>() as u32,
+                                )
+                            };
+                            if st != 0 {
+                                return Err(os_err("AudioUnitSetProperty(PresentPreset)", st));
+                            }
+                            Ok(())
+                        })?;
                     }
                 }
                 self.overridden_params.clear();

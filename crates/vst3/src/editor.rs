@@ -1,7 +1,6 @@
 //! Native VST3 `IPlugView` editor window host (`NSWindow` on macOS, Win32 `HWND` on Windows).
 #[cfg(target_os = "macos")]
 mod imp {
-    use dispatch2::DispatchQueue;
     use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSView, NSWindow,
@@ -10,10 +9,14 @@ mod imp {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use std::{
         cell::RefCell,
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         ffi::c_void,
         ptr,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
     };
     use vst3::{
         Class, ComPtr, ComRef, ComWrapper,
@@ -24,7 +27,92 @@ mod imp {
         },
     };
 
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: isize,
+            context: *mut CFRunLoopSourceContext,
+        ) -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopSourceSignal(source: *mut c_void);
+        fn CFRunLoopWakeUp(rl: *mut c_void);
+    }
+
+    #[repr(C)]
+    struct CFRunLoopSourceContext {
+        version: isize,
+        info: *mut c_void,
+        retain: *const c_void,
+        release: *const c_void,
+        copy_description: *const c_void,
+        equal: *const c_void,
+        hash: *const c_void,
+        schedule: *const c_void,
+        cancel: *const c_void,
+        perform: extern "C" fn(*mut c_void),
+    }
+
+    struct MainDispatcher {
+        run_loop: usize,
+        source: usize,
+        queue: Mutex<VecDeque<(Box<dyn FnOnce() + Send>, mpsc::Sender<()>)>>,
+    }
+
+    static MAIN_DISPATCHER: OnceLock<MainDispatcher> = OnceLock::new();
     static MAIN_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn perform_main_jobs(_info: *mut c_void) {
+        let Some(dispatcher) = MAIN_DISPATCHER.get() else {
+            return;
+        };
+        // Run one job per CFRunLoopSource0 turn and re-signal if more are queued so plugin
+        // frameworks (e.g. JUCE's own CFRunLoopSource0) can interleave between host calls.
+        let (next, has_more) = {
+            let mut queue = dispatcher.queue.lock().unwrap();
+            let next = queue.pop_front();
+            let has_more = !queue.is_empty();
+            (next, has_more)
+        };
+        if has_more {
+            unsafe { CFRunLoopSourceSignal(dispatcher.source as *mut c_void) };
+        }
+        if let Some((job, done)) = next {
+            job();
+            let _ = done.send(());
+        }
+    }
+
+    /// Runs `f` synchronously on macOS `com.apple.main-thread` via `CFRunLoopSource0` (NOT GCD's
+    /// `dispatch_get_main_queue()`) to avoid both JUCE `SIGBUS` races and main-queue deadlocks.
+    pub fn run_on_main<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(f: F) -> T {
+        if MainThreadMarker::new().is_some() || !MAIN_LOOP_RUNNING.load(Ordering::Acquire) {
+            return f();
+        }
+        let Some(dispatcher) = MAIN_DISPATCHER.get() else {
+            return f();
+        };
+        let (tx, rx) = mpsc::channel();
+        let result_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+        let slot_clone = Arc::clone(&result_slot);
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let val = f();
+            *slot_clone.lock().unwrap() = Some(val);
+        });
+        dispatcher.queue.lock().unwrap().push_back((job, tx));
+        unsafe {
+            CFRunLoopSourceSignal(dispatcher.source as *mut c_void);
+            CFRunLoopWakeUp(dispatcher.run_loop as *mut c_void);
+        }
+        let _ = rx.recv();
+        result_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("main-thread job must produce a result")
+    }
 
     struct PlugFrame {
         instance_key: u64,
@@ -52,11 +140,7 @@ mod imp {
                 });
             };
 
-            if MainThreadMarker::new().is_some() {
-                apply();
-            } else {
-                DispatchQueue::main().exec_sync(apply);
-            }
+            run_on_main(apply);
 
             if let Some(view_ref) = unsafe { ComRef::<IPlugView>::from_raw(view) } {
                 let mut adjusted = rect;
@@ -90,11 +174,39 @@ mod imp {
     }
 
     /// Runs the AppKit `NSApplication` main run loop with `Accessory` policy (hidden from macOS Dock).
-    pub fn run_main_loop() -> ! {
+    ///
+    /// `on_ready` is invoked **after** `NSApplication` and the `CFRunLoopSource0` main-thread
+    /// dispatcher are initialized, so spawned worker threads cannot race ahead and instantiate
+    /// plugins off the main thread.
+    pub fn run_main_loop(on_ready: impl FnOnce()) -> ! {
         let mtm = MainThreadMarker::new().expect("AppKit run loop must run on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        let run_loop = unsafe { CFRunLoopGetMain() };
+        let mut ctx = CFRunLoopSourceContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: ptr::null(),
+            release: ptr::null(),
+            copy_description: ptr::null(),
+            equal: ptr::null(),
+            hash: ptr::null(),
+            schedule: ptr::null(),
+            cancel: ptr::null(),
+            perform: perform_main_jobs,
+        };
+        let source = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &mut ctx) };
+        assert!(!source.is_null(), "CFRunLoopSourceCreate failed");
+        unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes) };
+        let _ = MAIN_DISPATCHER.set(MainDispatcher {
+            run_loop: run_loop as usize,
+            source: source as usize,
+            queue: Mutex::new(VecDeque::new()),
+        });
+
         MAIN_LOOP_RUNNING.store(true, Ordering::Release);
+        on_ready();
         app.run();
         std::process::exit(0);
     }
@@ -109,13 +221,12 @@ mod imp {
             return Err("AppKit main loop is not active in this process".into());
         }
         let ctrl_addr = controller.into_raw() as usize;
-        let mut result = Err("failed to dispatch editor window".into());
-        DispatchQueue::main().exec_sync(|| {
+        let title = title.to_string();
+        run_on_main(move || {
             let ctrl = unsafe { ComPtr::<IEditController>::from_raw(ctrl_addr as *mut IEditController) }
                 .expect("controller ComPtr transferred to main thread");
-            result = open_on_main(instance_key, ctrl, title);
-        });
-        result
+            open_on_main(instance_key, ctrl, &title)
+        })
     }
 
     /// Returns whether the native VST3 editor window for `instance_key` is currently visible.
@@ -123,9 +234,8 @@ mod imp {
         if !MAIN_LOOP_RUNNING.load(Ordering::Acquire) {
             return false;
         }
-        let mut open = false;
-        DispatchQueue::main().exec_sync(|| {
-            open = WINDOWS.with(|map| {
+        run_on_main(move || {
+            WINDOWS.with(|map| {
                 let mut map = map.borrow_mut();
                 let visible = map.get(&instance_key).is_some_and(|w| w.window.isVisible());
                 if !visible
@@ -134,9 +244,8 @@ mod imp {
                     stale.detach_and_close();
                 }
                 visible
-            });
-        });
-        open
+            })
+        })
     }
 
     /// Synchronously detaches `IPlugView` and closes the native `NSWindow` before terminating the plugin.
@@ -144,7 +253,7 @@ mod imp {
         if !MAIN_LOOP_RUNNING.load(Ordering::Acquire) {
             return;
         }
-        DispatchQueue::main().exec_sync(move || {
+        run_on_main(move || {
             WINDOWS.with(|map| {
                 if let Some(open) = map.borrow_mut().remove(&instance_key) {
                     open.detach_and_close();
@@ -314,6 +423,21 @@ mod imp {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Runs `f` synchronously on the Win32 STA UI thread (or directly when already on it / before loop start).
+    pub fn run_on_main<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(f: F) -> T {
+        if !MAIN_LOOP_RUNNING.load(Ordering::Acquire) || DISPATCH_HWND.load(Ordering::Acquire) == 0 {
+            return f();
+        }
+        let mut slot = Some(f);
+        let mut result: Option<T> = None;
+        dispatch_sync(|| {
+            if let Some(func) = slot.take() {
+                result = Some(func());
+            }
+        });
+        result.expect("UI-thread closure must execute")
     }
 
     fn dispatch_sync<F: FnOnce()>(f: F) {
@@ -490,7 +614,10 @@ mod imp {
     }
 
     /// Runs the Win32 Per-Monitor DPI v2 STA message loop on the main thread.
-    pub fn run_main_loop() -> ! {
+    ///
+    /// `on_ready` is invoked **after** COM STA and the hidden dispatch `HWND` are ready, so
+    /// spawned worker threads cannot race ahead and instantiate plugins off the UI thread.
+    pub fn run_main_loop(on_ready: impl FnOnce()) -> ! {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let _ = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
@@ -547,6 +674,7 @@ mod imp {
             UI_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
             DISPATCH_HWND.store(dispatch_hwnd, Ordering::Release);
             MAIN_LOOP_RUNNING.store(true, Ordering::Release);
+            on_ready();
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -739,6 +867,10 @@ mod imp {
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 mod imp {
     use vst3::{ComPtr, Steinberg::Vst::IEditController};
+
+    pub fn run_on_main<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(f: F) -> T {
+        f()
+    }
 
     pub fn open_editor_window(
         _instance_key: u64,

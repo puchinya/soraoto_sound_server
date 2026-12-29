@@ -1,6 +1,5 @@
 //! macOS AppKit main-thread `NSWindow` host for Audio Unit native Cocoa / AUGenericView editors.
 use crate::ffi::*;
-use dispatch2::DispatchQueue;
 use objc2::{
     MainThreadMarker, MainThreadOnly, msg_send,
     rc::Retained,
@@ -14,16 +13,111 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::c_void,
     mem::size_of,
-    sync::atomic::{AtomicBool, Ordering},
+    ptr,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 #[link(name = "CoreAudioKit", kind = "framework")]
 unsafe extern "C" {}
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFRunLoopCommonModes: CFStringRef;
+    fn CFRunLoopGetMain() -> *mut c_void;
+    fn CFRunLoopSourceCreate(
+        allocator: CFAllocatorRef,
+        order: CFIndex,
+        context: *mut CFRunLoopSourceContext,
+    ) -> *mut c_void;
+    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: CFStringRef);
+    fn CFRunLoopSourceSignal(source: *mut c_void);
+    fn CFRunLoopWakeUp(rl: *mut c_void);
+}
+
+#[repr(C)]
+struct CFRunLoopSourceContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+    equal: *const c_void,
+    hash: *const c_void,
+    schedule: *const c_void,
+    cancel: *const c_void,
+    perform: extern "C" fn(*mut c_void),
+}
+
+struct MainDispatcher {
+    run_loop: usize,
+    source: usize,
+    queue: Mutex<VecDeque<(Box<dyn FnOnce() + Send>, mpsc::Sender<()>)>>,
+}
+
+static MAIN_DISPATCHER: OnceLock<MainDispatcher> = OnceLock::new();
 static MAIN_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn perform_main_jobs(_info: *mut c_void) {
+    let Some(dispatcher) = MAIN_DISPATCHER.get() else {
+        return;
+    };
+    // Run one job per CFRunLoopSource0 turn and re-signal if more are queued so plugin
+    // frameworks (e.g. JUCE's own CFRunLoopSource0) can interleave between host calls.
+    let (next, has_more) = {
+        let mut queue = dispatcher.queue.lock().unwrap();
+        let next = queue.pop_front();
+        let has_more = !queue.is_empty();
+        (next, has_more)
+    };
+    if has_more {
+        unsafe { CFRunLoopSourceSignal(dispatcher.source as *mut c_void) };
+    }
+    if let Some((job, done)) = next {
+        job();
+        let _ = done.send(());
+    }
+}
+
+/// Runs `f` synchronously on macOS `com.apple.main-thread` via a `CFRunLoopSource0` (NOT GCD's
+/// `dispatch_get_main_queue()`).
+///
+/// Using `CFRunLoopSource0` avoids both:
+/// 1. Worker-thread `AudioComponentInstanceDispose` racing with JUCE's `CFRunLoopSource0` (`SIGBUS`), and
+/// 2. Deadlocking plugins (such as Spitfire LABS) whose teardown waits on a worker thread that
+///    dispatches back to `dispatch_get_main_queue()`.
+pub fn run_on_main<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(f: F) -> T {
+    if MainThreadMarker::new().is_some() || !MAIN_LOOP_RUNNING.load(Ordering::Acquire) {
+        return f();
+    }
+    let Some(dispatcher) = MAIN_DISPATCHER.get() else {
+        return f();
+    };
+    let (tx, rx) = mpsc::channel();
+    let result_slot: std::sync::Arc<Mutex<Option<T>>> = std::sync::Arc::new(Mutex::new(None));
+    let slot_clone = std::sync::Arc::clone(&result_slot);
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let val = f();
+        *slot_clone.lock().unwrap() = Some(val);
+    });
+    dispatcher.queue.lock().unwrap().push_back((job, tx));
+    unsafe {
+        CFRunLoopSourceSignal(dispatcher.source as *mut c_void);
+        CFRunLoopWakeUp(dispatcher.run_loop as *mut c_void);
+    }
+    let _ = rx.recv();
+    result_slot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("main-thread job must produce a result")
+}
 
 struct OpenWindow {
     window: Retained<NSWindow>,
@@ -37,11 +131,39 @@ thread_local! {
 
 /// Runs the AppKit `NSApplication` main run loop with `Accessory` policy (hidden from macOS Dock).
 /// Must be called on the main thread when `soraoto-au` is hosting live plugin instances.
-pub fn run_appkit_main_loop() -> ! {
+///
+/// `on_ready` is invoked **after** `NSApplication` and the `CFRunLoopSource0` main-thread dispatcher
+/// are initialized, so spawned worker threads can never race ahead and instantiate plugins off the
+/// main thread.
+pub fn run_appkit_main_loop(on_ready: impl FnOnce()) -> ! {
     let mtm = MainThreadMarker::new().expect("AppKit run loop must run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let run_loop = unsafe { CFRunLoopGetMain() };
+    let mut ctx = CFRunLoopSourceContext {
+        version: 0,
+        info: ptr::null_mut(),
+        retain: ptr::null(),
+        release: ptr::null(),
+        copy_description: ptr::null(),
+        equal: ptr::null(),
+        hash: ptr::null(),
+        schedule: ptr::null(),
+        cancel: ptr::null(),
+        perform: perform_main_jobs,
+    };
+    let source = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &mut ctx) };
+    assert!(!source.is_null(), "CFRunLoopSourceCreate failed");
+    unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes) };
+    let _ = MAIN_DISPATCHER.set(MainDispatcher {
+        run_loop: run_loop as usize,
+        source: source as usize,
+        queue: Mutex::new(VecDeque::new()),
+    });
+
     MAIN_LOOP_RUNNING.store(true, Ordering::Release);
+    on_ready();
     app.run();
     std::process::exit(0);
 }
@@ -52,11 +174,8 @@ pub fn open_editor_window(instance_key: u64, unit: AudioUnit, title: &str) -> Re
         return Err("AppKit main loop is not active in this process".into());
     }
     let unit_addr = unit as usize;
-    let mut result = Err("failed to dispatch editor window".into());
-    DispatchQueue::main().exec_sync(|| {
-        result = open_on_main(instance_key, unit_addr as AudioUnit, title);
-    });
-    result
+    let title = title.to_string();
+    run_on_main(move || open_on_main(instance_key, unit_addr as AudioUnit, &title))
 }
 
 /// Returns whether the native AU editor window for `instance_key` is currently visible.
@@ -64,18 +183,16 @@ pub fn is_window_open(instance_key: u64) -> bool {
     if !MAIN_LOOP_RUNNING.load(Ordering::Acquire) {
         return false;
     }
-    let mut open = false;
-    DispatchQueue::main().exec_sync(|| {
-        open = WINDOWS.with(|map| {
+    run_on_main(move || {
+        WINDOWS.with(|map| {
             let mut map = map.borrow_mut();
             let visible = map.get(&instance_key).is_some_and(|w| w.window.isVisible());
             if !visible {
                 map.remove(&instance_key);
             }
             visible
-        });
-    });
-    open
+        })
+    })
 }
 
 /// Synchronously closes and detaches the native AU editor window for `instance_key` before disposing its `AudioUnit`.
@@ -83,7 +200,7 @@ pub fn close_editor_window(instance_key: u64) {
     if !MAIN_LOOP_RUNNING.load(Ordering::Acquire) {
         return;
     }
-    DispatchQueue::main().exec_sync(move || {
+    run_on_main(move || {
         WINDOWS.with(|map| {
             if let Some(open) = map.borrow_mut().remove(&instance_key) {
                 open.window.setContentView(None);
