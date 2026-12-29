@@ -1146,7 +1146,8 @@ struct TrayPopupView {
     body: view! {
         min_width: 380.0
         max_width: 420.0
-        min_height: 400.0
+        // The popup does not count what is in a tab, so this is its height. The settings need 430 on macOS.
+        min_height: 480.0
         rows: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
         columns: vec![GridLength::Star(1.0)]
 
@@ -1206,7 +1207,7 @@ struct TrayPopupView {
         }
 
         // Row 1: CustomTabView stretches to fill remaining height so Footer never shifts across tabs.
-        // The popup keeps the height of the tab it opened with, so a tab that is taller scrolls.
+        // Only a tab with more than usual in it scrolls, such as many sites.
         elwindui_custom_controls::CustomTabView {
             Grid::row: 1
             margin: 8.0
