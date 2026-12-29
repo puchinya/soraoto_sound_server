@@ -343,7 +343,7 @@ pub fn build_full_descriptor(
         "parameters" => param_values,
         "factory_presets" => preset_values,
         "io_modes" => vec![Value::from("offline")],
-        "process_modes" => vec![Value::from("offline")],
+        "process_modes" => vec![Value::from("offline"), Value::from("realtime")],
         "renderer" => map! {
             "bus_id" => 3u32,
             "parameters" => render_param_ids,

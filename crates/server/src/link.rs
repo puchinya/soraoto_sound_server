@@ -33,8 +33,6 @@ use tokio_tungstenite::{
 /// Handshakes at once, and how long one may take.
 const SHAKES: usize = 4;
 const SHAKE: Duration = Duration::from_secs(30);
-/// Devices at once.
-const MOST: usize = 5;
 const QR: Duration = Duration::from_secs(300);
 const PING: Duration = Duration::from_secs(30);
 /// How long the broker stays after somebody asked it.
@@ -302,7 +300,7 @@ impl Link {
                 p.over.notify_one();
                 false
             });
-            good = s.online.len() < MOST;
+            good = s.online.len() < app.config.devices();
             if good {
                 s.online.push(phone.clone());
             }
@@ -312,8 +310,8 @@ impl Link {
     fn leave(&self, app: &App, phone: &Phone) {
         self.set(app, |s| s.online.retain(|p| p.n != phone.n));
     }
-    fn full(&self, id: &str) -> bool {
-        self.state.lock().unwrap().online.iter().filter(|p| p.id != id).count() >= MOST
+    fn full(&self, app: &App, id: &str) -> bool {
+        self.state.lock().unwrap().online.iter().filter(|p| p.id != id).count() >= app.config.devices()
     }
 }
 
@@ -401,6 +399,13 @@ static TLS: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
 
 /// Keeps the line to the broker as long as somebody needs it, and lets go of what is old once a day.
 pub async fn keep(app: Arc<App>) {
+    let sounds = async {
+        let mut look = interval(Duration::from_secs(20));
+        loop {
+            look.tick().await;
+            app.sounds.tidy(crate::sounds::STAYS);
+        }
+    };
     let tidy = async {
         let mut day = interval(Duration::from_secs(86_400));
         loop {
@@ -408,7 +413,7 @@ pub async fn keep(app: Arc<App>) {
             old(&app);
         }
     };
-    tokio::join!(tidy, stay(app.clone()));
+    tokio::join!(tidy, sounds, stay(app.clone()));
 }
 async fn stay(app: Arc<App>) {
     let link = &app.link;
@@ -642,7 +647,7 @@ async fn shake(app: &Arc<App>, n: u32, mut from: mpsc::UnboundedReceiver<Vec<u8>
     let id = pending.as_ref().map_or_else(|| hex(device), |g| hex(&g.id));
     let send = |seal: &mut Seal, v: Value| drop(out.send(map! { "peer" => n, "data" => seal.close(&v.encode()) }));
     let read = |seal: &mut Seal, b: Vec<u8>| seal.open(b).and_then(|b| Value::decode(&b).ok());
-    if link.full(&id) {
+    if link.full(app, &id) {
         return send(&mut seal, refuse("full"));
     }
     let mut _using = None;
@@ -713,6 +718,9 @@ impl line::From for Counted<rtc::From> {
     }
 }
 impl line::To for Counted<rtc::To> {
+    async fn room(&mut self, live: bool) -> bool {
+        self.0.room(live).await
+    }
     async fn send(&mut self, bytes: Vec<u8>) -> bool {
         let n = bytes.len() as u64;
         let sent = self.0.send(bytes).await;

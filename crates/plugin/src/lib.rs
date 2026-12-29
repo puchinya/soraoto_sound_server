@@ -128,6 +128,12 @@ pub struct Begin<'a> {
     /// The folder with the places of the user, `<slot>/<name>`.
     pub home: PathBuf,
 }
+impl Begin<'_> {
+    /// Its sound comes block by block while somebody plays, not from `render`.
+    pub fn realtime(&self) -> bool {
+        self.config.get("process_mode").text() == Some("realtime")
+    }
+}
 pub struct Program {
     /// CBOR of `PluginDescriptorV1`.
     pub descriptor: Cow<'static, [u8]>,

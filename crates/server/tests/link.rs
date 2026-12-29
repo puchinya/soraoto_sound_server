@@ -1,7 +1,7 @@
 //! A device that comes through a broker of our own, over a real WebRTC line. Nothing leaves the computer.
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
-use protocol::{Kind, Message, Value, flow::Inbox, flow::Outbox, instance::RENDER, map, server::*, status};
+use protocol::{Kind, Message, Value, flow::Inbox, flow::Outbox, instance::*, map, server::*, status};
 use server::{
     Options, RunningServer,
     link::Broker as Phase,
@@ -335,6 +335,26 @@ impl Device {
         let call = self.send(function, 0, v.encode()).await;
         self.answer(call).await.map(|b| if b.is_empty() { Value::Null } else { Value::decode(&b).unwrap() })
     }
+    /// A call to an instance.
+    async fn tell(&mut self, function: u16, instance: u32, body: Vec<u8>) -> Result<Vec<u8>, (i32, String)> {
+        let call = self.send(function, instance, body).await;
+        self.answer(call).await
+    }
+    /// The next answer to an instance as it came.
+    async fn raw(&mut self, function: u16, instance: u32, body: Vec<u8>) -> Message {
+        let call = self.send(function, instance, body).await;
+        while !self.answers.iter().any(|m| m.call == call) {
+            assert!(self.step().await, "the line was closed");
+        }
+        self.answers.pop().unwrap()
+    }
+    /// An instance of the test instrument.
+    async fn create(&mut self, rate: f64, mode: &str) -> u32 {
+        let x = self.ask(CREATE, map! { "plugin" => "tone" }).await.unwrap().get("instance").int().unwrap() as u32;
+        let setup = map! { "sample_rate" => rate, "role" => "processor", "process_mode" => mode };
+        self.tell(CONTROL, x, [&2i32.to_le_bytes()[..], &setup.encode()].concat()).await.unwrap();
+        x
+    }
     async fn hello(&mut self) -> Value {
         self.ask(HELLO, map! { "version" => 1u32 }).await.unwrap()
     }
@@ -462,9 +482,136 @@ async fn a_device_pairs_sings_comes_again_and_goes() {
     c.pc.close().await.unwrap();
 }
 
+/// A block for the instrument, with a note that begins when `on` says so.
+fn block(frames: u32, channels: u32, on: Option<u64>) -> Vec<u8> {
+    let (events, bus, table, sound) = (176u32, 240, 272, 288);
+    let mut b = vec![0u8; (sound + frames * 4 * channels).next_multiple_of(16) as usize];
+    let mut put = |at: u32, bytes: &[u8]| b[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+    for (at, n) in [(4, 1 << 16), (8, frames), (24, bus), (28, 1), (bus + 4, channels), (bus + 8, table), (table, sound), (table + 4, sound + frames * 4)] {
+        put(at, &n.to_le_bytes());
+    }
+    if let Some(id) = on {
+        put(32, &events.to_le_bytes());
+        put(36, &1u32.to_le_bytes());
+        put(events, &1u16.to_le_bytes());
+        put(events + 16, &id.to_le_bytes());
+        put(events + 24, &69f64.to_le_bytes());
+        put(events + 32, &1f32.to_le_bytes());
+    }
+    [&(b.len() as u32).to_le_bytes()[..], &[0; 12], &b].concat()
+}
+fn small(bitrate: u32, body: &[u8]) -> Vec<u8> {
+    [&bitrate.to_le_bytes()[..], body].concat()
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_gets_small_sound() {
+    let s = start("small").await;
+    let mut a = come(&s, &pair(s.code().await), same).await.unwrap();
+    let v = a.ask(HELLO, map! { "version" => 1u32, "compress" => true }).await.unwrap();
+    assert!(v.get("codecs").list()[0].text() == Some("opus"));
+    a.ask(CONFIRM, Value::Null).await.unwrap();
+    assert_eq!(a.ask(ROUTE, Value::Null).await.unwrap().get("route").text(), Some("lan"));
+
+    // The same sound in both forms is made once.
+    let x = a.create(48000.0, "offline").await;
+    let note = |word: &str| map! { "start" => 0u32, "end" => 48000u32, "pitch" => 60.0, "velocity" => 1.0, "lyric" => map! { "reading" => word } };
+    let request = |word: &str| map! { "sample_rate" => 48000.0, "length" => 48000u32, "notes" => vec![note(word)] }.encode();
+    let little = a.tell(RENDER_SMALL, x, small(96_000, &request("slow"))).await.unwrap();
+    assert!(little[12] == 4 && little.windows(4).any(|w| w == b"OggS") && little.len() < 40_000, "{}", little.len());
+    let began = std::time::Instant::now();
+    let mut m = a.raw(RENDER, x, request("slow")).await;
+    assert!(m.flags & protocol::PACKED != 0 && s.own.app.sounds.bytes() == m.body.len() as u64);
+    protocol::pack::unpack(&mut m, 1 << 24).unwrap();
+    let whole = protocol::sound::unfilter(&m.body).unwrap();
+    // "slow" takes a second to make.
+    assert!(whole[12] == 3 && whole[8..12] == little[8..12] && whole.len() == 32 + 48000 * 4 && began.elapsed() < Duration::from_millis(700));
+    assert!(a.tell(RENDER_SMALL, x, small(128_000, &request("slow"))).await.unwrap().len() > little.len());
+    assert_eq!(a.tell(RENDER_SMALL, x, small(64_000, &request("slow"))).await.unwrap_err().0, status::INVALID_ARGUMENT);
+    // What is very short is smaller without Opus.
+    let tiny = map! { "sample_rate" => 48000.0, "length" => 40u32, "notes" => vec![note("la")] }.encode();
+    assert!(a.raw(RENDER_SMALL, x, small(96_000, &tiny)).await.body[12] != 4);
+
+    // Block by block, as somebody plays.
+    let y = a.create(48000.0, "realtime").await;
+    let go = async |a: &mut Device, y: u32| {
+        a.tell(ACTIVATE, y, Vec::new()).await.unwrap();
+        a.tell(START_PROCESSING, y, Vec::new()).await.unwrap();
+    };
+    let halt = async |a: &mut Device, y: u32| {
+        a.tell(STOP_PROCESSING, y, Vec::new()).await.unwrap();
+        a.tell(DEACTIVATE, y, Vec::new()).await.unwrap();
+    };
+    assert_eq!(a.tell(PROCESS_SMALL, y, small(96_000, &block(960, 2, None))).await.unwrap_err().0, status::BAD_STATE);
+    go(&mut a, y).await;
+    let calls = [a.send(PROCESS_SMALL, y, small(96_000, &[block(960, 2, None), block(960, 2, Some(5))].concat())).await, a.send(PROCESS_SMALL, y, small(96_000, &block(960, 2, None))).await];
+    let mut silent = Vec::new();
+    for call in calls {
+        let b = a.answer(call).await.unwrap();
+        let mut rest = &b[..];
+        while !rest.is_empty() {
+            let n = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+            assert!((1..1000).contains(&n));
+            silent.push(rest[0]);
+            rest = &rest[8 + n..];
+        }
+    }
+    assert_eq!(silent, [1, 0, 0]);
+    // One stream keeps its form and its bit rate. What is wrong ends it.
+    for wrong in [(PROCESS_SMALL, small(128_000, &block(960, 2, None))), (PROCESS_SMALL, small(96_000, &block(960, 1, None))), (PROCESS, block(960, 2, None))] {
+        assert_eq!(a.tell(wrong.0, y, wrong.1).await.unwrap_err().0, status::BAD_STATE);
+        assert_eq!(a.tell(PROCESS_SMALL, y, small(96_000, &block(960, 2, None))).await.unwrap_err().0, status::BAD_STATE);
+        halt(&mut a, y).await;
+        go(&mut a, y).await;
+        a.tell(PROCESS_SMALL, y, small(96_000, &block(960, 2, None))).await.unwrap();
+    }
+    halt(&mut a, y).await;
+    go(&mut a, y).await;
+    let mut m = a.raw(PROCESS, y, block(960, 2, None)).await;
+    protocol::pack::unpack(&mut m, 1 << 24).unwrap();
+    assert!(m.status == status::OK && m.body.len() == block(960, 2, None).len());
+    assert_eq!(a.tell(PROCESS_SMALL, y, small(96_000, &block(960, 2, None))).await.unwrap_err().0, status::BAD_STATE);
+    let z = a.create(44100.0, "realtime").await;
+    for (instance, body) in [(z, block(960, 2, None)), (y, block(480, 2, None)), (y, block(960, 3, None)), (y, vec![1, 2, 3]), (y, Vec::new())] {
+        assert_eq!(a.tell(PROCESS_SMALL, instance, small(96_000, &body)).await.unwrap_err().0, status::INVALID_ARGUMENT);
+    }
+
+    // Without its permission nothing of it stays, and nothing was ever on the disk.
+    s.own.app.revoke(&s.info().devices[0].id).unwrap();
+    a.ends().await;
+    assert!(s.own.app.sounds.bytes() == 0 && !s.home.join("resources/sounds").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn as_many_devices_as_the_user_wants() {
+    let s = start("many").await;
+    let mut a = come(&s, &pair(s.code().await), same).await.unwrap();
+    let (own, registration) = keys(&a.hello().await);
+    a.ask(CONFIRM, Value::Null).await.unwrap();
+    let mut b = come(&s, &registration, same).await.unwrap();
+    b.hello().await;
+    b.ask(CONFIRM, Value::Null).await.unwrap();
+    assert_eq!(come(&s, &registration, same).await.err().unwrap(), "full");
+    s.own.app.set_devices(3).unwrap();
+    let mut c = come(&s, &registration, same).await.unwrap();
+    c.hello().await;
+    c.ask(CONFIRM, Value::Null).await.unwrap();
+    // Those that are here stay, and one of them may come again.
+    s.own.app.set_devices(1).unwrap();
+    b.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    assert_eq!(come(&s, &own, same).await.err().unwrap(), "full");
+    b.pc.close().await.unwrap();
+    c.pc.close().await.unwrap();
+    until("the others are gone", || s.info().devices.iter().filter(|d| d.online).count() == 1).await;
+    let mut d = come(&s, &own, same).await.unwrap();
+    d.hello().await;
+    a.ends().await;
+    d.pc.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_else_comes_in() {
     let s = start("else").await;
+    s.own.app.set_devices(5).unwrap();
     let code = pair(s.code().await);
     // A code that was not finished can be used again.
     let mut a = come(&s, &code, same).await.unwrap();

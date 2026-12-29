@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use rtc::ice::mdns::MulticastDnsMode;
 use tokio::sync::{mpsc, watch};
@@ -15,12 +15,14 @@ use webrtc::{
     error::Result,
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent, RTCSessionDescription,
-        RTCStatsReportEntry, SettingEngineBuilder, StatsSelector,
+        SettingEngineBuilder,
     },
 };
 
 /// What waits to go out. More would hold up the small messages, and the start of a line gets slow.
 const WAITS: usize = 256 << 10;
+/// The same while somebody plays.
+const WAITS_LIVE: usize = 32 << 10;
 /// How long an answer may wait for all ways to this computer.
 const GATHER: Duration = Duration::from_secs(3);
 /// The name of the one channel.
@@ -156,13 +158,15 @@ impl Rtc {
     }
     /// The way that the line takes now.
     pub async fn route(&self) -> Option<Route> {
-        let all = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
-        let id = all.transport()?.selected_candidate_pair_id.clone();
-        let pair = all.candidate_pairs().find(|p| p.stats.id == id)?;
-        let RTCStatsReportEntry::LocalCandidate(own) = all.get(&pair.local_candidate_id)? else { return None };
-        let RTCStatsReportEntry::RemoteCandidate(other) = all.get(&pair.remote_candidate_id)? else { return None };
-        let (a, b): (IpAddr, IpAddr) = (own.address.as_ref()?.parse().ok()?, other.address.as_ref()?.parse().ok()?);
-        let relayed = other.candidate_type == RTCIceCandidateType::Relay || self.relays.lock().unwrap().contains(&SocketAddr::new(b, other.port));
+        // The statistics leave out the address of a browser that does not tell it.
+        let pair = self.pc.sctp().await?.transport().ice_transport().get_selected_candidate_pair().await.ok()??;
+        let (own, other) = (pair.local(), pair.remote());
+        // The name that a browser gives in place of its address. Only computers in one network find it (multicast DNS).
+        if other.address.ends_with(".local") {
+            return Some(Route::Lan);
+        }
+        let (a, b): (IpAddr, IpAddr) = (own.address.parse().ok()?, other.address.parse().ok()?);
+        let relayed = other.typ == RTCIceCandidateType::Relay || self.relays.lock().unwrap().contains(&SocketAddr::new(b, other.port));
         Some(if relayed { Route::Relay } else if near(a, b) { Route::Lan } else { Route::Direct })
     }
     pub async fn close(&self) {
@@ -185,6 +189,16 @@ impl line::From for From {
     }
 }
 impl line::To for To {
+    async fn room(&mut self, live: bool) -> bool {
+        while live {
+            match self.0.outstanding_bytes().await {
+                Ok(n) if n as usize > WAITS_LIVE => tokio::time::sleep(Duration::from_millis(2)).await,
+                Ok(_) => break,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
     /// Waits while there is too much on its way.
     async fn send(&mut self, bytes: Vec<u8>) -> bool {
         self.0.send(BytesMut::from(&bytes[..])).await.is_ok()

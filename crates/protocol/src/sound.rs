@@ -57,6 +57,80 @@ impl Sound {
     }
 }
 
+/// An encoded sound, which is not arranged.
+pub struct View<'a> {
+    pub channels: usize,
+    pub length: usize,
+    pub rate: f64,
+    /// Everything before the samples.
+    pub head: &'a [u8],
+    width: usize,
+    samples: &'a [u8],
+}
+impl<'a> View<'a> {
+    pub fn new(sound: &'a [u8]) -> Option<Self> {
+        let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+        let (channels, length, from) = (word(4)?, word(8)?, HEAD.checked_add(word(GAINS)?.checked_mul(4)?)?);
+        let width = match (sound[FORM], sound[FILTER]) {
+            (form @ 1..=3, 0) => form as usize + 1,
+            _ => return None,
+        };
+        let samples = sound.get(from..)?;
+        (samples.len() == channels.checked_mul(length)?.checked_mul(width)?).then(|| Self { channels, length, rate: f64::from_le_bytes(sound[16..24].try_into().unwrap()), head: &sound[..from], width, samples })
+    }
+    /// The samples of a channel, from -1 to 1.
+    pub fn channel(&self, c: usize) -> Vec<f64> {
+        let size = self.length * self.width;
+        let whole = |b: &[u8]| b.iter().rev().fold(0u32, |n, b| n << 8 | *b as u32);
+        self.samples[c * size..(c + 1) * size]
+            .chunks_exact(self.width)
+            .map(|b| match self.width {
+                2 => whole(b) as u16 as i16 as f64 / 32768.0,
+                3 => ((whole(b) << 8) as i32 >> 8) as f64 / 8388608.0,
+                _ => f32::from_bits(whole(b)) as f64,
+            })
+            .collect()
+    }
+}
+/// A head for the same sound with `bytes` of another form, whose samples are at 48 kHz.
+pub fn with(head: &[u8], length: usize, form: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut out = [head, bytes].concat();
+    out[8..12].copy_from_slice(&(length as u32).to_le_bytes());
+    out[FORM] = form;
+    out[16..24].copy_from_slice(&48000f64.to_le_bytes());
+    out
+}
+
+/// What `filter` was given.
+pub fn unfilter(sound: &[u8]) -> Option<Vec<u8>> {
+    let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let (length, from) = (word(8)?, HEAD.checked_add(word(GAINS)?.checked_mul(4)?)?);
+    let width = match (sound[FORM], sound[FILTER]) {
+        (form @ 1..=3, 1) => form as usize + 1,
+        _ => return None,
+    };
+    if length == 0 || !sound.get(from..)?.len().is_multiple_of(length * width) {
+        return None;
+    }
+    let mut out = sound.to_vec();
+    out[FILTER] = 0;
+    for (from, to) in sound[from..].chunks_exact(length * width).zip(out[from..].chunks_exact_mut(length * width)) {
+        let (mut last, mut before) = (0u32, 0u32);
+        for (i, s) in to.chunks_exact_mut(width).enumerate() {
+            let z = (0..width).fold(0u32, |n, b| n | (from[b * length + i] as u32) << (8 * b));
+            let x = if width == 4 {
+                z
+            } else {
+                let x = ((z >> 1) ^ (z & 1).wrapping_neg()).wrapping_add(last.wrapping_mul(2)).wrapping_sub(before);
+                (before, last) = (last, x);
+                x
+            };
+            s.copy_from_slice(&x.to_le_bytes()[..width]);
+        }
+    }
+    Some(out)
+}
+
 /// Arranges the samples of an encoded sound so that they become smaller when they are packed. None when it is no such sound.
 pub fn filter(sound: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
@@ -128,6 +202,7 @@ mod tests {
                 let other = filter(&plain).unwrap();
                 assert!(plain != other && other.len() == plain.len() && other[FILTER] == 1);
                 assert!(back(&other, at, 500, width) == plain[at..]);
+                assert!(unfilter(&other).unwrap() == plain);
             }
         }
         assert_eq!(filter(b"not a sound"), None);

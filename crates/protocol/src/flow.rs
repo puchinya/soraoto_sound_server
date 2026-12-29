@@ -1,6 +1,6 @@
 //! Contents in parts: those of one instance never hold up the others (spec §71.3).
 use crate::{Kind, LAST, Message, PACKED, PART, WINDOW};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// What waits to go out.
 #[derive(Default)]
@@ -12,6 +12,8 @@ pub struct Outbox {
     turns: VecDeque<u32>,
     /// Bytes that each instance may still send.
     credit: HashMap<u32, usize>,
+    /// Instances that somebody plays right now, whose messages go before those of the others.
+    live: HashSet<u32>,
 }
 /// Says to which content a part belongs, as both sides choose their own call numbers.
 fn part_of(m: &Message) -> u16 {
@@ -38,19 +40,27 @@ impl Outbox {
         self.large.remove(&instance);
         self.credit.remove(&instance);
         self.turns.retain(|i| *i != instance);
+        self.live.remove(&instance);
+    }
+    pub fn play(&mut self, instance: u32, on: bool) {
+        if on { self.live.insert(instance) } else { self.live.remove(&instance) };
+    }
+    /// Somebody plays, so little may be on its way at once.
+    pub fn is_live(&self) -> bool {
+        !self.live.is_empty()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.small.is_empty() && self.turns.is_empty()
     }
     /// The next message, or none before there is more credit.
     pub fn pop(&mut self) -> Option<Message> {
         if let Some(m) = self.small.pop_front() {
             return Some(m);
         }
-        for _ in 0..self.turns.len() {
-            let instance = self.turns.pop_front()?;
+        let ready = |i: &u32| self.credit.get(i) != Some(&0);
+        let next = self.turns.iter().position(|i| self.live.contains(i) && ready(i)).or_else(|| self.turns.iter().position(ready));
+        if let Some(instance) = next.and_then(|i| self.turns.remove(i)) {
             let credit = self.credit.entry(instance).or_insert(WINDOW);
-            if *credit == 0 {
-                self.turns.push_back(instance);
-                continue;
-            }
             let (queue, sent) = self.large.get_mut(&instance)?;
             let whole = queue.front()?;
             let n = PART.min(whole.body.len() - *sent).min(*credit);
@@ -142,6 +152,23 @@ mod tests {
         out.push(Message::event(1, 1, 1, &crate::Value::Null));
         let order: Vec<_> = (0..4).map(|_| out.pop().unwrap()).map(|m| (m.kind, m.instance)).collect();
         assert_eq!(order, [(Kind::Event, 1), (Kind::Return, 1), (Kind::Return, 2), (Kind::Part, 1)]);
+    }
+    #[test]
+    fn who_plays_goes_before_a_large_content() {
+        let mut out = Outbox::default();
+        out.push(answer(1, 1, 100_000));
+        out.push(answer(2, 1, 100));
+        out.push(answer(3, 1, 20_000));
+        out.play(3, true);
+        assert!(out.is_live());
+        let order = |out: &mut Outbox, n: usize| (0..n).map(|_| out.pop().unwrap().instance).collect::<Vec<_>>();
+        assert_eq!(order(&mut out, 4), [3, 3, 1, 2]);
+        out.push(answer(3, 2, 10));
+        assert_eq!(order(&mut out, 2), [3, 1]);
+        out.play(3, false);
+        out.push(answer(3, 3, 10));
+        assert!(!out.is_live() && !out.is_empty());
+        assert_eq!(order(&mut out, 2), [1, 3]);
     }
     #[test]
     fn contents_come_back_whole_and_wait_for_credit() {

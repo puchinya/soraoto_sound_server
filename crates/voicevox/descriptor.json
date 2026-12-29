@@ -36,7 +36,6 @@
  "deterministic_dsp": true,
  "distributable": true,
  "process_modes": [
-  "realtime",
   "offline"
  ],
  "io_modes": [

@@ -6,12 +6,15 @@ pub mod devices;
 mod door;
 mod download;
 mod line;
+mod live;
 pub mod link;
+mod opus;
 mod program;
 mod rtc;
 #[doc(hidden)]
 pub mod seal;
 mod shelf;
+pub mod sounds;
 pub mod traffic;
 mod zip;
 
@@ -24,7 +27,7 @@ use link::{Link, LinkInfo};
 use program::{DEFAULT_IDLE_TIMEOUT, DynamicProgramSpec, Program};
 use protocol::{Failure, Value, map};
 use sha2::{Digest, Sha256};
-use shelf::Sounds;
+use sounds::Sounds;
 use std::{
     io,
     path::PathBuf,
@@ -117,6 +120,21 @@ pub const LICENSE: &str = include_str!("../../../LICENSE");
 /// What the program contains from others, with their licenses. `scripts/licenses.py` writes it.
 pub const THIRD_PARTY_LICENSES: &str = include_str!("../../../THIRD_PARTY_LICENSES.txt");
 
+/// The bytes of memory of this computer.
+pub fn memory() -> u64 {
+    #[cfg(unix)]
+    // SAFETY: it only reads two numbers of the system.
+    let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as i64 * libc::sysconf(libc::_SC_PAGESIZE) as i64 };
+    #[cfg(windows)]
+    let all = {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: it is a plain struct of numbers, and its first field says how large it is.
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        s.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut s) } == 0 { 0 } else { s.ullTotalPhys as i64 }
+    };
+    all.max(0) as u64
+}
 /// The name of this computer, as people know it.
 pub fn computer() -> String {
     #[cfg(unix)]
@@ -176,6 +194,9 @@ pub struct Snapshot {
     pub keep_awake: bool,
     /// Whether the broker and the site for development are used.
     pub development: bool,
+    /// Devices at once, the sound of each in MB, and the most that it can be.
+    pub devices: usize,
+    pub sound_memory: (u64, u64),
     pub awake_error: Option<String>,
     pub vst3: bool,
     pub au: bool,
@@ -536,6 +557,7 @@ impl App {
 
     /// Takes the permission of a site or a device back.
     pub fn revoke(&self, id: &str) -> io::Result<()> {
+        self.sounds.forget(id);
         if !self.link.revoke(self, id)? {
             self.config.revoke(id)?;
         }
@@ -568,6 +590,26 @@ impl App {
     pub fn set_keep_awake(&self, on: bool) -> Result<(), String> {
         self.config.set_keep_awake(on).map_err(|e| e.to_string())?;
         self.follow_keep_awake()
+    }
+
+    /// The devices that are here stay.
+    pub fn set_devices(&self, devices: usize) -> Result<(), String> {
+        self.config.set_devices(devices).map_err(|e| e.to_string())?;
+        self.limit_sounds();
+        Ok(())
+    }
+    pub fn set_sound_memory(&self, mb: u64) -> Result<(), String> {
+        self.config.set_sound_memory(mb).map_err(|e| e.to_string())?;
+        self.limit_sounds();
+        Ok(())
+    }
+    fn limit_sounds(&self) {
+        self.sounds.limit(self.sound_bytes());
+        self.tell(News::Link);
+    }
+    /// The bytes of sound that one device may have.
+    pub fn sound_bytes(&self) -> u64 {
+        self.config.sound_memory().0 * 1_000_000
     }
 
     /// Takes effect at once.
@@ -609,6 +651,8 @@ impl App {
             sites,
             keep_awake: self.config.keep_awake(),
             development: self.config.development(),
+            devices: self.config.devices(),
+            sound_memory: self.config.sound_memory(),
             awake_error: self.awake.lock().unwrap().as_ref().err().cloned(),
             vst3: self.config.vst3(),
             au: self.config.au(),
@@ -634,7 +678,6 @@ impl RunningServer {
         // Nobody outside of this computer reaches it.
         let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("port {port}: {e}"))?;
         let port = listener.local_addr().map_or(port, |a| a.port());
-        let sounds = Sounds::open(home.join("resources/sounds")).map_err(|e| e.to_string())?;
         let (broker, site, days) = config.link();
         let devices = Devices::open(home.join("devices.json")).map_err(|e| e.to_string())?;
         let link = Link::new(devices, traffic::Traffic::open(home.join("connections.jsonl"), days).map_err(|e| e.to_string())?, broker, site);
@@ -643,7 +686,7 @@ impl RunningServer {
             port,
             home,
             config,
-            sounds,
+            sounds: Sounds::default(),
             waiting: Mutex::default(),
             news: broadcast::channel(256).0,
             downloads: Default::default(),

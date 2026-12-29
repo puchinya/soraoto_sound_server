@@ -514,6 +514,8 @@ pub struct AuInstance {
     sample_rate: f64,
     initialized: bool,
     local: bool,
+    /// It makes sound while somebody plays.
+    realtime: bool,
     params_by_id: HashMap<u32, ParamSpec>,
     overridden_params: HashSet<u32>,
     warmed_up: bool,
@@ -562,6 +564,7 @@ impl AuInstance {
             sample_rate: rate,
             initialized: false,
             local: begin.local,
+            realtime: begin.realtime(),
             params_by_id,
             overridden_params: HashSet::new(),
             warmed_up: false,
@@ -585,7 +588,7 @@ impl AuInstance {
             self.initialized = false;
         }
 
-        let offline: u32 = 1;
+        let offline = !self.realtime as u32;
         unsafe {
             let _ = AudioUnitSetProperty(
                 self.unit,
@@ -862,6 +865,10 @@ impl OfflineHost for AuInstance {
 impl Instrument for AuInstance {
     fn set_parameter(&mut self, id: u32, value: f64) {
         self.apply_normalized_parameter(id, value);
+        // Nobody edits an instance that plays right now, and reading its whole state would take too long.
+        if self.realtime {
+            return;
+        }
         // Keep synced baseline aligned so a Web Player edit isn't echoed back as a native edit.
         let hash = self.current_plist_hash();
         let mut ui = self.ui.lock().unwrap();

@@ -20,8 +20,14 @@ pub fn unpack(m: &mut Message, most: usize) -> Result<(), Failure> {
     if m.flags & PACKED == 0 {
         return Ok(());
     }
+    m.body = open(&m.body, most)?;
+    m.flags &= !PACKED;
+    Ok(())
+}
+/// The bytes of a packed content.
+pub fn open(body: &[u8], most: usize) -> Result<Vec<u8>, Failure> {
     let wrong = || Failure::new(status::INVALID_ARGUMENT, "the content is not packed well");
-    let (size, packed) = m.body.split_first_chunk().ok_or_else(wrong)?;
+    let (size, packed) = body.split_first_chunk().ok_or_else(wrong)?;
     let size = u32::from_le_bytes(*size) as usize;
     if size > most {
         return Err(Failure::new(status::INVALID_ARGUMENT, "the content is too large"));
@@ -33,9 +39,7 @@ pub fn unpack(m: &mut Message, most: usize) -> Result<(), Failure> {
         return Err(wrong());
     }
     out.truncate(size);
-    m.body = out;
-    m.flags &= !PACKED;
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]
