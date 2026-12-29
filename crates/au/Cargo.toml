@@ -1,0 +1,14 @@
+[package]
+name = "au"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "soraoto-au"
+path = "src/main.rs"
+
+[dependencies]
+plugin.workspace = true
+plugin-host-common = { path = "../plugin-host-common" }
+protocol.workspace = true

@@ -19,7 +19,7 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: python3 scripts/licenses.py --check
       - run: cargo build --release --locked
-      - run: cargo build --locked --bin tone
+      - run: cargo build --locked --bin tone --bin soraoto-au
       - run: cargo test --locked --workspace
 
       - name: Import Apple signing certificate

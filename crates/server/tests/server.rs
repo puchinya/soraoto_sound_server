@@ -641,3 +641,109 @@ async fn dynamic_catalog_toggle_lazy_details_idle_spindown_and_local_flag() {
     running.shutdown().await;
     let _ = fs::remove_dir_all(&home);
 }
+
+#[cfg(target_os = "macos")]
+fn au_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"))
+        .with_file_name(format!("soraoto-au{}", std::env::consts::EXE_SUFFIX))
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_au_dls_music_device_scans_renders_s24_states_and_cancels() {
+    let home = std::env::temp_dir().join(format!("sound-server-au-dls-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let running = server::RunningServer::start(server::Options {
+        port: Some(0),
+        home: Some(home.clone()),
+        plugins: vec![tone_path()],
+        au_host: Some(au_path()),
+        idle_timeout: Some(Duration::from_millis(200)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Connect a local WebSocket client.
+    let (_, key) = running.app.config.allow(SITE).unwrap();
+    let mut req = format!("ws://127.0.0.1:{}/v1", running.app.port).into_client_request().unwrap();
+    req.headers_mut().insert("origin", SITE.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut site = Site { ws, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, events: Vec::new(), answers: Vec::new() };
+    site.ask(HELLO, map! { "version" => 1u32, "key" => key }).await.unwrap();
+
+    // Enable AU dynamically and verify Apple DLSMusicDevice appears via `--scan`.
+    running.app.set_au(true).await.unwrap();
+    let _ = site.event(event::PLUGINS).await;
+
+    let dls_id = "au.aumu.646c7320.6170706c";
+    let listed = site.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    assert!(
+        listed.get("plugins").list().iter().any(|p| p.get("id").text() == Some(dls_id)),
+        "Apple DLSMusicDevice ({dls_id}) should be discovered by soraoto-au --scan"
+    );
+
+    // Instantiate & configure DLSMusicDevice.
+    let inst = site.ask(CREATE, map! { "plugin" => dls_id }).await.unwrap().get("instance").int().unwrap() as u32;
+    let cfg = [&2i32.to_le_bytes()[..], &map! { "sample_rate" => 48000.0, "role" => "processor" }.encode()].concat();
+    let call = site.send(CONTROL, inst, cfg).await;
+    site.answer(call).await.unwrap();
+
+    // GET_STATE -> SET_STATE roundtrip via kAudioUnitProperty_ClassInfo plist.
+    let get_song = [&36i32.to_le_bytes()[..], &map! { "target" => "song" }.encode()].concat();
+    let call = site.send(CONTROL, inst, get_song).await;
+    let state_resp = Value::decode(&site.answer(call).await.unwrap()).unwrap();
+    let song_state = state_resp.get("state").clone();
+    assert_eq!(song_state.get("format").text(), Some("au"));
+    assert!(song_state.get("state").bytes().is_some_and(|b| !b.is_empty()));
+
+    let set_song = [&37i32.to_le_bytes()[..], &map! { "target" => "song", "state" => song_state.clone() }.encode()].concat();
+    let call = site.send(CONTROL, inst, set_song).await;
+    site.answer(call).await.unwrap();
+
+    // RENDER a real C4 note and check that valid non-silent S24 audio comes back.
+    let note = map! { "start" => 0u32, "end" => 12000u32, "pitch" => 60.0, "velocity" => 0.9 };
+    let render_req = map! {
+        "sample_rate" => 48000.0,
+        "length" => 12000u32,
+        "notes" => vec![note],
+        "state" => song_state,
+    };
+    let call = site.send(RENDER, inst, render_req.encode()).await;
+    let sound_bytes = site.answer(call).await.unwrap();
+    assert!(sound_bytes.len() > 32, "rendered sound too short");
+    let channels = u32::from_le_bytes(sound_bytes[4..8].try_into().unwrap()) as usize;
+    let frames = u32::from_le_bytes(sound_bytes[8..12].try_into().unwrap()) as usize;
+    let form = sound_bytes[12];
+    assert!(channels == 1 || channels == 2);
+    assert!(frames >= 12000);
+    assert_eq!(form, 2, "expected S24 output (form=2) for DLSMusicDevice");
+    let sample_bytes = &sound_bytes[32..];
+    assert_eq!(sample_bytes.len(), channels * frames * 3);
+    let mut peak: i32 = 0;
+    for chunk in sample_bytes.chunks_exact(3) {
+        let mut v = (chunk[0] as i32) | ((chunk[1] as i32) << 8) | ((chunk[2] as i32) << 16);
+        if v & 0x80_0000 != 0 {
+            v |= !0xFF_FFFF;
+        }
+        peak = peak.max(v.abs());
+    }
+    assert!(peak > 1000, "expected audible S24 waveform from DLSMusicDevice, got peak={peak}");
+
+    // Verify CANCEL interrupts a long render cleanly.
+    let long_note = map! { "start" => 0u32, "end" => 48000u32 * 60, "pitch" => 60.0, "velocity" => 0.8 };
+    let long_req = map! {
+        "sample_rate" => 48000.0,
+        "length" => 48000u32 * 60,
+        "notes" => vec![long_note],
+    };
+    let cancel_call = site.send(RENDER, inst, long_req.encode()).await;
+    site.out.push(Message { kind: Kind::Cancel, ..Message::call(0, inst, cancel_call, Vec::new()) });
+    site.flush().await;
+    let err = site.answer(cancel_call).await.unwrap_err();
+    assert_eq!(err.0, status::CANCELLED);
+
+    site.ask(DESTROY, map! { "instance" => inst }).await.unwrap();
+    running.shutdown().await;
+    let _ = fs::remove_dir_all(&home);
+}
