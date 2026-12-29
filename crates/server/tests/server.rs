@@ -443,7 +443,8 @@ async fn in_process_server_tracks_snapshot_and_shuts_down() {
     assert_eq!(running.app.snapshot().connections, vec![SITE.to_string()]);
 
     running.shutdown().await;
-    assert!(!site.step().await);
+    // What the server sent before it ended may still come first.
+    timeout(Duration::from_secs(20), async { while site.step().await {} }).await.expect("the line stays open");
     let _ = fs::remove_dir_all(&home);
 }
 
