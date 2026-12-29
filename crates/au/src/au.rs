@@ -759,14 +759,21 @@ impl AuInstance {
         self.active_notes.clear();
     }
 
+    fn apply_plain_parameter(&mut self, id: u32, plain: f64) {
+        if !plain.is_finite() {
+            return;
+        }
+        unsafe {
+            let _ = AudioUnitSetParameter(self.unit, id, kAudioUnitScope_Global, 0, plain as f32, 0);
+        }
+    }
+
     fn apply_normalized_parameter(&mut self, id: u32, normalized: f64) {
         let native = self
             .params_by_id
             .get(&id)
             .map_or(normalized, |spec| spec.denormalize(normalized));
-        unsafe {
-            let _ = AudioUnitSetParameter(self.unit, id, kAudioUnitScope_Global, 0, native as f32, 0);
-        }
+        self.apply_plain_parameter(id, native);
     }
 }
 
@@ -784,7 +791,8 @@ impl OfflineHost for AuInstance {
     }
 
     fn set_parameter(&mut self, id: u32, value: f64) {
-        self.apply_normalized_parameter(id, value);
+        // `DO.RENDER` parameter lanes from `soraoto_dsl` (`phrasesOf`) carry native/plain values.
+        self.apply_plain_parameter(id, value);
     }
 
     fn handle_event(&mut self, event: &TimelineEvent, frame_offset: u32) {
@@ -993,15 +1001,22 @@ impl Instrument for AuInstance {
     }
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
-        let plan = RenderPlan::parse(request)?;
+        let mut plan = RenderPlan::parse(request)?;
         if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
             self.configure_audio(plan.sample_rate)?;
         }
+        let has_saved_state = plan
+            .state
+            .as_ref()
+            .is_some_and(|s| matches!(s, Value::Map(entries) if !entries.is_empty()));
         if let Some(state) = &plan.state {
             let hash = state_hash(state);
             if self.last_state_hash != Some(hash) {
                 self.set_state("song", state)?;
             }
+        }
+        if has_saved_state {
+            plan.prune_default_lanes(&self.params_by_id);
         }
         self.reset_voices();
         render_offline(self, &plan, call)

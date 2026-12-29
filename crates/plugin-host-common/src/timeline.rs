@@ -1,7 +1,11 @@
 //! Offline rendering timeline and block driver shared by AU and VST3 hosts.
-use crate::audio::{encode_sound, sanitize};
+use crate::{
+    audio::{encode_sound, sanitize},
+    descriptor::ParamSpec,
+};
 use plugin::{Answer, Call, Sound, invalid};
 use protocol::Value;
+use std::collections::HashMap;
 
 /// Samples per audio processing block during offline rendering.
 pub const BLOCK_SIZE: usize = 512;
@@ -183,6 +187,29 @@ impl RenderPlan {
 
         Ok(Self { sample_rate: rate, length: length_raw, events, state })
     }
+
+    /// Drops constant sample-0 parameter lanes that merely echo a parameter's factory default.
+    ///
+    /// `soraoto_dsl` emits a lane for every parameter in `renderer.parameters`, filling untouched
+    /// parameters with `q.p.default`. When a non-empty `song` state (from a preset or native GUI)
+    /// is loaded before rendering, pruning untouched default lanes prevents overwriting the saved
+    /// plugin state while keeping explicit Web Player edits and automation intact.
+    pub fn prune_default_lanes(&mut self, params: &HashMap<u32, ParamSpec>) {
+        let mut count_by_id: HashMap<u32, usize> = HashMap::new();
+        for ev in &self.events {
+            if let TimelineEvent::Parameter { id, .. } = *ev {
+                *count_by_id.entry(id).or_insert(0) += 1;
+            }
+        }
+        self.events.retain(|ev| match *ev {
+            TimelineEvent::Parameter { sample: 0, id, value } if count_by_id.get(&id) == Some(&1) => {
+                params
+                    .get(&id)
+                    .is_none_or(|spec| (value - spec.default_plain()).abs() > 1e-5)
+            }
+            _ => true,
+        });
+    }
 }
 
 /// Converts a semitone pitch-bend offset into a 14-bit MIDI pitch wheel value (`0..=16383`, center `8192`)
@@ -338,5 +365,45 @@ mod tests {
         assert_eq!(semitones_to_midi_pitch_bend(0.0, 2.0), 8192);
         assert_eq!(semitones_to_midi_pitch_bend(2.0, 2.0), 16383);
         assert_eq!(semitones_to_midi_pitch_bend(-2.0, 2.0), 1);
+    }
+
+    #[test]
+    fn prune_default_lanes_drops_constant_defaults_and_keeps_edits_and_automation() {
+        use crate::descriptor::ParamType;
+        let req = map! {
+            "sample_rate" => 48000.0,
+            "length" => 48000u32,
+            "notes" => Vec::<Value>::new(),
+            "parameters" => vec![
+                // Constant default (0.0 dB) -> pruned
+                map! { "id" => 1u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0), Value::from(0.0)] },
+                // Constant non-default (-6.0 dB) -> kept
+                map! { "id" => 2u32, "control_hz" => 50.0, "values" => vec![Value::from(-6.0), Value::from(-6.0)] },
+                // Automated starting at default -> kept
+                map! { "id" => 3u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0), Value::from(6.0)] },
+            ],
+        };
+        let mut plan = RenderPlan::parse(&req).unwrap();
+        let make_spec = |id: u32| ParamSpec {
+            id,
+            path: format!("p_{id}"),
+            name: format!("P{id}"),
+            unit_id: 0,
+            kind: ParamType::Float { min: -120.0, max: 40.0, default: 0.0, log: false },
+            unit: "db".into(),
+            read_only: false,
+            hidden: false,
+        };
+        let params: HashMap<u32, ParamSpec> = [1, 2, 3].into_iter().map(|id| (id, make_spec(id))).collect();
+        plan.prune_default_lanes(&params);
+        let ids: Vec<u32> = plan
+            .events
+            .iter()
+            .filter_map(|e| match *e {
+                TimelineEvent::Parameter { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![2, 3, 3]);
     }
 }
