@@ -93,7 +93,7 @@ fn relay_line(relay: Option<&RelayStatus>) -> String {
     .into()
 }
 fn usage_line(relay: Option<&RelayStatus>) -> String {
-    relay.and_then(|r| r.usage).map(|u| format!("今月の使用量(推計): {} / {}。{}に数え直します", size(u.used), size(u.cap), day(u.until))).unwrap_or_default()
+    relay.and_then(|r| r.usage).map(|u| format!("中継(TURN)の今月の使用量(推計): {} / 上限 {}。{}に数え直します", size(u.used), size(u.cap), day(u.until))).unwrap_or_default()
 }
 pub fn code_line(answer: &Result<(), String>) -> String {
     match answer.as_ref().map_err(String::as_str) {
@@ -645,7 +645,7 @@ pub struct PhoneWindow {
                     }
 
                     TextBlock {
-                        text: "中継(直接つながらないときに使います)"
+                        text: "中継(TURN。直接つながらないときに使い、上限があるのはこれだけです)"
                         font_size: 12.5
                         font_weight: FontWeight::SEMI_BOLD
                     }
@@ -739,6 +739,7 @@ pub fn show(vm: &Rc<PhoneViewModel>) {
             None::<()>
         });
         window.show();
+        system::center(&window.base);
         window
     });
     system::activate_app();
@@ -759,7 +760,7 @@ mod tests {
         assert_eq!([size(0), size(1500), size(2_000_000), size(10_000_000_000)], ["0", "1.5 KB", "2.0 MB", "10.00 GB"]);
         let noon = at(3, 28).timestamp_millis() as u64;
         let relay = RelayStatus { reason: None, usage: Some(Usage { used: 1_200_000_000, cap: 10_000_000_000, until: noon }) };
-        assert!(usage_line(Some(&relay)).starts_with("今月の使用量(推計): 1.20 GB / 10.00 GB。3月2"));
+        assert!(usage_line(Some(&relay)).starts_with("中継(TURN)の今月の使用量(推計): 1.20 GB / 上限 10.00 GB。3月2"));
         assert_eq!(relay_line(Some(&relay)), "使えます");
         let mut link = LinkInfo::default();
         assert_eq!(summary(&link), "登録した端末はありません");

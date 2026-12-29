@@ -114,6 +114,31 @@ pub fn activate_app() {
     }
 }
 
+/// Puts a window in the middle of the main screen, a little above as macOS does. It has its size only after `show`.
+/// Otherwise macOS leaves it in the lower left corner. Windows finds a place by itself.
+pub fn center(window: &impl elwindui::core::ui::WindowExt) {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct Bounds {
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayBounds(display: u32) -> Bounds;
+        }
+        let screen = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        window.set_left(((screen.x + (screen.width - window.width() as f64) / 2.0) as f32).max(0.0));
+        window.set_top(((screen.height - window.height() as f64) as f32 / 2.5).max(0.0));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
 #[cfg(target_os = "macos")]
 pub fn launch_agent_path() -> Option<PathBuf> {
     Some(std::env::home_dir()?.join("Library/LaunchAgents").join(format!("{LAUNCH_AGENT_LABEL}.plist")))
