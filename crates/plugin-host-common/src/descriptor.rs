@@ -224,6 +224,23 @@ pub fn build_full_descriptor(
         .iter()
         .map(|p| map! { "id" => p.id, "meta" => map! { "name" => p.name.as_str() } })
         .collect();
+    let format_label = match meta.format {
+        "au" => "Audio Unit (AU)",
+        "vst3" => "VST3",
+        other => other,
+    };
+    let license_text = if meta.vendor.is_empty() {
+        format!(
+            "{} is a locally installed {} plugin on this computer. Its use is governed by the license terms provided by its vendor.",
+            meta.name, format_label
+        )
+    } else {
+        format!(
+            "{} by {} is a locally installed {} plugin on this computer. Its use is governed by the license terms provided by its vendor.",
+            meta.name, meta.vendor, format_label
+        )
+    };
+    let copyright = if meta.vendor.is_empty() { meta.name.as_str() } else { meta.vendor.as_str() };
 
     map! {
         "abi_major" => 1u32,
@@ -232,6 +249,13 @@ pub fn build_full_descriptor(
         "vendor" => meta.vendor.as_str(),
         "name" => meta.name.as_str(),
         "version" => meta.version.as_str(),
+        "license" => map! {
+            "copyright" => copyright,
+            "license" => "LicenseRef-local-plugin",
+            "text" => license_text.as_str(),
+        },
+        "third_party" => Vec::<Value>::new(),
+        "archive" => true,
         "kinds" => vec![Value::from("instrument")],
         "units" => unit_values,
         "audio_buses" => vec![
@@ -450,6 +474,9 @@ mod tests {
         };
         let desc = build_descriptor(&meta, Vec::new());
         assert_eq!(desc.get("id").text(), Some("au.aumu.646c7320.6170706c"));
+        assert_eq!(desc.get("license").get("license").text(), Some("LicenseRef-local-plugin"));
+        assert!(desc.get("license").get("text").text().is_some_and(|t| !t.is_empty()));
+        assert!(matches!(desc.get("third_party"), Value::List(_)));
         assert_eq!(desc.get("file_slots").list()[0].get("id").text(), Some("states"));
         assert_eq!(desc.get("canvases").list()[0].get("id").text(), Some("status"));
 
