@@ -19,7 +19,7 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: python3 scripts/licenses.py --check
       - run: cargo build --release --locked
-      - run: cargo build --locked --bin tone --bin soraoto-au
+      - run: cargo build --locked --bin tone --bin soraoto-au --bin soraoto-vst3
       - run: cargo test --locked --workspace
 
       - name: Import Apple signing certificate
@@ -158,7 +158,7 @@ jobs:
       - name: Restore WinUI 3 / Win2D NuGet packages
         run: ./scripts/restore-winui3.ps1
       - run: cargo build --release --locked
-      - run: cargo build --locked --bin tone
+      - run: cargo build --locked --bin tone --bin soraoto-vst3
       - run: cargo test --locked --workspace
       - name: Ensure Inno Setup 6 is installed
         run: |

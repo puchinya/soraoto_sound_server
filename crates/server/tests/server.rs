@@ -780,3 +780,82 @@ async fn macos_au_dls_music_device_scans_renders_s24_states_and_cancels() {
     running.shutdown().await;
     let _ = fs::remove_dir_all(&home);
 }
+
+fn vst3_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"))
+        .with_file_name(format!("soraoto-vst3{}", std::env::consts::EXE_SUFFIX))
+}
+
+#[tokio::test]
+async fn vst3_host_scans_moduleinfo_and_persists_blacklist() {
+    let home = std::env::temp_dir().join(format!("sound-server-vst3-scan-{}", std::process::id()));
+    let vst_dir = home.join("mock-vst3");
+    let _ = fs::remove_dir_all(&home);
+
+    // Mock valid instrument bundle with moduleinfo.json (fast path).
+    let synth_dir = vst_dir.join("MockSynth.vst3/Contents/Resources");
+    fs::create_dir_all(&synth_dir).unwrap();
+    fs::write(
+        synth_dir.join("moduleinfo.json"),
+        br#"{
+            "Factory Info": { "Vendor": "Mock Audio" },
+            "Classes": [
+                {
+                    "CID": "0123456789abcdef0123456789abcdef",
+                    "Category": "Audio Module Class",
+                    "Name": "MockSynth",
+                    "Version": "1.0.0",
+                    "Sub Categories": ["Instrument", "Synth"]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    // Mock broken bundle without valid moduleinfo.json or binary (isolated probe fails -> blacklist).
+    let broken_dir = vst_dir.join("Broken.vst3/Contents");
+    fs::create_dir_all(&broken_dir).unwrap();
+    fs::write(broken_dir.join("moduleinfo.json"), b"").unwrap();
+
+    // SAFETY: No other integration test reads `SORAOTO_VST3_PATHS`.
+    unsafe { std::env::set_var("SORAOTO_VST3_PATHS", &vst_dir) };
+
+    let running = server::RunningServer::start(server::Options {
+        port: Some(0),
+        home: Some(home.clone()),
+        plugins: vec![tone_path()],
+        vst3_host: Some(vst3_path()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // VST3 defaults to OFF.
+    assert!(!running.app.snapshot().vst3);
+    assert_eq!(running.app.snapshot().plugins.len(), 1);
+
+    // Enable VST3 dynamically -> real `soraoto-vst3 --scan` discovers MockSynth and blacklists Broken.vst3.
+    running.app.set_vst3(true).await.unwrap();
+    let expected_id = "vst.0123456789abcdef0123456789abcdef";
+    let snap = running.app.snapshot();
+    assert!(snap.vst3);
+    assert!(
+        snap.plugins.iter().any(|p| p.id.as_deref() == Some(expected_id) && p.state == "ready"),
+        "expected MockSynth ({expected_id}) in snapshot: {:?}",
+        snap.plugins
+    );
+
+    let cache = server::catalog::ScanCache::open(&home.join("resources").join(server::catalog::CACHE_FILE));
+    assert!(cache.entries.contains_key(expected_id));
+    assert_eq!(cache.blacklist.len(), 1);
+    assert!(cache.blacklist[0].path.ends_with("Broken.vst3"));
+
+    // Disable VST3 -> removes dynamic VST3 plugins cleanly.
+    running.app.set_vst3(false).await.unwrap();
+    assert!(!running.app.snapshot().vst3);
+    assert_eq!(running.app.snapshot().plugins.len(), 1);
+
+    running.shutdown().await;
+    unsafe { std::env::remove_var("SORAOTO_VST3_PATHS") };
+    let _ = fs::remove_dir_all(&home);
+}
