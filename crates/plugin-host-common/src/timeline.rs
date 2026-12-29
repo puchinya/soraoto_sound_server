@@ -22,11 +22,12 @@ pub const SILENCE_THRESHOLD: f32 = 1.5848932e-5;
 /// Maximum phrase length accepted in a single render request (30 minutes).
 const MAX_PHRASE_SECONDS: f64 = 1800.0;
 
-/// Expression IDs from `soraoto_dsl` §29.6.
+/// Expression IDs from `soraoto_dsl` (`engine/compiler/plan.ts`).
 pub const EXPR_PITCH: i128 = 1;
-pub const EXPR_PRESSURE: i128 = 5;
-pub const EXPR_EXPRESSION: i128 = 6;
-pub const EXPR_MODULATION: i128 = 7;
+pub const EXPR_PRESSURE: i128 = 2;
+pub const EXPR_TIMBRE: i128 = 3;
+pub const EXPR_EXPRESSION: i128 = 4;
+pub const EXPR_PAN: i128 = 5;
 
 /// Sample-accurate event dispatched to an `OfflineHost`.
 #[derive(Clone, Debug, PartialEq)]
@@ -144,13 +145,17 @@ impl RenderPlan {
                             let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
                             events.push(TimelineEvent::ChannelPressure { sample, channel, value: v });
                         }
+                        EXPR_TIMBRE => {
+                            let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
+                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 74, value: v });
+                        }
                         EXPR_EXPRESSION => {
                             let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
                             events.push(TimelineEvent::ControlChange { sample, channel, cc: 11, value: v });
                         }
-                        EXPR_MODULATION => {
-                            let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
-                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 1, value: v });
+                        EXPR_PAN => {
+                            let v = (((val.clamp(-1.0, 1.0) + 1.0) * 0.5) * 127.0).round() as u8;
+                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 10, value: v });
                         }
                         _ => {}
                     }
@@ -210,9 +215,11 @@ impl RenderPlan {
         let mut next_overridden = HashSet::new();
         self.events.retain(|ev| match *ev {
             TimelineEvent::Parameter { sample: 0, id, value } if count_by_id.get(&id) == Some(&1) => {
-                let is_default = params
-                    .get(&id)
-                    .is_some_and(|spec| (value - spec.default_plain()).abs() <= 1e-5);
+                let is_default = params.get(&id).is_some_and(|spec| {
+                    let def = spec.default_plain();
+                    let tol = 1e-5_f64.max(def.abs() * 1e-5);
+                    (value - def).abs() <= tol
+                });
                 if is_default {
                     // Only re-apply default if this parameter was previously overridden on this instance.
                     overridden.contains(&id)
@@ -359,7 +366,7 @@ mod tests {
                     "velocity" => 0.75,
                     "curves" => vec![
                         map! { "expression" => 1u32, "points" => vec![Value::List(vec![200u32.into(), 1.0.into()])] },
-                        map! { "expression" => 6u32, "points" => vec![Value::List(vec![100u32.into(), 0.5.into()])] },
+                        map! { "expression" => 4u32, "points" => vec![Value::List(vec![100u32.into(), 0.5.into()])] },
                     ],
                 },
             ],

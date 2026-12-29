@@ -40,8 +40,8 @@ const PIECE: usize = 1 << 20;
 const ALIVE: Duration = Duration::from_secs(15);
 const DEAD: Duration = Duration::from_secs(45);
 const WAITS: Duration = Duration::from_secs(300);
-/// How the sound is kept (spec §71.5).
-const FORM: &[u8] = b"source";
+/// How the sound is kept (spec §71.5). Bumped when host rendering semantics change so stale silent renders are not reused.
+const FORM: &[u8] = b"source-v2";
 const CONFIGURE: i32 = 2;
 const SET_FILE: i32 = 41;
 const RUN_COMMAND: i32 = 42;
@@ -538,7 +538,7 @@ impl Line {
         let key = (m.function == instance::RENDER).then(|| {
             let mut h = Sha256::new();
             let version = p.text("version");
-            for part in [FORM, p.id.as_bytes(), version.as_bytes(), files.join("\n").as_bytes(), &body] {
+            for part in [FORM, VERSION.as_bytes(), p.id.as_bytes(), version.as_bytes(), files.join("\n").as_bytes(), &body] {
                 h.update((part.len() as u64).to_le_bytes());
                 h.update(part);
             }
@@ -552,9 +552,46 @@ impl Line {
         let answer = p.call(place, call, m.function, body, Box::new(self.progress(m))).await?;
         if let Some(k) = key {
             p.works();
-            self.app.sounds.put(&k, &answer);
+            // Do not persist completely silent renders (e.g. a sample library still loading on first use)
+            // so transient silence never permanently poisons the on-disk sound cache.
+            if !encoded_sound_is_silent(&answer) {
+                self.app.sounds.put(&k, &answer);
+            }
         }
         Ok(answer)
+    }
+}
+
+/// Returns `true` if an encoded `protocol::sound::Sound` payload is effectively silent (`< -96 dBFS`).
+fn encoded_sound_is_silent(bytes: &[u8]) -> bool {
+    const HEAD: usize = 32;
+    if bytes.len() < HEAD {
+        return true;
+    }
+    let form = bytes[12];
+    let filter = bytes[13];
+    if filter != 0 {
+        return false;
+    }
+    let gains = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+    let Some(start) = HEAD.checked_add(gains.saturating_mul(4)) else {
+        return true;
+    };
+    let Some(samples) = bytes.get(start..) else {
+        return true;
+    };
+    match form {
+        1 => samples.chunks_exact(2).all(|c| i16::from_le_bytes([c[0], c[1]]).abs() <= 1),
+        2 => samples.chunks_exact(3).all(|c| {
+            let raw = (c[0] as i32) | ((c[1] as i32) << 8) | ((c[2] as i32) << 16);
+            let signed = if raw & 0x80_0000 != 0 { raw | !0xff_ffff } else { raw };
+            signed.abs() <= 133
+        }),
+        3 => samples.chunks_exact(4).all(|c| {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            !v.is_finite() || v.abs() < 1.5848932e-5
+        }),
+        _ => false,
     }
 }
 
