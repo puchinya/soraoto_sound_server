@@ -20,12 +20,14 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     cargo build --release --locked --manifest-path "$ROOT_DIR/Cargo.toml" \
         -p tray --bin soraoto-sound-server-tray \
         -p voicevox --bin soraoto-voicevox \
-        -p au --bin soraoto-au
+        -p au --bin soraoto-au \
+        -p soraoto-vst3 --bin soraoto-vst3
 fi
 
 TRAY_BIN="$ROOT_DIR/target/release/soraoto-sound-server-tray"
 VOICEVOX_BIN="$ROOT_DIR/target/release/soraoto-voicevox"
 AU_BIN="$ROOT_DIR/target/release/soraoto-au"
+VST3_BIN="$ROOT_DIR/target/release/soraoto-vst3"
 
 if [[ ! -x "$TRAY_BIN" ]]; then
     echo "error: missing binary: $TRAY_BIN" >&2
@@ -39,6 +41,10 @@ if [[ ! -x "$AU_BIN" ]]; then
     echo "error: missing binary: $AU_BIN" >&2
     exit 1
 fi
+if [[ ! -x "$VST3_BIN" ]]; then
+    echo "error: missing binary: $VST3_BIN" >&2
+    exit 1
+fi
 
 echo "Assembling $APP_DIR (v$VERSION)..."
 rm -rf "$APP_DIR"
@@ -47,7 +53,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$TRAY_BIN" "$APP_DIR/Contents/MacOS/SoraotoSoundServer"
 cp "$VOICEVOX_BIN" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
 cp "$AU_BIN" "$APP_DIR/Contents/MacOS/soraoto-au"
-chmod +x "$APP_DIR/Contents/MacOS/SoraotoSoundServer" "$APP_DIR/Contents/MacOS/soraoto-voicevox" "$APP_DIR/Contents/MacOS/soraoto-au"
+cp "$VST3_BIN" "$APP_DIR/Contents/MacOS/soraoto-vst3"
+chmod +x "$APP_DIR/Contents/MacOS/SoraotoSoundServer" "$APP_DIR/Contents/MacOS/soraoto-voicevox" "$APP_DIR/Contents/MacOS/soraoto-au" "$APP_DIR/Contents/MacOS/soraoto-vst3"
 
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$APP_DIR/Contents/Resources/"
 
@@ -132,6 +139,7 @@ fi
 # Sign nested executables first, then main executable, then the bundle itself.
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/soraoto-voicevox"
 codesign "${HOST_SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/soraoto-au"
+codesign "${HOST_SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/soraoto-vst3"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/SoraotoSoundServer"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 

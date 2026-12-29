@@ -519,6 +519,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "com-scrape-types"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ce183b975b8fc736a20919c4002717255fbd867df575c792aeefa9a56a73ad0"
+
+[[package]]
 name = "compression-codecs"
 version = "0.4.50"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3398,6 +3404,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "soraoto-vst3"
+version = "0.2.0"
+dependencies = [
+ "dispatch2",
+ "libloading 0.8.9",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "plugin",
+ "plugin-host-common",
+ "protocol",
+ "serde_json",
+ "sha2",
+ "vst3",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4108,6 +4131,15 @@ dependencies = [
  "serde",
  "syn 2.0.119",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "vst3"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31e3fe7a6f028ded8c5a9984cf283319e6dc63572c9b71da1d4ee9d71d3b6bf"
+dependencies = [
+ "com-scrape-types",
 ]
 
 [[package]]

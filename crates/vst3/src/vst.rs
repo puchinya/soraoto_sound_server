@@ -1,0 +1,1235 @@
+//! VST3 instrument inspection, parameter/unit/preset extraction, state persistence, and offline rendering.
+use crate::{
+    com::{
+        ComponentHandler, EventList, HandlerEvents, HostApplication, MemoryStream,
+        ParameterChanges, host_context_ptr, parse_canonical_id, string128_to_string,
+    },
+    editor,
+    module::Vst3Module,
+    scanner::ScannedVst3,
+};
+use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event as BlockEvent, unsupported};
+use plugin_host_common::{
+    OfflineHost, RenderPlan, StateStore, TimelineEvent,
+    descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
+    render_offline,
+    state::state_hash,
+};
+use protocol::{Failure, Value, map, status};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::c_void,
+    mem::MaybeUninit,
+    path::Path,
+    ptr,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use vst3::{
+    ComPtr, ComWrapper, Interface,
+    Steinberg::{
+        FIDString, IBStream, IPluginBaseTrait, IPluginFactoryTrait, TUID,
+        Vst::{
+            AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, ControllerNumbers_,
+            Event, Event_::EventTypes_, Event__type0, IAudioProcessor, IAudioProcessorTrait,
+            IComponent, IComponentHandler, IComponentTrait, IConnectionPoint,
+            IConnectionPointTrait, IEditController, IEditControllerTrait, IEventList,
+            IMidiMapping, IMidiMappingTrait, IParameterChanges, IUnitInfo, IUnitInfoTrait,
+            MediaTypes_, NoteOffEvent, NoteOnEvent, ParameterInfo, ParameterInfo_::ParameterFlags_,
+            ProcessContext, ProcessContext_::StatesAndFlags_, ProcessData, ProcessModes_,
+            ProcessSetup, ProgramListInfo, SpeakerArr, SymbolicSampleSizes_, UnitInfo,
+            kInfiniteTail, kNoProgramListId,
+        },
+        kResultOk, tresult,
+    },
+};
+
+const MAX_FRAMES_PER_BLOCK: i32 = 4096;
+const MAX_INSPECTED_PARAMS: usize = 1024;
+static NEXT_INSTANCE_KEY: AtomicU64 = AtomicU64::new(1);
+
+impl ScannedVst3 {
+    pub fn to_plugin_meta(&self) -> PluginMeta {
+        PluginMeta {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            vendor: self.vendor.clone(),
+            version: self.version.clone(),
+            format: "vst3",
+        }
+    }
+
+    pub fn window_title(&self) -> String {
+        if self.vendor.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}: {}", self.vendor, self.name)
+        }
+    }
+}
+
+/// Extracted detailed VST3 metadata (units, typed parameters, factory presets, program change param).
+#[derive(Clone, Debug, Default)]
+pub struct Vst3Details {
+    pub units: Vec<UnitSpec>,
+    pub params: Vec<ParamSpec>,
+    pub presets: Vec<PresetSpec>,
+    pub program_change_param: Option<(u32, i32)>,
+}
+
+struct ActivePlugin {
+    info: ScannedVst3,
+    program_change_param: Option<(u32, i32)>,
+}
+
+static ACTIVE_PLUGIN: OnceLock<ActivePlugin> = OnceLock::new();
+
+pub fn set_active_plugin(info: ScannedVst3, details: &Vst3Details) {
+    let _ = ACTIVE_PLUGIN.set(ActivePlugin {
+        info,
+        program_change_param: details.program_change_param,
+    });
+}
+
+fn vst_err(what: &str, code: tresult) -> Failure {
+    Failure::new(status::INTERNAL, format!("{what} failed (tresult {code})"))
+}
+
+fn is_zero_tuid(tuid: &TUID) -> bool {
+    tuid.iter().all(|&b| b == 0)
+}
+
+struct LoadedCore {
+    controller: Option<ComPtr<IEditController>>,
+    split_controller: bool,
+    processor: ComPtr<IAudioProcessor>,
+    component: ComPtr<IComponent>,
+    _host_app: ComWrapper<HostApplication>,
+    _module: Vst3Module,
+}
+
+impl LoadedCore {
+    fn open(bundle_path: &Path, id: &str) -> Result<Self, Failure> {
+        let cid = parse_canonical_id(id)
+            .ok_or_else(|| Failure::new(status::INVALID_ARGUMENT, format!("invalid VST3 id: {id}")))?;
+        let module = Vst3Module::open(bundle_path)
+            .map_err(|e| Failure::new(status::ASSET_UNAVAILABLE, e))?;
+        let factory = module.factory();
+
+        let mut raw_comp: *mut c_void = ptr::null_mut();
+        let st = unsafe {
+            factory.createInstance(
+                cid.as_ptr() as FIDString,
+                IComponent::IID.as_ptr() as FIDString,
+                &mut raw_comp,
+            )
+        };
+        let Some(component) = (unsafe { ComPtr::<IComponent>::from_raw(raw_comp as *mut IComponent) }) else {
+            return Err(vst_err("IPluginFactory::createInstance(IComponent)", st));
+        };
+
+        let host_app = ComWrapper::new(HostApplication);
+        let ctx = host_context_ptr(&host_app);
+        let st = unsafe { component.initialize(ctx) };
+        if st != kResultOk {
+            return Err(vst_err("IComponent::initialize", st));
+        }
+
+        let Some(processor) = component.cast::<IAudioProcessor>() else {
+            unsafe { let _ = component.terminate(); }
+            return Err(Failure::new(status::INTERNAL, "VST3 component does not implement IAudioProcessor"));
+        };
+
+        // Single-component plugins implement IEditController directly on the component; split plugins
+        // provide a separate controller CID via `getControllerClassId`.
+        let mut split_controller = false;
+        let controller = if let Some(ctrl) = component.cast::<IEditController>() {
+            Some(ctrl)
+        } else {
+            let mut ctrl_cid: TUID = [0; 16];
+            if unsafe { component.getControllerClassId(&mut ctrl_cid) } == kResultOk && !is_zero_tuid(&ctrl_cid) {
+                let mut raw_ctrl: *mut c_void = ptr::null_mut();
+                let cst = unsafe {
+                    factory.createInstance(
+                        ctrl_cid.as_ptr() as FIDString,
+                        IEditController::IID.as_ptr() as FIDString,
+                        &mut raw_ctrl,
+                    )
+                };
+                if cst == kResultOk
+                    && let Some(ctrl) = (unsafe { ComPtr::<IEditController>::from_raw(raw_ctrl as *mut IEditController) })
+                {
+                    if unsafe { ctrl.initialize(ctx) } == kResultOk {
+                        split_controller = true;
+                        // Connect processor <-> controller via IConnectionPoint if supported.
+                        if let (Some(comp_cp), Some(ctrl_cp)) = (
+                            component.cast::<IConnectionPoint>(),
+                            ctrl.cast::<IConnectionPoint>(),
+                        ) {
+                            unsafe {
+                                let _ = comp_cp.connect(ctrl_cp.as_ptr());
+                                let _ = ctrl_cp.connect(comp_cp.as_ptr());
+                            }
+                        }
+                        // Sync initial processor state into the newly initialized controller.
+                        let stream = ComWrapper::new(MemoryStream::new());
+                        if let Some(sref) = stream.as_com_ref::<IBStream>()
+                            && unsafe { component.getState(sref.as_ptr()) } == kResultOk
+                        {
+                            stream.reset();
+                            unsafe { let _ = ctrl.setComponentState(sref.as_ptr()); }
+                        }
+                        Some(ctrl)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        Ok(Self {
+            controller,
+            split_controller,
+            processor,
+            component,
+            _host_app: host_app,
+            _module: module,
+        })
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(ctrl) = &self.controller {
+            unsafe { let _ = ctrl.setComponentHandler(ptr::null_mut()); }
+            if self.split_controller {
+                if let (Some(comp_cp), Some(ctrl_cp)) = (
+                    self.component.cast::<IConnectionPoint>(),
+                    ctrl.cast::<IConnectionPoint>(),
+                ) {
+                    unsafe {
+                        let _ = comp_cp.disconnect(ctrl_cp.as_ptr());
+                        let _ = ctrl_cp.disconnect(comp_cp.as_ptr());
+                    }
+                }
+                unsafe { let _ = ctrl.terminate(); }
+            }
+        }
+        unsafe { let _ = self.component.terminate(); }
+    }
+}
+
+fn map_vst3_unit(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "hz" | "khz" => "hz",
+        "db" => "db",
+        "%" | "percent" => "percent",
+        "ms" => "ms",
+        "s" | "sec" | "secs" | "seconds" => "seconds",
+        "st" | "semitone" | "semitones" => "semitones",
+        "ct" | "cent" | "cents" => "cents",
+        "deg" | "degrees" | "°" => "degrees",
+        "" => "none",
+        _ => "norm",
+    }
+}
+
+/// Instantiates a short-lived VST3 component/controller to extract units, parameters, and factory presets.
+pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
+    let Ok(mut core) = LoadedCore::open(Path::new(&info.bundle_path), &info.id) else {
+        return Vst3Details::default();
+    };
+    let details = if let Some(ctrl) = &core.controller {
+        extract_details_from_controller(ctrl)
+    } else {
+        Vst3Details::default()
+    };
+    core.shutdown();
+    details
+}
+
+fn extract_details_from_controller(ctrl: &ComPtr<IEditController>) -> Vst3Details {
+    let mut units = Vec::new();
+    let mut presets = Vec::new();
+    let mut root_program_list_id = kNoProgramListId;
+
+    if let Some(uinfo_if) = ctrl.cast::<IUnitInfo>() {
+        let ucount = unsafe { uinfo_if.getUnitCount() }.max(0);
+        for i in 0..ucount {
+            let mut u = MaybeUninit::<UnitInfo>::zeroed();
+            if unsafe { uinfo_if.getUnitInfo(i, u.as_mut_ptr()) } == kResultOk {
+                let u = unsafe { u.assume_init() };
+                if u.id == 0 {
+                    root_program_list_id = u.programListId;
+                    continue;
+                }
+                let name = string128_to_string(&u.name);
+                let name = if name.is_empty() { format!("Unit {}", u.id) } else { name };
+                let parent_id = if u.parentUnitId >= 0 { Some(u.parentUnitId as u32) } else { Some(0) };
+                if u.id > 0 {
+                    units.push(UnitSpec { id: u.id as u32, parent_id, name });
+                }
+            }
+        }
+
+        let pl_count = unsafe { uinfo_if.getProgramListCount() }.max(0);
+        let mut chosen_list: Option<(i32, i32)> = None;
+        for i in 0..pl_count {
+            let mut pl = MaybeUninit::<ProgramListInfo>::zeroed();
+            if unsafe { uinfo_if.getProgramListInfo(i, pl.as_mut_ptr()) } == kResultOk {
+                let pl = unsafe { pl.assume_init() };
+                if pl.programCount <= 0 {
+                    continue;
+                }
+                if pl.id == root_program_list_id {
+                    chosen_list = Some((pl.id, pl.programCount));
+                    break;
+                }
+                if chosen_list.is_none() {
+                    chosen_list = Some((pl.id, pl.programCount));
+                }
+            }
+        }
+
+        if let Some((list_id, prog_count)) = chosen_list {
+            for idx in 0..prog_count.min(256) {
+                let mut name_buf = [0u16; 128];
+                let name = if unsafe { uinfo_if.getProgramName(list_id, idx, &mut name_buf) } == kResultOk {
+                    let s = string128_to_string(&name_buf);
+                    if s.is_empty() { format!("Preset {}", idx + 1) } else { s }
+                } else {
+                    format!("Preset {}", idx + 1)
+                };
+                presets.push(PresetSpec { id: idx, name });
+            }
+        }
+    }
+
+    let pcount = (unsafe { ctrl.getParameterCount() }.max(0) as usize).min(MAX_INSPECTED_PARAMS);
+    let mut used_paths = HashSet::new();
+    let mut params = Vec::with_capacity(pcount);
+    let mut program_change_param = None;
+
+    for i in 0..pcount {
+        let mut raw = MaybeUninit::<ParameterInfo>::zeroed();
+        if unsafe { ctrl.getParameterInfo(i as i32, raw.as_mut_ptr()) } != kResultOk {
+            continue;
+        }
+        let info = unsafe { raw.assume_init() };
+        let flags = info.flags;
+        let is_program_change = (flags & ParameterFlags_::kIsProgramChange as i32) != 0;
+        if is_program_change && program_change_param.is_none() {
+            program_change_param = Some((info.id, info.stepCount));
+        }
+
+        let title = string128_to_string(&info.title);
+        let display_name = if title.is_empty() { format!("Parameter {}", info.id) } else { title };
+        let path = sanitize_param_path(&display_name, info.id, &mut used_paths);
+        let units_str = string128_to_string(&info.units);
+        let def_norm = if info.defaultNormalizedValue.is_finite() {
+            info.defaultNormalizedValue.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let kind = if info.stepCount == 1 {
+            ParamType::Bool { default: def_norm >= 0.5 }
+        } else if info.stepCount > 1 && info.stepCount <= 64 && (flags & ParameterFlags_::kIsList as i32) != 0 {
+            let steps = info.stepCount as usize;
+            let mut values = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let norm = s as f64 / steps as f64;
+                let mut buf = [0u16; 128];
+                if unsafe { ctrl.getParamStringByValue(info.id, norm, &mut buf) } == kResultOk {
+                    let text = string128_to_string(&buf);
+                    values.push(if text.is_empty() { s.to_string() } else { text });
+                } else {
+                    values.push(s.to_string());
+                }
+            }
+            let def_idx = (def_norm * steps as f64).round().clamp(0.0, steps as f64) as usize;
+            ParamType::Enum { default: values[def_idx].clone(), values }
+        } else if info.stepCount > 1 {
+            let max_i = info.stepCount as i64;
+            let def_i = (def_norm * info.stepCount as f64).round().clamp(0.0, info.stepCount as f64) as i64;
+            ParamType::Int { min: 0, max: max_i, default: def_i }
+        } else {
+            let p0 = unsafe { ctrl.normalizedParamToPlain(info.id, 0.0) };
+            let p1 = unsafe { ctrl.normalizedParamToPlain(info.id, 1.0) };
+            let pd = unsafe { ctrl.normalizedParamToPlain(info.id, def_norm) };
+            if p0.is_finite() && p1.is_finite() && p0 < p1 && pd.is_finite() {
+                let is_log = if p0 > 0.0 && p1 / p0 >= 50.0 {
+                    let pmid = unsafe { ctrl.normalizedParamToPlain(info.id, 0.5) };
+                    let geo = (p0 * p1).sqrt();
+                    let arith = 0.5 * (p0 + p1);
+                    pmid.is_finite() && (pmid - geo).abs() < (pmid - arith).abs()
+                } else {
+                    false
+                };
+                ParamType::Float { min: p0, max: p1, default: pd.clamp(p0, p1), log: is_log }
+            } else {
+                ParamType::Float { min: 0.0, max: 1.0, default: def_norm, log: false }
+            }
+        };
+
+        let read_only = (flags & ParameterFlags_::kIsReadOnly as i32) != 0;
+        let hidden = (flags & ParameterFlags_::kIsHidden as i32) != 0
+            || (flags & ParameterFlags_::kIsBypass as i32) != 0;
+
+        params.push(ParamSpec {
+            id: info.id,
+            path,
+            name: display_name,
+            unit_id: if info.unitId > 0 { info.unitId as u32 } else { 0 },
+            kind,
+            unit: map_vst3_unit(&units_str).to_string(),
+            read_only,
+            hidden,
+        });
+    }
+
+    Vst3Details { units, params, presets, program_change_param }
+}
+
+struct UiState {
+    editor_open: bool,
+    last_synced_hash: Option<[u8; 32]>,
+    pending_actions: Vec<Value>,
+}
+
+/// Live VST3 instrument instance for one `soraoto_sound_server` plugin instance.
+pub struct Vst3Instance {
+    instance_key: u64,
+    title: String,
+    local: bool,
+    sample_rate: f64,
+    active: bool,
+    processing: bool,
+    num_audio_outputs: usize,
+    extra_output_channels: Vec<usize>,
+    program_change_param: Option<(u32, i32)>,
+    midi_cc_cache: HashMap<(i16, i16), Option<u32>>,
+    store: Mutex<StateStore>,
+    last_state_hash: Option<[u8; 32]>,
+    sample_cursor: u64,
+    active_notes: HashMap<u64, u8>,
+    ui: Mutex<UiState>,
+    handler_events: Arc<Mutex<HandlerEvents>>,
+    input_events: ComWrapper<EventList>,
+    output_events: ComWrapper<EventList>,
+    input_params: ComWrapper<ParameterChanges>,
+    output_params: ComWrapper<ParameterChanges>,
+    _handler: ComWrapper<ComponentHandler>,
+    core: LoadedCore,
+}
+
+impl Drop for Vst3Instance {
+    fn drop(&mut self) {
+        // Close native IPlugView/NSWindow synchronously BEFORE terminating controller & component.
+        editor::close_editor_window(self.instance_key);
+        if self.processing {
+            unsafe { let _ = self.core.processor.setProcessing(0); }
+            self.processing = false;
+        }
+        if self.active {
+            unsafe { let _ = self.core.component.setActive(0); }
+            self.active = false;
+        }
+        self.core.shutdown();
+    }
+}
+
+impl Vst3Instance {
+    pub fn new(info: &ScannedVst3, program_change_param: Option<(u32, i32)>, begin: &Begin) -> Answer<Self> {
+        let core = LoadedCore::open(Path::new(&info.bundle_path), &info.id)?;
+        let handler_events = Arc::new(Mutex::new(HandlerEvents::default()));
+        let handler = ComWrapper::new(ComponentHandler::new(Arc::clone(&handler_events)));
+        if let Some(ctrl) = &core.controller
+            && let Some(href) = handler.as_com_ref::<IComponentHandler>()
+        {
+            unsafe { let _ = ctrl.setComponentHandler(href.as_ptr()); }
+        }
+
+        let rate = if begin.sample_rate.is_finite() && begin.sample_rate >= 8000.0 {
+            begin.sample_rate
+        } else {
+            48000.0
+        };
+
+        let mut inst = Self {
+            instance_key: NEXT_INSTANCE_KEY.fetch_add(1, Ordering::Relaxed),
+            title: info.window_title(),
+            local: begin.local,
+            sample_rate: rate,
+            active: false,
+            processing: false,
+            num_audio_outputs: 1,
+            extra_output_channels: Vec::new(),
+            program_change_param,
+            midi_cc_cache: HashMap::new(),
+            store: Mutex::new(StateStore::new("vst3", begin.home.clone())),
+            last_state_hash: None,
+            sample_cursor: 0,
+            active_notes: HashMap::new(),
+            ui: Mutex::new(UiState {
+                editor_open: false,
+                last_synced_hash: None,
+                pending_actions: Vec::new(),
+            }),
+            handler_events,
+            input_events: ComWrapper::new(EventList::new()),
+            output_events: ComWrapper::new(EventList::new()),
+            input_params: ComWrapper::new(ParameterChanges::new()),
+            output_params: ComWrapper::new(ParameterChanges::new()),
+            _handler: handler,
+            core,
+        };
+        inst.configure_audio(rate)?;
+        Ok(inst)
+    }
+
+    fn configure_audio(&mut self, rate: f64) -> Answer<()> {
+        if self.processing {
+            unsafe { let _ = self.core.processor.setProcessing(0); }
+            self.processing = false;
+        }
+        if self.active {
+            unsafe { let _ = self.core.component.setActive(0); }
+            self.active = false;
+        }
+
+        // Request stereo arrangement on main audio output bus.
+        let mut out_arr = [SpeakerArr::kStereo];
+        unsafe {
+            let _ = self.core.processor.setBusArrangements(
+                ptr::null_mut(),
+                0,
+                out_arr.as_mut_ptr(),
+                1,
+            );
+        }
+
+        // Activate main audio output bus (index 0) and deactivate auxiliary audio buses.
+        let out_count = unsafe {
+            self.core
+                .component
+                .getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32)
+        }
+        .max(0);
+        self.num_audio_outputs = out_count.max(1) as usize;
+        self.extra_output_channels.clear();
+        for i in 0..out_count {
+            let enable = if i == 0 { 1 } else { 0 };
+            unsafe {
+                let _ = self.core.component.activateBus(
+                    MediaTypes_::kAudio as i32,
+                    BusDirections_::kOutput as i32,
+                    i,
+                    enable,
+                );
+            }
+            if i > 0 {
+                let mut binfo = MaybeUninit::<BusInfo>::zeroed();
+                let ch = if unsafe {
+                    self.core.component.getBusInfo(
+                        MediaTypes_::kAudio as i32,
+                        BusDirections_::kOutput as i32,
+                        i,
+                        binfo.as_mut_ptr(),
+                    )
+                } == kResultOk
+                {
+                    unsafe { binfo.assume_init() }.channelCount.clamp(0, 8) as usize
+                } else {
+                    2
+                };
+                self.extra_output_channels.push(ch);
+            }
+        }
+
+        let in_audio_count = unsafe {
+            self.core
+                .component
+                .getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kInput as i32)
+        }
+        .max(0);
+        for i in 0..in_audio_count {
+            unsafe {
+                let _ = self.core.component.activateBus(
+                    MediaTypes_::kAudio as i32,
+                    BusDirections_::kInput as i32,
+                    i,
+                    0,
+                );
+            }
+        }
+
+        // Activate main event input bus (index 0) for NoteOn/NoteOff events.
+        let in_event_count = unsafe {
+            self.core
+                .component
+                .getBusCount(MediaTypes_::kEvent as i32, BusDirections_::kInput as i32)
+        }
+        .max(0);
+        for i in 0..in_event_count {
+            unsafe {
+                let _ = self.core.component.activateBus(
+                    MediaTypes_::kEvent as i32,
+                    BusDirections_::kInput as i32,
+                    i,
+                    if i == 0 { 1 } else { 0 },
+                );
+            }
+        }
+
+        let mut setup = ProcessSetup {
+            processMode: ProcessModes_::kOffline as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            maxSamplesPerBlock: MAX_FRAMES_PER_BLOCK,
+            sampleRate: rate,
+        };
+        let st = unsafe { self.core.processor.setupProcessing(&mut setup) };
+        if st != kResultOk {
+            return Err(vst_err("IAudioProcessor::setupProcessing", st));
+        }
+
+        let st = unsafe { self.core.component.setActive(1) };
+        if st != kResultOk {
+            return Err(vst_err("IComponent::setActive(true)", st));
+        }
+        self.active = true;
+
+        let st = unsafe { self.core.processor.setProcessing(1) };
+        if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
+            return Err(vst_err("IAudioProcessor::setProcessing(true)", st));
+        }
+        self.processing = true;
+        self.sample_rate = rate;
+        Ok(())
+    }
+
+    fn capture_raw_state(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+        let comp_stream = ComWrapper::new(MemoryStream::new());
+        let comp_bytes = if let Some(sref) = comp_stream.as_com_ref::<IBStream>()
+            && unsafe { self.core.component.getState(sref.as_ptr()) } == kResultOk
+        {
+            comp_stream.bytes()
+        } else {
+            Vec::new()
+        };
+
+        let ctrl_bytes = if self.core.split_controller
+            && let Some(ctrl) = &self.core.controller
+        {
+            let ctrl_stream = ComWrapper::new(MemoryStream::new());
+            if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>()
+                && unsafe { ctrl.getState(sref.as_ptr()) } == kResultOk
+            {
+                let b = ctrl_stream.bytes();
+                if b.is_empty() { None } else { Some(b) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (comp_bytes, ctrl_bytes)
+    }
+
+    fn current_state_digest(&self) -> Option<[u8; 32]> {
+        let (comp, ctrl) = self.capture_raw_state();
+        let mut hasher = Sha256::new();
+        hasher.update(&(comp.len() as u64).to_le_bytes());
+        hasher.update(&comp);
+        if let Some(c) = ctrl {
+            hasher.update(&(c.len() as u64).to_le_bytes());
+            hasher.update(&c);
+        }
+        Some(hasher.finalize().into())
+    }
+
+    fn flush_handler_edits_to_processor(&self) {
+        let pending = {
+            let mut ev = self.handler_events.lock().unwrap();
+            std::mem::take(&mut ev.pending_params)
+        };
+        for (id, value) in pending {
+            self.input_params.add_point(id, 0, value);
+        }
+    }
+
+    fn lookup_midi_cc_param(&mut self, channel: i16, cc: i16) -> Option<u32> {
+        if let Some(&cached) = self.midi_cc_cache.get(&(channel, cc)) {
+            return cached;
+        }
+        let param_id = self
+            .core
+            .controller
+            .as_ref()
+            .and_then(|ctrl| ctrl.cast::<IMidiMapping>())
+            .and_then(|map| {
+                let mut pid: u32 = 0;
+                let st = unsafe { map.getMidiControllerAssignment(0, channel, cc, &mut pid) };
+                if st == kResultOk { Some(pid) } else { None }
+            });
+        self.midi_cc_cache.insert((channel, cc), param_id);
+        param_id
+    }
+
+    fn push_note_on(&self, channel: i16, key: i16, tuning: f32, velocity: f32, note_id: i32, offset: i32) {
+        let ev = Event {
+            busIndex: 0,
+            sampleOffset: offset,
+            ppqPosition: 0.0,
+            flags: 0,
+            r#type: EventTypes_::kNoteOnEvent as u16,
+            __field0: Event__type0 {
+                noteOn: NoteOnEvent {
+                    channel,
+                    pitch: key,
+                    tuning,
+                    velocity: velocity.clamp(0.0, 1.0),
+                    length: 0,
+                    noteId: note_id,
+                },
+            },
+        };
+        self.input_events.push(ev);
+    }
+
+    fn push_note_off(&self, channel: i16, key: i16, note_id: i32, offset: i32) {
+        let ev = Event {
+            busIndex: 0,
+            sampleOffset: offset,
+            ppqPosition: 0.0,
+            flags: 0,
+            r#type: EventTypes_::kNoteOffEvent as u16,
+            __field0: Event__type0 {
+                noteOff: NoteOffEvent {
+                    channel,
+                    pitch: key,
+                    velocity: 0.0,
+                    noteId: note_id,
+                    tuning: 0.0,
+                },
+            },
+        };
+        self.input_events.push(ev);
+    }
+
+    fn reset_voices(&mut self) {
+        self.input_events.clear();
+        self.active_notes.clear();
+        if self.processing {
+            unsafe {
+                let _ = self.core.processor.setProcessing(0);
+                let _ = self.core.processor.setProcessing(1);
+            }
+        }
+    }
+}
+
+impl OfflineHost for Vst3Instance {
+    fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
+    fn latency_samples(&self) -> usize {
+        unsafe { self.core.processor.getLatencySamples() as usize }
+    }
+
+    fn tail_samples(&self) -> usize {
+        let raw = unsafe { self.core.processor.getTailSamples() };
+        if raw == kInfiniteTail {
+            // Bounded cap handled by plugin_host_common::timeline (early silence trim).
+            (self.sample_rate * 8.0) as usize
+        } else {
+            raw as usize
+        }
+    }
+
+    fn set_parameter(&mut self, id: u32, value: f64) {
+        let norm = value.clamp(0.0, 1.0);
+        self.input_params.add_point(id, 0, norm);
+        if let Some(ctrl) = &self.core.controller {
+            unsafe { let _ = ctrl.setParamNormalized(id, norm); }
+        }
+    }
+
+    fn handle_event(&mut self, event: &TimelineEvent, frame_offset: u32) {
+        let offset = frame_offset as i32;
+        match *event {
+            TimelineEvent::NoteOn { note_id, channel, key, pitch, velocity, .. } => {
+                let cents = ((pitch - key as f64) * 100.0) as f32;
+                self.push_note_on(channel as i16, key as i16, cents, velocity as f32, note_id as i32, offset);
+            }
+            TimelineEvent::NoteOff { note_id, channel, key, .. } => {
+                self.push_note_off(channel as i16, key as i16, note_id as i32, offset);
+            }
+            TimelineEvent::PitchBend { channel, semitones, .. } => {
+                if let Some(pid) = self.lookup_midi_cc_param(channel as i16, ControllerNumbers_::kPitchBend as i16) {
+                    let norm = (0.5 + semitones / 4.0).clamp(0.0, 1.0);
+                    self.input_params.add_point(pid, offset, norm);
+                }
+            }
+            TimelineEvent::ControlChange { channel, cc, value, .. } => {
+                if let Some(pid) = self.lookup_midi_cc_param(channel as i16, cc as i16) {
+                    self.input_params.add_point(pid, offset, (value as f64 / 127.0).clamp(0.0, 1.0));
+                }
+            }
+            TimelineEvent::ChannelPressure { channel, value, .. } => {
+                if let Some(pid) = self.lookup_midi_cc_param(channel as i16, ControllerNumbers_::kAfterTouch as i16) {
+                    self.input_params.add_point(pid, offset, (value as f64 / 127.0).clamp(0.0, 1.0));
+                }
+            }
+            TimelineEvent::Parameter { id, value, .. } => {
+                let norm = value.clamp(0.0, 1.0);
+                self.input_params.add_point(id, offset, norm);
+                if let Some(ctrl) = &self.core.controller {
+                    unsafe { let _ = ctrl.setParamNormalized(id, norm); }
+                }
+            }
+        }
+    }
+
+    fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+        let frames = left.len().min(right.len());
+        if frames == 0 {
+            return Ok(());
+        }
+        left[..frames].fill(0.0);
+        right[..frames].fill(0.0);
+
+        self.flush_handler_edits_to_processor();
+
+        let mut main_ptrs: [*mut f32; 2] = [left.as_mut_ptr(), right.as_mut_ptr()];
+        let mut extra_storage: Vec<Vec<Vec<f32>>> = self
+            .extra_output_channels
+            .iter()
+            .map(|&ch| (0..ch).map(|_| vec![0.0f32; frames]).collect())
+            .collect();
+        let mut extra_ptr_vecs: Vec<Vec<*mut f32>> = extra_storage
+            .iter_mut()
+            .map(|bus| bus.iter_mut().map(|c| c.as_mut_ptr()).collect())
+            .collect();
+
+        let mut output_buses: Vec<AudioBusBuffers> = Vec::with_capacity(self.num_audio_outputs);
+        output_buses.push(AudioBusBuffers {
+            numChannels: 2,
+            silenceFlags: 0,
+            __field0: AudioBusBuffers__type0 { channelBuffers32: main_ptrs.as_mut_ptr() },
+        });
+        for ptrs in &mut extra_ptr_vecs {
+            output_buses.push(AudioBusBuffers {
+                numChannels: ptrs.len() as i32,
+                silenceFlags: 0,
+                __field0: AudioBusBuffers__type0 {
+                    channelBuffers32: if ptrs.is_empty() { ptr::null_mut() } else { ptrs.as_mut_ptr() },
+                },
+            });
+        }
+
+        let mut ctx: ProcessContext = unsafe { std::mem::zeroed() };
+        ctx.state = (StatesAndFlags_::kPlaying
+            | StatesAndFlags_::kTempoValid
+            | StatesAndFlags_::kTimeSigValid
+            | StatesAndFlags_::kProjectTimeMusicValid
+            | StatesAndFlags_::kContTimeValid) as u32;
+        ctx.sampleRate = self.sample_rate;
+        ctx.projectTimeSamples = sample_time as i64;
+        ctx.continousTimeSamples = sample_time as i64;
+        ctx.tempo = 120.0;
+        ctx.timeSigNumerator = 4;
+        ctx.timeSigDenominator = 4;
+        ctx.projectTimeMusic = (sample_time as f64 / self.sample_rate) * (120.0 / 60.0);
+
+        let mut data = ProcessData {
+            processMode: ProcessModes_::kOffline as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            numSamples: frames as i32,
+            numInputs: 0,
+            numOutputs: output_buses.len() as i32,
+            inputs: ptr::null_mut(),
+            outputs: output_buses.as_mut_ptr(),
+            inputParameterChanges: self
+                .input_params
+                .as_com_ref::<IParameterChanges>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            outputParameterChanges: self
+                .output_params
+                .as_com_ref::<IParameterChanges>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            inputEvents: self
+                .input_events
+                .as_com_ref::<IEventList>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            outputEvents: self
+                .output_events
+                .as_com_ref::<IEventList>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            processContext: &mut ctx,
+        };
+
+        let st = unsafe { self.core.processor.process(&mut data) };
+        self.input_events.clear();
+        self.output_events.clear();
+        self.input_params.clear();
+        self.output_params.clear();
+
+        if st != kResultOk {
+            return Err(vst_err("IAudioProcessor::process", st));
+        }
+        Ok(())
+    }
+}
+
+impl Instrument for Vst3Instance {
+    fn set_parameter(&mut self, id: u32, value: f64) {
+        OfflineHost::set_parameter(self, id, value);
+        // Apply immediately so subsequent `getState` reflects Web Player knob edits even before render.
+        let mut l = [0.0f32; 1];
+        let mut r = [0.0f32; 1];
+        let _ = self.render_block(&mut l, &mut r, self.sample_cursor);
+
+        let hash = self.current_state_digest();
+        let mut ui = self.ui.lock().unwrap();
+        if hash.is_some() {
+            ui.last_synced_hash = hash;
+        }
+    }
+
+    fn check_state(&self, target: &str, state: &Value) -> Vec<(String, String)> {
+        self.store.lock().unwrap().check(target, state)
+    }
+
+    fn set_state(&mut self, target: &str, state: &Value) -> Answer {
+        if target != "song" {
+            return unsupported("this state target");
+        }
+        let decoded = self.store.lock().unwrap().decode(state)?;
+        if let Some((comp_bytes, ctrl_bytes)) = decoded {
+            let comp_stream = ComWrapper::new(MemoryStream::from_bytes(comp_bytes));
+            if let Some(sref) = comp_stream.as_com_ref::<IBStream>() {
+                let st = unsafe { self.core.component.setState(sref.as_ptr()) };
+                if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
+                    return Err(vst_err("IComponent::setState", st));
+                }
+                if let Some(ctrl) = &self.core.controller {
+                    comp_stream.reset();
+                    unsafe { let _ = ctrl.setComponentState(sref.as_ptr()); }
+                }
+            }
+            if self.core.split_controller
+                && let Some(ctrl) = &self.core.controller
+                && let Some(cb) = ctrl_bytes
+            {
+                let ctrl_stream = ComWrapper::new(MemoryStream::from_bytes(cb));
+                if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>() {
+                    unsafe { let _ = ctrl.setState(sref.as_ptr()); }
+                }
+            }
+            self.last_state_hash = Some(state_hash(state));
+            self.handler_events.lock().unwrap().dirty = false;
+            let digest = self.current_state_digest();
+            self.ui.lock().unwrap().last_synced_hash = digest;
+        }
+        Ok(())
+    }
+
+    fn state(&self, target: &str) -> Value {
+        if target != "song" {
+            return map! {};
+        }
+        let (comp_bytes, ctrl_bytes) = self.capture_raw_state();
+        self.store
+            .lock()
+            .unwrap()
+            .encode(&comp_bytes, ctrl_bytes.as_deref())
+    }
+
+    fn set_file(&mut self, file: SlotFile) -> Answer {
+        self.store.lock().unwrap().set_file(file)
+    }
+
+    fn files(&self) -> Vec<SlotFile> {
+        self.store.lock().unwrap().files()
+    }
+
+    fn command(&mut self, id: &str, arguments: &[Value], _call: &Call) -> Answer {
+        match id {
+            "open_editor" => {
+                if !self.local {
+                    return Err(Failure::new(
+                        status::UNSUPPORTED,
+                        "native plugin editor is only available on local connections",
+                    ));
+                }
+                let Some(ctrl) = self.core.controller.clone() else {
+                    return Err(Failure::new(
+                        status::UNSUPPORTED,
+                        "VST3 plugin does not expose an IEditController",
+                    ));
+                };
+                editor::open_editor_window(self.instance_key, ctrl, &self.title)
+                    .map_err(|e| Failure::new(status::INTERNAL, e))?;
+                let digest = self.current_state_digest();
+                let mut ui = self.ui.lock().unwrap();
+                ui.editor_open = true;
+                ui.last_synced_hash = digest;
+                Ok(())
+            }
+            "audition" => {
+                let pitch = arguments
+                    .first()
+                    .and_then(Value::int)
+                    .unwrap_or(60)
+                    .clamp(0, 127) as u32;
+                let mut ui = self.ui.lock().unwrap();
+                ui.pending_actions.push(map! { "kind" => "note_on", "pitch" => pitch, "velocity" => 0.85 });
+                Ok(())
+            }
+            "load_preset" => {
+                let preset_id = arguments
+                    .first()
+                    .and_then(Value::int)
+                    .ok_or_else(|| plugin::invalid("missing preset id"))? as i32;
+                let Some((param_id, step_count)) = self.program_change_param else {
+                    return Err(Failure::new(
+                        status::UNSUPPORTED,
+                        "VST3 plugin does not expose a program-change parameter",
+                    ));
+                };
+                let norm = if step_count > 0 {
+                    (preset_id as f64 / step_count as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Instrument::set_parameter(self, param_id, norm);
+                let mut ui = self.ui.lock().unwrap();
+                ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
+                Ok(())
+            }
+            _ => unsupported("this command"),
+        }
+    }
+
+    fn ui_events(&mut self, _events: &[Value]) -> Answer {
+        if !self.local {
+            return Ok(());
+        }
+        let open = editor::is_window_open(self.instance_key);
+        let handler_dirty = {
+            let mut ev = self.handler_events.lock().unwrap();
+            let d = ev.dirty;
+            ev.dirty = false;
+            d
+        };
+        if handler_dirty {
+            // Pump one silent sample so processor receives queued native GUI parameter edits before hashing state.
+            let mut l = [0.0f32; 1];
+            let mut r = [0.0f32; 1];
+            let _ = self.render_block(&mut l, &mut r, self.sample_cursor);
+        }
+
+        let current_hash = if open || handler_dirty {
+            self.current_state_digest()
+        } else {
+            None
+        };
+        let mut ui = self.ui.lock().unwrap();
+        ui.editor_open = open;
+        if handler_dirty {
+            ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
+            if current_hash.is_some() {
+                ui.last_synced_hash = current_hash;
+            }
+        } else if open && let Some(hash) = current_hash {
+            if ui.last_synced_hash.is_some_and(|prev| prev != hash) {
+                ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
+            }
+            ui.last_synced_hash = Some(hash);
+        }
+        Ok(())
+    }
+
+    fn ui_output(&self) -> Value {
+        let mut ui = self.ui.lock().unwrap();
+        let actions = std::mem::take(&mut ui.pending_actions);
+        let label = if !self.local {
+            "遠隔接続中: プリセット・パラメータから編集できます（ネイティブ画面はローカル専用）"
+        } else if ui.editor_open {
+            "ネイティブ画面を開いています（音色の変更を自動同期中）"
+        } else {
+            "ローカル接続: 「プラグイン画面を開く」でネイティブ画面を表示できます"
+        };
+        let next_timer_ms = if !self.local {
+            Value::Null
+        } else if ui.editor_open {
+            Value::from(250u32)
+        } else {
+            Value::from(1000u32)
+        };
+        let drawing = map! {
+            "canvas" => "status",
+            "cursor" => "default",
+            "commands" => vec![
+                Value::List(vec!["fill".into(), 0x26262bffu32.into()]),
+                Value::List(vec!["text".into(), label.into(), 8.0.into(), 18.0.into(), 12.0.into(), 400u32.into(), "left".into()]),
+            ],
+            "regions" => Vec::<Value>::new(),
+        };
+        map! {
+            "actions" => actions,
+            "drawings" => vec![drawing],
+            "next_timer_ms" => next_timer_ms,
+        }
+    }
+
+    fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
+        let plan = RenderPlan::parse(request)?;
+        if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
+            self.configure_audio(plan.sample_rate)?;
+        }
+        if let Some(state) = &plan.state {
+            let hash = state_hash(state);
+            if self.last_state_hash != Some(hash) {
+                self.set_state("song", state)?;
+            }
+        }
+        self.reset_voices();
+        render_offline(self, &plan, call)
+    }
+
+    fn event(&mut self, event: &BlockEvent) {
+        match *event {
+            BlockEvent::NoteOn { id, pitch, velocity } => {
+                let key = pitch.round().clamp(0.0, 127.0) as u8;
+                let cents = ((pitch - key as f64) * 100.0) as f32;
+                self.active_notes.insert(id, key);
+                self.push_note_on(0, key as i16, cents, velocity as f32, id as i32, 0);
+            }
+            BlockEvent::NoteOff { id } => {
+                if let Some(key) = self.active_notes.remove(&id) {
+                    self.push_note_off(0, key as i16, id as i32, 0);
+                }
+            }
+        }
+    }
+
+    fn process(&mut self, outputs: &mut [&mut [f32]]) {
+        let Some(frames) = outputs.first().map(|c| c.len()) else { return };
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        if self.render_block(&mut left, &mut right, self.sample_cursor).is_ok() {
+            self.sample_cursor = self.sample_cursor.saturating_add(frames as u64);
+            if let Some(ch0) = outputs.get_mut(0) {
+                ch0.copy_from_slice(&left);
+            }
+            if let Some(ch1) = outputs.get_mut(1) {
+                ch1.copy_from_slice(&right);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.reset_voices();
+    }
+}
+
+pub fn make_instance(begin: &Begin) -> Answer<Box<dyn Instrument>> {
+    let active = ACTIVE_PLUGIN
+        .get()
+        .ok_or_else(|| Failure::new(status::INTERNAL, "VST3 plugin not configured"))?;
+    Ok(Box::new(Vst3Instance::new(&active.info, active.program_change_param, begin)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{default_search_dirs, scan_dirs};
+    use protocol::sound::Samples;
+
+    #[test]
+    fn maps_vst3_unit_strings() {
+        assert_eq!(map_vst3_unit("Hz"), "hz");
+        assert_eq!(map_vst3_unit("dB"), "db");
+        assert_eq!(map_vst3_unit("%"), "percent");
+        assert_eq!(map_vst3_unit("ms"), "ms");
+        assert_eq!(map_vst3_unit("semitones"), "semitones");
+        assert_eq!(map_vst3_unit("cents"), "cents");
+        assert_eq!(map_vst3_unit(""), "none");
+        assert_eq!(map_vst3_unit("octaves"), "norm");
+    }
+
+    #[test]
+    fn installed_vst3_instrument_renders_and_roundtrips_state_if_present() {
+        let found = scan_dirs(&default_search_dirs(), None, false);
+        let Some(info) = found.plugins.first() else {
+            // CI runners typically have no commercial VST3 instruments installed.
+            return;
+        };
+
+        let details = inspect_details(info);
+        let ui = plugin_host_common::ui::generate_soraotoui(
+            &info.to_plugin_meta(),
+            &details.units,
+            &details.params,
+            &details.presets,
+        );
+        assert!(ui.starts_with("ui "));
+        assert!(ui.contains("use plugin"));
+        assert!(ui.contains("open_editor()"));
+        assert!(ui.contains("canvas status"));
+
+        let cfg = map! { "sample_rate" => 48000.0, "role" => "processor" };
+        let begin = Begin {
+            config: &cfg,
+            sample_rate: 48000.0,
+            editor: false,
+            local: false,
+            home: std::env::temp_dir().join(format!("soraoto_vst3_test_{}", std::process::id())),
+        };
+        let mut inst = Vst3Instance::new(info, details.program_change_param, &begin)
+            .expect("instantiate discovered VST3 instrument");
+
+        // Remote WebRTC connection must refuse native editor window.
+        let ui_out = inst.ui_output();
+        assert_eq!(ui_out.get("next_timer_ms"), &Value::Null);
+
+        // State roundtrip (inline or > 768 KiB spillover to states/).
+        let state = inst.state("song");
+        assert!(inst.check_state("song", &state).is_empty());
+        assert_eq!(state.get("format").text(), Some("vst3"));
+        inst.set_state("song", &state).expect("restore VST3 state");
+
+        // Offline render a middle-C note and confirm valid audio output.
+        let mut left = vec![0.0f32; 4096];
+        let mut right = vec![0.0f32; 4096];
+        inst.handle_event(
+            &TimelineEvent::NoteOn {
+                sample: 0,
+                note_id: 1,
+                channel: 0,
+                key: 60,
+                pitch: 60.0,
+                velocity: 0.9,
+            },
+            0,
+        );
+        for block in 0..8 {
+            let start = block * 512;
+            inst.render_block(&mut left[start..start + 512], &mut right[start..start + 512], start as u64)
+                .expect("IAudioProcessor::process");
+        }
+        let sound = plugin_host_common::encode_sound(48000.0, &left, &right);
+        assert!(matches!(sound.samples, Samples::S24(_) | Samples::F32(_)));
+        let _ = std::fs::remove_dir_all(&begin.home);
+    }
+}

@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FILE = ROOT / "THIRD_PARTY_LICENSES.txt"
-PROGRAMS = {"tray", "server", "voicevox", "au"}
+PROGRAMS = {"tray", "server", "voicevox", "au", "soraoto-vst3"}
 TARGETS = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]
 NAMES = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)([-_. ].*)?$", re.I)
 CODE = re.compile(r"\.(rs|py|c|cc|cpp|h|toml|json|js|ts|sh|html)$", re.I)
