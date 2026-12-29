@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::{fs, io, path::PathBuf, sync::Mutex};
 
 pub const PORT: u16 = 47810;
+/// Where a server in development goes instead of to the broker and the site of the settings.
+const DEVELOPMENT: (&str, &str) = ("wss://linkdev.soraoto.app", "https://dev.soraoto.app/");
 const HEAD: &str = "# The settings of soraoto_sound_server. The server writes this file again when a setting changes and when a site is allowed or removed.\n";
 
 /// A browser that the user allowed to use the server from a site. Only the hash of its key is kept.
@@ -29,13 +31,15 @@ pub struct Settings {
     /// The broker between a device elsewhere and this server, and the site that the QR code opens.
     pub broker: String,
     pub site: String,
+    /// The broker and the site for development are used instead of those two.
+    pub development: bool,
     /// How long the record of each connection of a device stays.
     pub record_days: u64,
     pub sites: Vec<Site>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: PORT, keep_awake: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), record_days: 90, sites: Vec::new() }
+        Self { port: PORT, keep_awake: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), development: false, record_days: 90, sites: Vec::new() }
     }
 }
 pub struct Config {
@@ -81,7 +85,14 @@ impl Config {
     /// The address of the broker, that of the site, and the days that records stay.
     pub fn link(&self) -> (String, String, u64) {
         let all = self.all.lock().unwrap();
-        (all.broker.clone(), all.site.clone(), all.record_days)
+        let (broker, site) = if all.development { DEVELOPMENT } else { (&*all.broker, &*all.site) };
+        (broker.into(), site.into(), all.record_days)
+    }
+    pub fn development(&self) -> bool {
+        self.all.lock().unwrap().development
+    }
+    pub fn set_development(&self, on: bool) -> io::Result<()> {
+        self.change(|s| s.development = on)
     }
     pub fn sites(&self) -> Vec<Site> {
         self.all.lock().unwrap().sites.clone()
@@ -135,6 +146,22 @@ mod tests {
         assert_eq!(reloaded.sites()[0].origin, "https://example.com");
         assert_eq!(reloaded.sites()[0].id, cfg.sites()[0].id);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn development_goes_elsewhere_and_back() {
+        let file = std::env::temp_dir().join(format!("soraoto_config_test_{}.yaml", random(8)));
+        fs::write(&file, "broker: wss://mine.example\n").unwrap();
+        let of = |c: &Config| (c.link().0, c.link().1);
+        let mine = ("wss://mine.example".to_string(), "https://soraoto.app/".to_string());
+        let config = Config::open(file.clone()).unwrap();
+        assert!(!config.development() && of(&config) == mine);
+        config.set_development(true).unwrap();
+        let again = Config::open(file.clone()).unwrap();
+        assert!(again.development() && of(&again) == ("wss://linkdev.soraoto.app".into(), "https://dev.soraoto.app/".into()));
+        again.set_development(false).unwrap();
+        assert!(of(&Config::open(file.clone()).unwrap()) == mine);
+        let _ = fs::remove_file(&file);
     }
 
     #[test]

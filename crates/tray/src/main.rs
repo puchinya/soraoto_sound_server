@@ -308,6 +308,9 @@ mod tray_view_model {
         #[observable(default = false)]
         keep_awake: bool,
 
+        #[observable(default = false)]
+        development: bool,
+
         #[observable(default = String::from("右クリックでメニュー表示"))]
         footer_message: String,
 
@@ -449,9 +452,13 @@ mod tray_view_model {
             });
             with_switch_sync_guard(|| {
                 keep_awake = snap.keep_awake;
+                development = snap.development;
             });
             if let Some(reason) = &snap.awake_error {
                 footer_message = format!("スリープを禁止できませんでした: {reason}");
+            }
+            if let Some(reason) = &snap.setting_error {
+                footer_message = format!("設定を保存できませんでした: {reason}");
             }
             phone_line = crate::phone::summary(&snap.link);
             has_error = err_flag;
@@ -665,6 +672,16 @@ mod tray_view_model {
                 "起動中はスリープしません".to_string()
             } else {
                 "スリープの禁止をやめました".to_string()
+            };
+        }
+
+        fn apply_development_switch(&self) {
+            let on = development;
+            send_command(Command::Development(on));
+            footer_message = if on {
+                "開発用のサーバーを使います".to_string()
+            } else {
+                "開発モードをやめました".to_string()
             };
         }
 
@@ -1129,7 +1146,8 @@ struct TrayPopupView {
     body: view! {
         min_width: 380.0
         max_width: 420.0
-        min_height: 400.0
+        // The popup does not count what is in a tab, so this is its height. The settings need 430 on macOS.
+        min_height: 480.0
         rows: vec![GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]
         columns: vec![GridLength::Star(1.0)]
 
@@ -1189,7 +1207,7 @@ struct TrayPopupView {
         }
 
         // Row 1: CustomTabView stretches to fill remaining height so Footer never shifts across tabs.
-        // The popup keeps the height of the tab it opened with, so a tab that is taller scrolls.
+        // Only a tab with more than usual in it scrolls, such as many sites.
         elwindui_custom_controls::CustomTabView {
             Grid::row: 1
             margin: 8.0
@@ -1497,6 +1515,31 @@ struct TrayPopupView {
                             }
                         }
 
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            VerticalLayout {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                TextBlock {
+                                    text: "開発モード"
+                                    font_size: 12.5
+                                }
+                                TextBlock {
+                                    text: "スマホとの接続に、開発用のサーバーを使う"
+                                    font_size: 11.0
+                                    opacity: 0.65
+                                    text_wrapping: TextWrapping::Wrap
+                                }
+                            }
+                            ToggleSwitch {
+                                Grid::column: 1
+                                is_on <=> vm.development
+                                vertical_alignment: VerticalAlignment::Center
+                            }
+                        }
+
                         Rectangle {
                             height: 1.0
                             fill: vm.divider_brush
@@ -1697,6 +1740,7 @@ fn main() {
             TrayViewModelProperty::server_switch_on => vm_for_switches.apply_server_switch(),
             TrayViewModelProperty::login_item_enabled => vm_for_switches.apply_login_item_switch(),
             TrayViewModelProperty::keep_awake => vm_for_switches.apply_keep_awake_switch(),
+            TrayViewModelProperty::development => vm_for_switches.apply_development_switch(),
             _ => {}
         }
     });
@@ -1806,7 +1850,9 @@ mod tests {
                 })
                 .collect(),
             keep_awake: site_count == 1,
+            development: site_count == 1,
             awake_error: None,
+            setting_error: None,
             link: Default::default(),
             records: Vec::new(),
             note: None,
@@ -1823,11 +1869,11 @@ mod tests {
         assert_eq!(Rc::as_ptr(&vm.plugins()[0]), first_ptr);
         assert_eq!(vm.plugins()[0].detail(), "稼働中");
         assert_eq!(vm.sites().len(), 1);
-        assert!(vm.keep_awake() && vm.keep_awake_label().starts_with('✓'));
+        assert!(vm.keep_awake() && vm.keep_awake_label().starts_with('✓') && vm.development());
 
         vm.apply_snapshot(make_snap("ready", 0));
         assert_eq!(vm.plugins().len(), 1);
         assert_eq!(vm.sites().len(), 0);
-        assert!(!vm.has_sites());
+        assert!(!vm.has_sites() && !vm.development());
     }
 }

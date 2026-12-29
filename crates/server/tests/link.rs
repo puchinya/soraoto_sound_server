@@ -480,3 +480,30 @@ async fn the_broker_is_there_only_when_it_is_needed() {
     s.broker.close_owner(4409);
     until("another program has the room", || s.info().broker == Phase::Replaced).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_broker_can_be_used_at_once() {
+    let s = start("elsewhere").await;
+    let (app, other) = (&s.own.app, Broker::start().await);
+    app.link.register(app, "GOOD").await.unwrap();
+    s.code().await;
+    assert!(s.info().relay.is_some_and(|r| r.usage.is_some()));
+
+    // The code was for the other site, and this broker does not know the registration.
+    app.link.go(app, format!("ws://127.0.0.1:{}", other.port), "https://dev.example/".into());
+    assert!(s.info().qr.is_none());
+    until("the first broker is left", || s.broker.room.lock().unwrap().owner.is_none()).await;
+    app.link.show_code(app);
+    until("the other broker is ready", || s.info().broker == Phase::Ready && other.room.lock().unwrap().owner.is_some()).await;
+    assert!(s.info().qr.unwrap().0.starts_with("https://dev.example/#pair=1."));
+    assert!(s.info().relay.is_some_and(|r| r.usage.is_none()));
+
+    // One that is not there does not keep the server from going back.
+    app.link.go(app, "ws://127.0.0.1:1".into(), "https://dev.example/".into());
+    app.link.show_code(app);
+    until("nobody is there", || matches!(s.info().broker, Phase::Lost(_))).await;
+    app.link.go(app, format!("ws://127.0.0.1:{}", s.broker.port), "https://soraoto.app/".into());
+    s.code().await;
+    until("the first one again", || s.info().relay.is_some_and(|r| r.usage.is_some())).await;
+    assert!(s.broker.room.lock().unwrap().owner.is_some());
+}

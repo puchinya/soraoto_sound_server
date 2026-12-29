@@ -165,6 +165,8 @@ pub struct Snapshot {
     pub sites: Vec<SiteInfo>,
     /// The setting, and why the system does not follow it.
     pub keep_awake: bool,
+    /// Whether the broker and the site for development are used.
+    pub development: bool,
     pub awake_error: Option<String>,
     pub link: LinkInfo,
 }
@@ -311,6 +313,14 @@ impl App {
         self.follow_keep_awake()
     }
 
+    /// Takes effect at once.
+    pub fn set_development(&self, on: bool) -> Result<(), String> {
+        self.config.set_development(on).map_err(|e| e.to_string())?;
+        let (broker, site, _) = self.config.link();
+        self.link.go(self, broker, site);
+        Ok(())
+    }
+
     pub fn stop_all(&self) {
         *self.awake.lock().unwrap() = Ok(None);
         self.waiting.lock().unwrap().take();
@@ -333,7 +343,7 @@ impl App {
                 sites.push(SiteInfo { origin: s.origin, added: s.added });
             }
         }
-        Snapshot { port: self.port, home: self.home.clone(), connections, waiting, plugins: self.plugins(), sites, keep_awake: self.config.keep_awake(), awake_error: self.awake.lock().unwrap().as_ref().err().cloned(), link: self.link.info() }
+        Snapshot { port: self.port, home: self.home.clone(), connections, waiting, plugins: self.plugins(), sites, keep_awake: self.config.keep_awake(), development: self.config.development(), awake_error: self.awake.lock().unwrap().as_ref().err().cloned(), link: self.link.info() }
     }
 }
 
