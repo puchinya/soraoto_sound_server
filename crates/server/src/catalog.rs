@@ -12,7 +12,7 @@ use std::{
 use tokio::{process::Command, time::timeout};
 
 pub const CACHE_FILE: &str = "plugin-scan-cache.json";
-const CACHE_SCHEMA: u32 = 1;
+const CACHE_SCHEMA: u32 = 2;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Format of a plugin hosted by the server.
@@ -212,18 +212,84 @@ impl ScanCache {
     }
 }
 
-/// Synthesizes a compact `PluginDescriptorV1` for an unstarted dynamic plugin so `LIST_PLUGINS` stays small over WebRTC.
+/// Synthesizes a compact `PluginDescriptorV1` for an unstarted dynamic plugin so `LIST_PLUGINS` stays small over WebRTC
+/// while still satisfying `soraoto_dsl` `checkLicenses` and `checkRenderer`.
 pub fn lightweight_descriptor(entry: &CachedPlugin) -> Value {
     let kind = if entry.kind.is_empty() { "instrument" } else { entry.kind.as_str() };
+    let format_label = match entry.format {
+        PluginFormat::Au => "Audio Unit (AU)",
+        PluginFormat::Vst3 => "VST3",
+        PluginFormat::Builtin => "local",
+    };
+    let license_text = if entry.vendor.is_empty() {
+        format!(
+            "{} is a locally installed {} plugin on this computer. Its use is governed by the license terms provided by its vendor.",
+            entry.name, format_label
+        )
+    } else {
+        format!(
+            "{} by {} is a locally installed {} plugin on this computer. Its use is governed by the license terms provided by its vendor.",
+            entry.name, entry.vendor, format_label
+        )
+    };
+    let copyright = if entry.vendor.is_empty() { entry.name.as_str() } else { entry.vendor.as_str() };
     map! {
+        "abi_major" => 1u32,
+        "abi_minor" => 0u32,
         "id" => entry.id.as_str(),
         "name" => entry.name.as_str(),
         "vendor" => entry.vendor.as_str(),
         "version" => entry.version.as_str(),
+        "license" => map! {
+            "copyright" => copyright,
+            "license" => "LicenseRef-local-plugin",
+            "text" => license_text.as_str(),
+        },
+        "third_party" => Vec::<Value>::new(),
         "kinds" => vec![Value::from(kind)],
-        "audio_buses" => vec![map! { "direction" => "output", "channels" => 2u32, "main" => true }],
-        "event_buses" => vec![map! { "direction" => "input", "main" => true }],
-        "renderer" => true,
+        "units" => vec![map! { "id" => 0u32, "parent_id" => Value::Null, "name" => "Root", "program_list_id" => Value::Null }],
+        "audio_buses" => vec![
+            map! {
+                "id" => 2u32,
+                "name" => "Main Out",
+                "unit_id" => 0u32,
+                "direction" => "output",
+                "role" => "main",
+                "channels" => 2u32,
+                "main" => true,
+                "default_active" => true,
+                "required" => true,
+                "supported_layouts" => vec![map! { "kind" => "speakers", "channels" => vec![Value::from("L"), Value::from("R")] }],
+            },
+            map! {
+                "id" => 3u32,
+                "name" => "Rendered",
+                "unit_id" => 0u32,
+                "direction" => "input",
+                "role" => "rendered",
+                "default_active" => true,
+                "required" => true,
+                "supported_layouts" => vec![map! { "kind" => "speakers", "channels" => vec![Value::from("L"), Value::from("R")] }],
+            },
+        ],
+        "event_buses" => vec![map! {
+            "id" => 1u32,
+            "name" => "Notes",
+            "unit_id" => 0u32,
+            "direction" => "input",
+            "main" => true,
+            "dialects" => Vec::<Value>::new(),
+        }],
+        "io_modes" => vec![Value::from("offline")],
+        "process_modes" => vec![Value::from("offline")],
+        "renderer" => map! {
+            "bus_id" => 3u32,
+            "parameters" => Vec::<Value>::new(),
+            "control_hz" => 50u32,
+            "timeout_ms" => 30000u32,
+            "repeatable" => false,
+        },
+        "factory_presets" => Vec::<Value>::new(),
         "state_targets" => vec![Value::from("song")],
         "commands" => vec![map! { "id" => "open_editor", "name" => "Open Editor", "parameters" => Vec::<Value>::new() }],
         "parameters" => Vec::<Value>::new(),
@@ -511,6 +577,10 @@ mod tests {
         assert_eq!(d.get("id").text(), Some("au.aumu.646c7320.6170706c"));
         assert_eq!(d.get("name").text(), Some("DLSMusicDevice"));
         assert_eq!(d.get("vendor").text(), Some("Apple"));
+        assert_eq!(d.get("license").get("license").text(), Some("LicenseRef-local-plugin"));
+        assert!(d.get("license").get("text").text().is_some_and(|t| !t.is_empty()));
+        assert!(matches!(d.get("third_party"), Value::List(_)));
+        assert_eq!(d.get("renderer").get("bus_id").int(), Some(3));
         assert!(d.get("parameters").list().is_empty());
         assert_eq!(d.get("commands").list()[0].get("id").text(), Some("open_editor"));
     }
