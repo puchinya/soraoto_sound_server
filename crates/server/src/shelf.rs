@@ -5,7 +5,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,35 +40,100 @@ pub fn write_whole(path: &Path, body: &[u8]) -> io::Result<()> {
 /// The files of one instrument: `<slot>/<name>` and `presets/<name>`. `index.json` has their hashes and what the user agreed to.
 pub struct Shelf {
     pub folder: PathBuf,
-    slots: Vec<Value>,
+    slots: Mutex<Vec<Value>>,
     index: Mutex<Map<String, Json>>,
+    ready: AtomicBool,
 }
 impl Shelf {
     pub fn open(folder: PathBuf, descriptor: &Value) -> io::Result<Self> {
-        let slots = descriptor.get("file_slots").list().to_vec();
-        for name in slots.iter().filter_map(|s| s.get("id").text()).chain([PRESETS, "parts-of-files"]) {
-            fs::create_dir_all(folder.join(name))?;
+        let shelf = Self {
+            folder,
+            slots: Mutex::new(descriptor.get("file_slots").list().to_vec()),
+            index: Mutex::new(Map::new()),
+            ready: AtomicBool::new(false),
+        };
+        shelf.ensure_ready()?;
+        Ok(shelf)
+    }
+    /// Opens a shelf without creating directories on disk until the plugin is actually used.
+    /// If the folder already exists (e.g. saved presets from an earlier session), loads it immediately.
+    pub fn open_lazy(folder: PathBuf, descriptor: &Value) -> io::Result<Self> {
+        if folder.exists() {
+            return Self::open(folder, descriptor);
         }
-        let index = fs::read(folder.join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let shelf = Self { folder, slots, index: Mutex::new(index) };
+        Ok(Self {
+            folder,
+            slots: Mutex::new(descriptor.get("file_slots").list().to_vec()),
+            index: Mutex::new(Map::new()),
+            ready: AtomicBool::new(false),
+        })
+    }
+    pub fn ensure_ready(&self) -> io::Result<()> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let slot_names: Vec<String> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.get("id").text().map(str::to_string))
+            .collect();
+        for name in slot_names.iter().map(String::as_str).chain([PRESETS, "parts-of-files"]) {
+            fs::create_dir_all(self.folder.join(name))?;
+        }
+        let disk_index: Map<String, Json> = fs::read(self.folder.join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        {
+            let mut idx = self.index.lock().unwrap();
+            if idx.is_empty() {
+                *idx = disk_index;
+            }
+        }
         // What a stopped server left behind.
-        for part in fs::read_dir(shelf.folder.join("parts-of-files"))?.flatten() {
+        for part in fs::read_dir(self.folder.join("parts-of-files"))?.flatten() {
             if part.path().extension().is_some_and(|e| e == "upload") {
                 fs::remove_file(part.path())?;
             }
         }
-        shelf.look()?;
-        Ok(shelf)
+        self.look()?;
+        self.ready.store(true, Ordering::Release);
+        Ok(())
     }
-    pub fn slot(&self, id: &str) -> Answer<&Value> {
-        self.slots.iter().find(|s| s.get("id").text() == Some(id)).ok_or_else(|| invalid(format!("there is no place {id}")))
+    /// Refreshes declared file slots when a dynamic plugin loads its full descriptor lazily.
+    pub fn update_slots(&self, descriptor: &Value) -> io::Result<()> {
+        let next = descriptor.get("file_slots").list().to_vec();
+        let slot_names: Vec<String> = next.iter().filter_map(|s| s.get("id").text().map(str::to_string)).collect();
+        *self.slots.lock().unwrap() = next;
+        if self.ready.load(Ordering::Acquire) {
+            for name in slot_names {
+                fs::create_dir_all(self.folder.join(name))?;
+            }
+            self.look()?;
+        }
+        Ok(())
+    }
+    pub fn slot(&self, id: &str) -> Answer<Value> {
+        self.slots
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.get("id").text() == Some(id))
+            .cloned()
+            .ok_or_else(|| invalid(format!("there is no place {id}")))
     }
     /// A download that the instrument offers.
-    pub fn offer(&self, slot: &str, name: &str) -> Answer<&Value> {
-        self.slot(slot)?.get("downloads").list().iter().find(|d| d.get("name").text() == Some(name)).ok_or_else(|| invalid(format!("{name} is not offered")))
+    pub fn offer(&self, slot: &str, name: &str) -> Answer<Value> {
+        self.slot(slot)?
+            .get("downloads")
+            .list()
+            .iter()
+            .find(|d| d.get("name").text() == Some(name))
+            .cloned()
+            .ok_or_else(|| invalid(format!("{name} is not offered")))
     }
     /// Where an unfinished file is.
     pub fn part(&self, name: &str) -> PathBuf {
+        let _ = self.ensure_ready();
         self.folder.join("parts-of-files").join(name)
     }
 
@@ -108,17 +176,28 @@ impl Shelf {
         }
         Ok(())
     }
+    fn existing_path(&self) -> &Path {
+        let mut p = self.folder.as_path();
+        while !p.exists() {
+            match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => p = parent,
+                _ => break,
+            }
+        }
+        p
+    }
     pub fn free(&self) -> u64 {
+        let path = self.existing_path();
         #[cfg(unix)]
         {
-            rustix::fs::statvfs(&self.folder).map_or(u64::MAX, |s| s.f_bavail * s.f_frsize)
+            rustix::fs::statvfs(path).map_or(u64::MAX, |s| s.f_bavail * s.f_frsize)
         }
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-            let wide: Vec<u16> = self.folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             let mut free_bytes_available: u64 = 0;
             // SAFETY: `wide` is null-terminated UTF-16 and `free_bytes_available` is a valid out-pointer.
             let ok = unsafe {
@@ -133,15 +212,23 @@ impl Shelf {
         }
         #[cfg(not(any(unix, windows)))]
         {
+            let _ = path;
             u64::MAX
         }
     }
 
     /// Makes the index right again: files may come and go while the server is not there.
     fn look(&self) -> io::Result<()> {
+        let slot_names: Vec<String> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.get("id").text().map(str::to_string))
+            .collect();
         let mut index = self.index.lock().unwrap();
         let mut there = Vec::new();
-        for folder in self.slots.iter().filter_map(|s| s.get("id").text()).chain([PRESETS]) {
+        for folder in slot_names.iter().map(String::as_str).chain([PRESETS]) {
             for f in fs::read_dir(self.folder.join(folder))?.flatten() {
                 let (Ok(name), Ok(meta)) = (f.file_name().into_string(), f.metadata()) else { continue };
                 if !meta.is_file() || name.starts_with('.') || name.ends_with(".new") {
@@ -162,6 +249,7 @@ impl Shelf {
     }
     /// Takes a finished file from `from`. `consent` is what the user agreed to.
     pub fn put(&self, path: &str, from: &Path, sha256: String, consent: Option<Json>) -> Answer {
+        self.ensure_ready()?;
         let size = fs::metadata(from)?.len();
         self.may(path, size)?;
         let mut index = self.index.lock().unwrap();

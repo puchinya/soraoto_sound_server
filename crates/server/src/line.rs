@@ -42,6 +42,7 @@ const DEAD: Duration = Duration::from_secs(45);
 const WAITS: Duration = Duration::from_secs(300);
 /// How the sound is kept (spec §71.5).
 const FORM: &[u8] = b"source";
+const CONFIGURE: i32 = 2;
 const SET_FILE: i32 = 41;
 const RUN_COMMAND: i32 = 42;
 
@@ -375,7 +376,7 @@ impl Line {
             PING => Ok(Vec::new()),
             LIST_PLUGINS => done(self.app.list()),
             RESCAN => {
-                self.app.scan().await;
+                self.app.rescan().await;
                 done(self.app.list())
             }
             MEASURE => {
@@ -384,13 +385,16 @@ impl Line {
                 getrandom::fill(&mut noise).map_err(|e| Failure::new(status::BAD_STATE, e.to_string()))?;
                 Ok(noise)
             }
-            GET_ARCHIVE => Ok(program()?.archive.clone()),
+            GET_ARCHIVE => program()?.get_archive().await,
             RESTART => {
                 program()?.restart();
                 Ok(Vec::new())
             }
             CREATE => {
                 let p = program()?;
+                if !p.is_detailed() {
+                    let _ = p.refresh_details().await;
+                }
                 let place = p.create().await?;
                 self.begin(p, place);
                 done(map! { "instance" => place.instance })
@@ -445,8 +449,9 @@ impl Line {
                 let (q, job, say) = (p.clone(), job.clone(), self.progress(m));
                 let title = name.clone();
                 let told = Mutex::new(Instant::now() - ALIVE);
+                let archive = p.get_archive().await?;
                 work(move || {
-                    let read = |file: &str| crate::zip::read(&q.archive, file).and_then(|b| String::from_utf8(b).ok());
+                    let read = |file: &str| crate::zip::read(&archive, file).and_then(|b| String::from_utf8(b).ok());
                     download::get(&q.shelf, &slot, &name, read, &job.stop, |share| {
                         let mut last = told.lock().unwrap();
                         if last.elapsed() > Duration::from_millis(100) || share >= 1.0 {
@@ -510,7 +515,15 @@ impl Line {
         let mut body = m.body.clone();
         if m.function == instance::CONTROL {
             let op = i32::from_le_bytes(body.get(..4).ok_or_else(|| invalid("no opcode"))?.try_into().unwrap());
-            if matches!(op, SET_FILE | RUN_COMMAND) {
+            if op == CONFIGURE {
+                let mut v = Value::decode(&body[4..]).map_err(|_| invalid("no CBOR"))?;
+                if let Value::Map(entries) = &mut v {
+                    entries.retain(|(k, _)| k != "local");
+                    entries.push(("local".into(), Value::Bool(self.peer.phone.is_none())));
+                }
+                body.truncate(4);
+                body.extend(v.encode());
+            } else if matches!(op, SET_FILE | RUN_COMMAND) {
                 let v = Value::decode(&body[4..]).map_err(|_| invalid("no CBOR"))?;
                 let paths = program::with_paths(&v, &p.shelf)?;
                 if op == SET_FILE {
@@ -524,7 +537,8 @@ impl Line {
         }
         let key = (m.function == instance::RENDER).then(|| {
             let mut h = Sha256::new();
-            for part in [FORM, p.id.as_bytes(), p.text("version").as_bytes(), files.join("\n").as_bytes(), &body] {
+            let version = p.text("version");
+            for part in [FORM, p.id.as_bytes(), version.as_bytes(), files.join("\n").as_bytes(), &body] {
                 h.update((part.len() as u64).to_le_bytes());
                 h.update(part);
             }

@@ -26,6 +26,8 @@ pub struct UiSnapshot {
     pub awake_error: Option<String>,
     /// Why a setting could not be kept.
     pub setting_error: Option<String>,
+    pub vst3: bool,
+    pub au: bool,
     pub link: LinkInfo,
     pub records: Vec<Record>,
     /// The answer to what the user asked of the broker.
@@ -46,9 +48,11 @@ impl UiSnapshot {
             plugins: Vec::new(),
             sites: Vec::new(),
             keep_awake: config.as_ref().is_some_and(|c| c.keep_awake()),
-            development: config.is_some_and(|c| c.development()),
+            development: config.as_ref().is_some_and(|c| c.development()),
             awake_error: None,
             setting_error: None,
+            vst3: config.as_ref().is_some_and(|c| c.vst3()),
+            au: config.as_ref().is_some_and(|c| c.au()),
             link: LinkInfo::default(),
             records: Vec::new(),
             note: None,
@@ -73,6 +77,8 @@ impl UiSnapshot {
             development: snap.development,
             awake_error: snap.awake_error,
             setting_error: None,
+            vst3: snap.vst3,
+            au: snap.au,
             link: snap.link,
             records: app.link.traffic.list(),
             note: None,
@@ -87,6 +93,8 @@ pub enum Command {
     ChangePort(u16),
     KeepAwake(bool),
     Development(bool),
+    SetVst3(bool),
+    SetAu(bool),
     Rescan,
     RestartPlugin(String),
     RevokeSite(String),
@@ -263,9 +271,51 @@ pub fn spawn_supervisor(
                     snap.setting_error = saved.err();
                     send(snap);
                 }
+                Command::SetVst3(on) => match &running {
+                    Some(server) => {
+                        let (app, updates) = (server.app.clone(), updates.clone());
+                        elwindui::core::task::spawn_background(async move {
+                            let res = app.set_vst3(on).await;
+                            let mut snap = UiSnapshot::from_app(&app);
+                            snap.setting_error = res.err();
+                            let _ = updates.send(snap);
+                        });
+                    }
+                    None => {
+                        let saved = options.resolve_home().and_then(|home| {
+                            server::config::Config::open(home.join("config.yaml"))
+                                .and_then(|c| c.set_vst3(on))
+                                .map_err(|e| e.to_string())
+                        });
+                        let mut snap = UiSnapshot::inactive(ServerPhase::Stopped, &options);
+                        snap.setting_error = saved.err();
+                        send(snap);
+                    }
+                },
+                Command::SetAu(on) => match &running {
+                    Some(server) => {
+                        let (app, updates) = (server.app.clone(), updates.clone());
+                        elwindui::core::task::spawn_background(async move {
+                            let res = app.set_au(on).await;
+                            let mut snap = UiSnapshot::from_app(&app);
+                            snap.setting_error = res.err();
+                            let _ = updates.send(snap);
+                        });
+                    }
+                    None => {
+                        let saved = options.resolve_home().and_then(|home| {
+                            server::config::Config::open(home.join("config.yaml"))
+                                .and_then(|c| c.set_au(on))
+                                .map_err(|e| e.to_string())
+                        });
+                        let mut snap = UiSnapshot::inactive(ServerPhase::Stopped, &options);
+                        snap.setting_error = saved.err();
+                        send(snap);
+                    }
+                },
                 Command::Rescan => {
                     if let Some(server) = &running {
-                        server.app.scan().await;
+                        server.app.rescan().await;
                         send(UiSnapshot::from_running(server));
                     }
                 }
