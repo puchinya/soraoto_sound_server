@@ -52,6 +52,7 @@ pub mod server {
     pub const RESTART_ICE: u16 = 19;
     pub const MEASURE: u16 = 20;
     pub const RELAY_STATUS: u16 = 21;
+    pub const ROUTE: u16 = 22;
 }
 /// Functions of an instance: those of spec §23.1.2 and the request of a renderer (spec §31.16).
 pub mod instance {
@@ -65,6 +66,9 @@ pub mod instance {
     pub const LATENCY_SAMPLES: u16 = 39;
     pub const TAIL_SAMPLES: u16 = 40;
     pub const RENDER: u16 = 41;
+    /// The two with sound that is not exact, which begin with the bits per second.
+    pub const RENDER_SMALL: u16 = 42;
+    pub const PROCESS_SMALL: u16 = 43;
 }
 pub mod event {
     /// How far a call is, with its number.

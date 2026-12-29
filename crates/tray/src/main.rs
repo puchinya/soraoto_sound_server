@@ -323,6 +323,19 @@ fn parse_port_input(raw: &str) -> Result<u16, &'static str> {
     }
 }
 
+fn parse_sound_memory(raw: &str, most: u64) -> Result<u64, String> {
+    let least = server::config::LEAST_MEMORY;
+    raw.trim().parse().ok().filter(|mb| (least..=most).contains(mb)).ok_or_else(|| format!("音のメモリは {least}〜{most} MB で入力してください"))
+}
+
+fn devices_line(devices: usize) -> String {
+    format!("{devices}台")
+}
+
+fn sound_memory_line(most: u64) -> String {
+    format!("できた音を、端末ごとにこの量まで圧縮して持つ（{}〜{most} MB）。ディスクには書かない", server::config::LEAST_MEMORY)
+}
+
 fn format_connections(connections: &[String]) -> String {
     if connections.is_empty() {
         return "接続中のサイト: なし".to_string();
@@ -392,7 +405,7 @@ mod tray_view_model {
         SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, count_plugins,
         current_home, current_options, filter_and_sort_plugins, format_connections,
         format_filter_button, format_home_display, format_plugin_row_detail, format_plugin_summary,
-        format_plugin_title, icon, parse_port_input, plugin_dot_brush, request_quit, send_command,
+        devices_line, format_plugin_title, icon, parse_port_input, parse_sound_memory, sound_memory_line, plugin_dot_brush, request_quit, send_command,
         show_licenses, show_phones, status_dot_brush, system, update_runtime_home,
         with_switch_sync_guard,
     };
@@ -515,6 +528,22 @@ mod tray_view_model {
         #[observable(default = 0u16)]
         synced_port: u16,
 
+        #[observable(default = 2usize)]
+        devices: usize,
+
+        // What the user types, and what the server has: MB for each device, and the most of it.
+        #[observable(default = String::from("500"))]
+        sound_memory_input: String,
+
+        #[observable(default = (500u64, 500u64))]
+        sound_memory: (u64, u64),
+
+        #[computed(expr = devices_line(devices))]
+        devices_text: String,
+
+        #[computed(expr = sound_memory_line(sound_memory.1))]
+        sound_memory_hint: String,
+
         #[observable(default = String::from("~/.soraoto_sound_server"))]
         home_display: String,
 
@@ -594,6 +623,11 @@ mod tray_view_model {
             {
                 synced_port = port;
                 port_input = port.to_string();
+            }
+            devices = snap.devices;
+            if snap.sound_memory != sound_memory {
+                sound_memory = snap.sound_memory;
+                sound_memory_input = snap.sound_memory.0.to_string();
             }
 
             let (visual, running, badge, status, endpoint, err_flag, err_msg, tooltip) = match &snap.phase {
@@ -937,6 +971,34 @@ mod tray_view_model {
             } else {
                 format!("ポートを {} に変更しました", port)
             };
+        }
+
+        fn fewer_devices(&self) {
+            self.change_devices(devices.saturating_sub(1));
+        }
+
+        fn more_devices(&self) {
+            self.change_devices(devices + 1);
+        }
+
+        fn change_devices(&self, to: usize) {
+            if !(1..=server::config::MOST_DEVICES).contains(&to) {
+                return;
+            }
+            devices = to;
+            send_command(Command::Devices(to));
+            footer_message = format!("同時につなげる端末を {to}台 にしました");
+        }
+
+        fn apply_sound_memory(&self) {
+            match parse_sound_memory(&sound_memory_input, sound_memory.1) {
+                Ok(mb) => {
+                    sound_memory_input = mb.to_string();
+                    send_command(Command::SoundMemory(mb));
+                    footer_message = format!("音のメモリを {mb} MB にしました");
+                }
+                Err(msg) => footer_message = msg,
+            }
         }
 
         fn apply_login_item_switch(&self) {
@@ -1952,6 +2014,80 @@ struct TrayPopupView {
                         }
 
                         TextBlock {
+                            text: "端末と音のメモリ"
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Fixed(40.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "同時につなげる端末"
+                                font_size: 12.5
+                            }
+                            Button {
+                                Grid::column: 1
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "−"
+                                on_click: vm.fewer_devices
+                            }
+                            TextBlock {
+                                Grid::column: 2
+                                vertical_alignment: VerticalAlignment::Center
+                                horizontal_alignment: HorizontalAlignment::Center
+                                text: vm.devices_text
+                                font_size: 12.5
+                            }
+                            Button {
+                                Grid::column: 3
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "+"
+                                on_click: vm.more_devices
+                            }
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Fixed(88.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "1台が使う音のメモリ（MB）"
+                                font_size: 12.5
+                            }
+                            TextBox {
+                                text <=> vm.sound_memory_input
+                                Grid::column: 1
+                                vertical_alignment: VerticalAlignment::Center
+                                placeholder: "500"
+                                max_length: Some(7)
+                            }
+                            Button {
+                                Grid::column: 2
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "適用"
+                                on_click: vm.apply_sound_memory
+                            }
+                        }
+                        TextBlock {
+                            text: vm.sound_memory_hint
+                            font_size: 11.0
+                            opacity: 0.65
+                            text_wrapping: TextWrapping::Wrap
+                        }
+
+                        Rectangle {
+                            height: 1.0
+                            fill: vm.divider_brush
+                        }
+
+                        TextBlock {
                             text: "外部プラグイン"
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
@@ -2259,6 +2395,8 @@ mod tests {
         assert!(parse_port_input("0").is_err());
         assert!(parse_port_input("70000").is_err());
         assert!(parse_port_input("abc").is_err());
+        assert_eq!(parse_sound_memory(" 501 ", 900), Ok(501));
+        assert!(["199", "901", "", "1.5"].iter().all(|t| parse_sound_memory(t, 900).is_err()));
     }
 
     #[test]
@@ -2308,6 +2446,8 @@ mod tests {
                 .collect(),
             keep_awake: site_count == 1,
             development: site_count == 1,
+            devices: 1 + site_count,
+            sound_memory: (200 + site_count as u64, 900),
             awake_error: None,
             setting_error: None,
             vst3: site_count == 1,
@@ -2328,6 +2468,7 @@ mod tests {
         assert_eq!(Rc::as_ptr(&vm.plugins()[0]), first_ptr);
         assert_eq!(vm.plugins()[0].detail(), "稼働中");
         assert_eq!(vm.sites().len(), 1);
+        assert!(vm.devices_text() == "2台" && vm.sound_memory_input() == "201" && vm.sound_memory_hint().contains("200〜900 MB"));
         assert!(vm.keep_awake() && vm.keep_awake_label().starts_with('✓') && vm.development());
 
         vm.apply_snapshot(make_snap("ready", 0));
@@ -2378,6 +2519,8 @@ mod tests {
             sites: Vec::new(),
             keep_awake: false,
             development: false,
+            devices: 2,
+            sound_memory: (500, 1000),
             awake_error: None,
             setting_error: None,
             vst3: true,

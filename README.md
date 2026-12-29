@@ -104,7 +104,7 @@ ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への
 2. スマホのカメラで読み取ると、Web Playerが開いて接続する。QRコードは5分間、1台だけに使える。
 3. 登録されると、PCに端末の名前が出る。覚えがなければ「取り消し」を押す。
 
-登録した端末は、次からQRコードなしで接続できる。同時に5台まで使え、180日使わなかった端末の登録は消える。取り消すと、使っている途中の接続も切れる。
+登録した端末は、次からQRコードなしで接続できる。同時に使えるのは、初めは2台で、「設定」で1〜5台から選べる。180日使わなかった端末の登録は消える。取り消すと、使っている途中の接続も切れる。
 
 - PCがスリープしていると接続できない。次の「PCをスリープさせない」を使う。
 - 通信は端末とPCの間で暗号化され、できるだけ直接つなぐ。相手を探すために、仲介サーバー(`link.soraoto.app`)を使う。仲介サーバーは内容を読めない。
@@ -136,12 +136,17 @@ ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への
 
 | 場所 | 中身 |
 |---|---|
-| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、開発モード、VST3/AU有効設定、許可したサイト |
+| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、開発モード、同時につなげる端末の数、音のメモリ、VST3/AU有効設定、許可したサイト |
 | `~/.soraoto_sound_server/devices.json` | 登録した端末と、その鍵。ほかの人に渡さない |
 | `~/.soraoto_sound_server/connections.jsonl` | スマホの接続ごとの通信量の記録 |
 | `~/.soraoto_sound_server/resources/plugin-scan-cache.json` | VST3 / AU のスキャン結果・詳細メタデータキャッシュ・ブラックリスト |
 | `~/.soraoto_sound_server/resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約、大容量プラグインステート |
-| `~/.soraoto_sound_server/resources/sounds` | 作った音。1 GBを超えると古いものから消す |
+
+作った音はメモリだけに置き、ディスクには書かない。圧縮して、端末ごとに分けて持つ。このPCのブラウザーは、合わせて1台と数える。
+
+- 1台が使う量は、トレイの設定タブの「1台が使う音のメモリ」か、`config.yaml`の`sound_memory_mb`で、200 MBから1 MB単位で選べる。初めは500 MB。超えると、長く使っていない音から消す。
+- 同時につなげる端末の数は、設定タブの「同時につなげる端末」か、`config.yaml`の`devices`で選べる。
+- 接続が切れても、10分は残す。サーバーを終了すると、すべて消える。
 
 Web Playerの「音源サーバー」の設定でも、場所の確認と、許可の取り消しができる。
 
@@ -150,7 +155,7 @@ Web Playerの「音源サーバー」の設定でも、場所の確認と、許�
 | フォルダ | 内容 |
 |---|---|
 | `crates/protocol` | メッセージ、CBOR、圧縮、音の形 |
-| `crates/server` | WebSocket、WebRTC、許可、ダウンロード、音の保存、音源のプロセスの管理、CLI版 |
+| `crates/server` | WebSocket、WebRTC、許可、ダウンロード、音の圧縮とメモリ、音源のプロセスの管理、CLI版 |
 | `crates/tray` | elwinduiを使ったタスクトレイ常駐版（`SoraotoSoundServer`） |
 | `crates/plugin` | 音源のプログラムを書くための部品 |
 | `crates/plugin-host-common` | 外部プラグイン（VST3 / AU）共通のオフラインレンダリング、ステート管理、動的 `.soraotoui` 生成 |

@@ -39,11 +39,30 @@ pub struct Settings {
     pub development: bool,
     /// How long the record of each connection of a device stays.
     pub record_days: u64,
+    /// Devices at once.
+    pub devices: usize,
+    /// The sound that one device may have in memory, in MB.
+    pub sound_memory_mb: u64,
     pub sites: Vec<Site>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: PORT, keep_awake: false, vst3: false, au: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), development: false, record_days: 90, sites: Vec::new() }
+        Self { port: PORT, keep_awake: false, vst3: false, au: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), development: false, record_days: 90, devices: 2, sound_memory_mb: 500, sites: Vec::new() }
+    }
+}
+/// The most devices at once, and the least sound for each of them.
+pub const MOST_DEVICES: usize = 5;
+pub const LEAST_MEMORY: u64 = 200;
+/// How much sound in MB each of so many devices may have, when this computer has `memory` bytes. The sites on it are
+/// one more, and half of the memory stays for everything else.
+fn most_memory(memory: u64, devices: usize) -> u64 {
+    (memory / 2 / (devices as u64 + 1) / 1_000_000).max(LEAST_MEMORY)
+}
+impl Settings {
+    /// The nearest that is possible.
+    fn fit(&mut self) {
+        self.devices = self.devices.clamp(1, MOST_DEVICES);
+        self.sound_memory_mb = self.sound_memory_mb.clamp(LEAST_MEMORY, most_memory(crate::memory(), self.devices));
     }
 }
 pub struct Config {
@@ -111,12 +130,27 @@ impl Config {
     pub fn set_development(&self, on: bool) -> io::Result<()> {
         self.change(|s| s.development = on)
     }
+    pub fn devices(&self) -> usize {
+        self.all.lock().unwrap().devices
+    }
+    /// The sound of one device in MB, and the most that it can be.
+    pub fn sound_memory(&self) -> (u64, u64) {
+        let all = self.all.lock().unwrap();
+        (all.sound_memory_mb, most_memory(crate::memory(), all.devices))
+    }
+    pub fn set_devices(&self, devices: usize) -> io::Result<()> {
+        self.change(|s| s.devices = devices)
+    }
+    pub fn set_sound_memory(&self, mb: u64) -> io::Result<()> {
+        self.change(|s| s.sound_memory_mb = mb)
+    }
     pub fn sites(&self) -> Vec<Site> {
         self.all.lock().unwrap().sites.clone()
     }
     fn change(&self, f: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let mut all = self.all.lock().unwrap();
         f(&mut all);
+        all.fit();
         let text = serde_yaml_ng::to_string(&*all).map_err(io::Error::other)?;
         write_whole(&self.file, format!("{HEAD}{text}").as_bytes())?;
         #[cfg(unix)]
@@ -165,6 +199,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn numbers_that_are_not_possible_become_the_nearest() {
+        assert_eq!((most_memory(16 << 30, 2), most_memory(16 << 30, 5), most_memory(2 << 30, 5)), (2863, 1431, 200));
+        let file = std::env::temp_dir().join(format!("soraoto_config_test_{}.yaml", random(8)));
+        fs::write(&file, "devices: 9\nsound_memory_mb: 5\n").unwrap();
+        let config = Config::open(file.clone()).unwrap();
+        assert!(config.devices() == 5 && config.sound_memory().0 == 200);
+        config.set_devices(0).unwrap();
+        config.set_sound_memory(u64::MAX).unwrap();
+        let again = Config::open(file.clone()).unwrap();
+        let (now, most) = again.sound_memory();
+        assert!(again.devices() == 1 && now == most);
+        // More devices leave less for each.
+        again.set_devices(5).unwrap();
+        assert!(again.sound_memory().0 == again.sound_memory().1 && again.sound_memory().1 <= most);
+        let _ = fs::remove_file(&file);
+    }
     #[test]
     fn development_goes_elsewhere_and_back() {
         let file = std::env::temp_dir().join(format!("soraoto_config_test_{}.yaml", random(8)));

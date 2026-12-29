@@ -21,6 +21,8 @@ use webrtc::{
 
 /// What waits to go out. More would hold up the small messages, and the start of a line gets slow.
 const WAITS: usize = 256 << 10;
+/// The same while somebody plays.
+const WAITS_LIVE: usize = 32 << 10;
 /// How long an answer may wait for all ways to this computer.
 const GATHER: Duration = Duration::from_secs(3);
 /// The name of the one channel.
@@ -185,6 +187,16 @@ impl line::From for From {
     }
 }
 impl line::To for To {
+    async fn room(&mut self, live: bool) -> bool {
+        while live {
+            match self.0.outstanding_bytes().await {
+                Ok(n) if n as usize > WAITS_LIVE => tokio::time::sleep(Duration::from_millis(2)).await,
+                Ok(_) => break,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
     /// Waits while there is too much on its way.
     async fn send(&mut self, bytes: Vec<u8>) -> bool {
         self.0.send(BytesMut::from(&bytes[..])).await.is_ok()

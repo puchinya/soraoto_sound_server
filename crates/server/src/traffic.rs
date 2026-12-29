@@ -14,6 +14,15 @@ pub enum Route {
     /// Through TURN, which costs the owner of the broker.
     Relay,
 }
+impl Route {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+        }
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bytes {
     pub sent: u64,

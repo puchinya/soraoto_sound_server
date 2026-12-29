@@ -265,7 +265,7 @@ async fn a_program_that_ends_harms_nobody() {
     assert_eq!(list.get("plugins").list()[0].get("state").text(), Some("stopped"));
     a.ask(RESTART, map! { "plugin" => "tone" }).await.unwrap();
     let x = a.create("processor").await;
-    // What was made before comes from the disk.
+    // The server still has what was made before.
     let call = a.render(x, "la", 60.0).await;
     assert!(a.answer(call).await.unwrap() == first);
 }

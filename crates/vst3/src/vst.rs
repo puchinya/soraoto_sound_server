@@ -415,6 +415,8 @@ pub struct Vst3Instance {
     instance_key: u64,
     title: String,
     local: bool,
+    /// It makes sound while somebody plays.
+    realtime: bool,
     sample_rate: f64,
     active: bool,
     processing: bool,
@@ -481,6 +483,7 @@ impl Vst3Instance {
             instance_key: NEXT_INSTANCE_KEY.fetch_add(1, Ordering::Relaxed),
             title: info.window_title(),
             local: begin.local,
+            realtime: begin.realtime(),
             sample_rate: rate,
             active: false,
             processing: false,
@@ -607,7 +610,7 @@ impl Vst3Instance {
         }
 
         let mut setup = ProcessSetup {
-            processMode: ProcessModes_::kOffline as i32,
+            processMode: self.process_mode(),
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             maxSamplesPerBlock: MAX_FRAMES_PER_BLOCK,
             sampleRate: rate,
@@ -630,6 +633,10 @@ impl Vst3Instance {
         self.processing = true;
         self.sample_rate = rate;
         Ok(())
+    }
+
+    fn process_mode(&self) -> i32 {
+        (if self.realtime { ProcessModes_::kRealtime } else { ProcessModes_::kOffline }) as i32
     }
 
     fn capture_raw_state(&self) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -878,7 +885,7 @@ impl OfflineHost for Vst3Instance {
         ctx.projectTimeMusic = (sample_time as f64 / self.sample_rate) * (120.0 / 60.0);
 
         let mut data = ProcessData {
-            processMode: ProcessModes_::kOffline as i32,
+            processMode: self.process_mode(),
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             numSamples: frames as i32,
             numInputs: 0,
@@ -921,6 +928,10 @@ impl Instrument for Vst3Instance {
     fn set_parameter(&mut self, id: u32, value: f64) {
         // `SET_PARAMETER_VALUES` from Web Player editor passes normalized `0.0..=1.0`.
         self.apply_normalized_parameter(id, value, 0);
+        // Nobody edits an instance that plays right now, and its next block brings the value to the processor.
+        if self.realtime {
+            return;
+        }
         // Apply immediately so subsequent `getState` reflects Web Player knob edits even before render.
         let mut l = [0.0f32; 1];
         let mut r = [0.0f32; 1];

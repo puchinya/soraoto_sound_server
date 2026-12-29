@@ -19,7 +19,7 @@
 |---|---|---|
 | **Phase 1（macOS 先行・0.2.1 初期）** | macOS AU / macOS VST3（インストゥルメント） | 全件スキャン＋遅延インスタンス化、正規 ID 指定（`server:vst.<id>` / `server:au.<id>`）、`DO.RENDER` によるオフライン発音（`S24` 優先出力）、Web Player 独自 GUI 自動生成＋ローカルネイティブウィンドウ連携、WebRTC 遠隔制御 |
 | **Phase 2（クロスプラットフォーム拡張）** | Windows VST3（インストゥルメント） | macOS と共通の VST3 ホストを Windows (`x86_64-pc-windows-msvc`) へ展開、`HWND` ネイティブウィンドウホスト、Inno Setup 同梱 |
-| **Phase 3（将来拡張）** | リアルタイム試聴・エフェクト | ローカルオーディオデバイスへの低遅延試聴出力、`DO.PROCESS` の Host 連携、オーディオ入力バス付きエフェクト対応 |
+| **Phase 3（将来拡張）** | エフェクト | ローカルオーディオデバイスへの低遅延試聴出力、オーディオ入力バス付きエフェクト対応 |
 
 ---
 
@@ -144,7 +144,7 @@ VST3 と AU をスキャン・公開の対象に含めるかは、利用者が�
 
 ```json
 {
-  "schema": 1,
+  "schema": 4,
   "entries": {
     "au.aumu.646c7320.6170706c": {
       "format": "au",
@@ -197,7 +197,11 @@ PC に 100〜300 個の VST3 / AU が入っている場合、全プラグイン�
    - フレーズ長 `request.length` に加えて、リリース／リバーブ余韻として `tail` をレンダリングする（`min(tail_samples, 30s)`、ただし連続 0.25 秒以上ピークが `-96 dBFS` 未満になったら早期打ち切りして末尾無音をトリム）。
    - ループ途中で `call.wanted()` をチェックしてキャンセル（`CANCEL`）へ即応し、`call.progress(...)` を適宜報告する。
 
-### 5.2 `protocol::sound::Sound` 出力形式と WebRTC 圧縮最適化
+### 5.2 音の確認（`DO.PROCESS`）
+
+descriptor の `process_modes` は `["offline", "realtime"]` とする。`CONFIGURE` の `process_mode` が `realtime` の実体は、AU では `kAudioUnitProperty_OfflineRender` を 0、VST3 では `processMode` を `kRealtime` にし、`START_PROCESSING` の後の区画ごとに発音する。書き出しと再生は、これまでどおり `offline` の別の実体が `RENDER` で作る。`realtime` の実体では、パラメータを変えるたびにステートを読み直さない（ネイティブ画面を持たず、読み直しが発音に間に合わないため）。
+
+### 5.3 `protocol::sound::Sound` 出力形式と WebRTC 圧縮最適化
 
 `v0.2.0`（PR #14）で導入された [crates/protocol/src/sound.rs](file:///Users/nabeshimamasataka/Documents/git/soraoto_sound_server/crates/protocol/src/sound.rs) の特性:
 - `sound::filter()` は `Samples::S16` / `Samples::S24` に **2 次差分予測＋ZigZag 変換＋バイトプレーン並べ替え** を行うため、`pack::pack()`（deflate）との組み合わせで高圧縮になる。
@@ -210,9 +214,9 @@ PC に 100〜300 個の VST3 / AU が入っている場合、全プラグイン�
 3. **`peak > 1.0`（0 dBFS 超え）のケース**: クリッピングを防ぐため **`Samples::F32`** へ自動フォールバックする。
 4. **モノラル自動縮約**: 左右チャンネルが完全に同一（差が `0.0`）なら 1 チャンネルで返し、転送量を半減する。
 
-### 5.3 キャッシュキー設計
+### 5.4 キャッシュキー設計
 
-既存の `crates/server/src/line.rs` のディスクキャッシュ（`Sounds`）を活用する。`RENDER` のキャッシュキーには `FORM`, `p.id`, `p.text("version")`, `files`, `body`（`request.state`・`notes`・`parameters` を含む）がすでに含まれているため、**VST3 / AU のステートが `request.state`（または `SET_FILE` した枠ファイル）に入っていれば、同じフレーズの再レンダリングは自動的にディスクキャッシュから即返却される**。
+`crates/server/src/sounds.rs` のメモリキャッシュ（`Sounds`）を使う。`RENDER` のキャッシュキーには `FORM`, `p.id`, `p.text("version")`, `files`, `body`（`request.state`・`notes`・`parameters` を含む）がすでに含まれているため、**VST3 / AU のステートが `request.state`（または `SET_FILE` した枠ファイル）に入っていれば、同じフレーズの再レンダリングは自動的にキャッシュから即返却される**。
 
 ---
 

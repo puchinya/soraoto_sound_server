@@ -15,7 +15,6 @@ use std::{
 pub type Answer<T = ()> = Result<T, Failure>;
 pub const PRESETS: &str = "presets";
 const MOST_PRESET: u64 = 4 << 20;
-const MOST_SOUND: u64 = 1 << 30;
 /// Bytes that stay free on the disk.
 const SPARE: u64 = 500 << 20;
 
@@ -322,44 +321,6 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The sound of phrases by the hash of what they were made from. What was not used for the longest time goes first.
-pub struct Sounds {
-    folder: PathBuf,
-    most: u64,
-}
-impl Sounds {
-    pub fn open(folder: PathBuf) -> io::Result<Self> {
-        fs::create_dir_all(&folder)?;
-        let sounds = Self { folder, most: MOST_SOUND };
-        sounds.clean();
-        Ok(sounds)
-    }
-    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
-        let path = self.folder.join(key);
-        let sound = fs::read(&path).ok()?;
-        let _ = fs::File::options().append(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
-        Some(sound)
-    }
-    pub fn put(&self, key: &str, sound: &[u8]) {
-        // Without it the phrase is only made again.
-        if write_whole(&self.folder.join(key), sound).is_ok() {
-            self.clean();
-        }
-    }
-    fn clean(&self) {
-        let mut all: Vec<_> = fs::read_dir(&self.folder).into_iter().flatten().flatten().filter_map(|f| f.metadata().ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len(), f.path()))).collect();
-        all.sort();
-        let mut bytes: u64 = all.iter().map(|f| f.1).sum();
-        for (_, size, path) in all {
-            if bytes <= self.most {
-                break;
-            }
-            bytes -= size;
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,16 +360,5 @@ mod tests {
         s.remove("voices/b.voice").unwrap();
         assert_eq!(s.list().get("files").list().len(), 0);
         fs::remove_dir_all(f).unwrap();
-    }
-    #[test]
-    fn old_sound_goes_first() {
-        let mut s = Sounds::open(folder("sounds")).unwrap();
-        s.most = 20;
-        for (i, key) in ["a", "b", "c"].iter().enumerate() {
-            s.put(key, &[0; 9]);
-            fs::File::options().append(true).open(s.folder.join(key)).unwrap().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(i as u64 + 1)).unwrap();
-        }
-        assert!(s.get("a").is_none() && s.get("b").is_some() && s.get("c").is_some());
-        fs::remove_dir_all(&s.folder).unwrap();
     }
 }

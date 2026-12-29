@@ -2,15 +2,18 @@
 use crate::{
     App, News, VERSION, door, download,
     link::Phone,
+    live::{Stream, bitrate},
+    opus,
     program,
     program::{Place, Program},
     shelf::{Answer, Shelf, hex, invalid},
+    sounds::Kept,
 };
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use protocol::{Failure, Kind, LAST, Message, PACKED, Value, event, flow::Inbox, flow::Outbox, instance, map, pack, server, sound, status};
+use protocol::{Failure, Kind, LAST, Message, PACKED, Value, event, flow::Inbox, flow::Outbox, instance, map, pack, server, status};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -55,6 +58,10 @@ pub trait From: Send {
 }
 /// What goes out on a line. False when it is closed.
 pub trait To: Send {
+    /// Waits until little enough is on its way, which is less while somebody plays. False when the line is closed.
+    fn room(&mut self, _live: bool) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
     fn send(&mut self, message: Vec<u8>) -> impl Future<Output = bool> + Send;
     /// Shows the other side that the line is there, where the line itself does not.
     fn alive(&mut self) -> impl Future<Output = bool> + Send {
@@ -121,6 +128,13 @@ pub struct Peer {
     compress: bool,
     phone: Option<Arc<Phone>>,
 }
+/// The content of an answer.
+enum Body {
+    Whole(Vec<u8>),
+    /// It would not become smaller.
+    Small(Vec<u8>),
+    Sound(Kept),
+}
 struct Line {
     app: Arc<App>,
     peer: Peer,
@@ -148,6 +162,13 @@ pub async fn run(app: Arc<App>, peer: Peer, mut to: impl To, mut from: impl From
     let write = async {
         let mut alive = interval(ALIVE);
         loop {
+            let (idle, live) = {
+                let b = out.box_.lock().unwrap();
+                (b.is_empty(), b.is_live())
+            };
+            if !idle && !to.room(live).await {
+                return "closed";
+            }
             let next = out.box_.lock().unwrap().pop();
             let sent = match next {
                 Some(m) => {
@@ -204,6 +225,14 @@ pub async fn run(app: Arc<App>, peer: Peer, mut to: impl To, mut from: impl From
         }
         "replaced"
     };
+    struct Stays(Arc<App>, String);
+    impl Drop for Stays {
+        fn drop(&mut self) {
+            self.0.sounds.leave(&self.1);
+        }
+    }
+    line.app.sounds.enter(line.store(), line.app.config.devices());
+    let _stays = Stays(line.app.clone(), line.store().to_string());
     let end = tokio::select! { end = write => end, end = read => end, end = hear => end, end = over => end };
     line.end();
     end
@@ -224,7 +253,7 @@ fn hello_of(b: &[u8]) -> Option<(Message, Value)> {
 pub async fn greet(app: &App, phone: &Arc<Phone>, to: &mut impl To, from: &mut impl From) -> Option<Peer> {
     let (m, v) = hello_of(&timeout(GREET, from.next()).await.ok()??)?;
     let answer = right_version(&v).map(|_| {
-        map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => Value::Null, "grant" => phone.grant(), "registration" => app.link.devices.registration(), "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode()
+        map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => Value::Null, "grant" => phone.grant(), "registration" => app.link.devices.registration(), "codecs" => vec![Value::from("opus")], "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode()
     });
     let good = answer.is_ok();
     let sent = to.send(Message::answer(0, m.call, answer).encode()).await;
@@ -279,6 +308,10 @@ async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, 
 }
 
 impl Line {
+    /// Whose sound is kept: that of all sites on this computer is together.
+    fn store(&self) -> &str {
+        self.peer.phone.as_ref().map_or("", |p| &p.id)
+    }
     fn end(&self) {
         self.jobs.lock().unwrap().values().for_each(|j| j.cancel());
         for (_, i) in self.instances.lock().unwrap().drain() {
@@ -294,7 +327,7 @@ impl Line {
                     let own = self.clone();
                     tokio::spawn(async move {
                         let answer = match own.unpack(&mut m) {
-                            Ok(()) => own.own(&m, &job).await,
+                            Ok(()) => own.own(&m, &job).await.map(if m.function == server::MEASURE { Body::Small } else { Body::Whole }),
                             Err(e) => Err(e),
                         };
                         own.answer(&m, answer).await;
@@ -324,24 +357,22 @@ impl Line {
         self.jobs.lock().unwrap().remove(&(answer.instance, answer.call));
         self.out.send(answer);
     }
-    async fn answer(&self, m: &Message, answer: Answer<Vec<u8>>) {
-        let mut answer = Message::answer(m.instance, m.call, answer);
-        let measures = m.instance == 0 && m.function == server::MEASURE;
-        if self.peer.compress && !measures && answer.status == status::OK && !answer.body.is_empty() {
-            let (body, sings) = (std::mem::take(&mut answer.body), m.function == instance::RENDER);
-            let small = tokio::task::spawn_blocking(move || {
-                let arranged = if sings { sound::filter(&body) } else { None };
-                match pack::pack(arranged.as_ref().unwrap_or(&body)) {
-                    Some(p) => (p, LAST | PACKED),
-                    None => (body, LAST),
-                }
-            });
-            match small.await {
-                Ok((body, flags)) => (answer.body, answer.flags) = (body, flags),
-                Err(e) => answer = Message::answer(m.instance, m.call, Err(e.into())),
-            }
-        }
-        self.finish(answer);
+    async fn answer(&self, m: &Message, answer: Answer<Body>) {
+        let small = match answer {
+            Ok(Body::Whole(body)) if self.peer.compress && !body.is_empty() => tokio::task::spawn_blocking(move || match pack::pack(&body) {
+                Some(p) => (p, LAST | PACKED),
+                None => (body, LAST),
+            })
+            .await
+            .map_err(Failure::from),
+            Ok(Body::Whole(body) | Body::Small(body)) => Ok((body, LAST)),
+            Ok(Body::Sound(kept)) => Ok((Arc::unwrap_or_clone(kept.body), kept.flags)),
+            Err(e) => Err(e),
+        };
+        self.finish(match small {
+            Ok((body, flags)) => Message { flags, ..Message::answer(m.instance, m.call, Ok(body)) },
+            Err(e) => Message::answer(m.instance, m.call, Err(e)),
+        });
     }
     fn unpack(&self, m: &mut Message) -> Answer<()> {
         if m.flags & PACKED != 0 && !self.peer.compress {
@@ -476,6 +507,7 @@ impl Line {
                 let answer = phone()?.restart(m.call, text("offer")?).await.ok_or_else(|| Failure::new(status::BAD_STATE, "the line has no ways yet"))?;
                 done(map! { "answer" => answer })
             }
+            ROUTE => done(map! { "route" => phone()?.rtc.route().await.map(|r| r.name()) }),
             RELAY_STATUS => done(self.app.link.status(&self.app).await),
             LIST_GRANTS => {
                 let devices = self.app.link.devices.list().into_iter().map(|d| map! { "own" => d.id == self.peer.id, "id" => d.id, "kind" => "device", "name" => d.name, "added" => d.added, "used" => d.used });
@@ -497,26 +529,56 @@ impl Line {
         self.instances.lock().unwrap().insert(place.instance, Instance { program: program.clone(), place, calls });
         let line = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut files: Vec<String> = Vec::new();
+            let (mut files, mut stream) = (Vec::new(), Stream::default());
             while let Some((mut m, job)) = next.recv().await {
                 let Some(line) = line.upgrade() else { return };
                 let answer = match line.unpack(&mut m) {
-                    Ok(()) => line.call(&program, place, &m, &job, &mut files).await,
+                    Ok(()) => line.call(&program, place, &m, &job, &mut files, &mut stream).await,
                     Err(e) => Err(e),
                 };
+                match &answer {
+                    Ok(_) => stream.step(m.function),
+                    Err(_) if matches!(m.function, instance::PROCESS | instance::PROCESS_SMALL) => stream.fail(),
+                    Err(_) => {}
+                }
+                if answer.is_ok() && matches!(m.function, instance::START_PROCESSING | instance::STOP_PROCESSING) {
+                    line.out.box_.lock().unwrap().play(place.instance, m.function == instance::START_PROCESSING);
+                }
                 line.answer(&m, answer).await;
             }
         });
     }
-    async fn call(&self, p: &Arc<Program>, place: Place, m: &Message, job: &Job, files: &mut Vec<String>) -> Answer<Vec<u8>> {
+    async fn call(&self, p: &Arc<Program>, place: Place, m: &Message, job: &Job, files: &mut Vec<String>, stream: &mut Stream) -> Answer<Body> {
         if job.stop.load(Ordering::Relaxed) {
             return Err(Failure::new(status::CANCELLED, "not needed any more"));
         }
-        let mut body = m.body.clone();
-        if m.function == instance::CONTROL {
+        // Only a device needs sound that is not exact (spec §71.5).
+        if matches!(m.function, instance::RENDER_SMALL | instance::PROCESS_SMALL) && self.peer.phone.is_none() {
+            return Err(Failure::new(status::UNSUPPORTED, "this line has exact sound only"));
+        }
+        let (mut function, mut small) = (m.function, None);
+        let mut body = match m.function {
+            instance::RENDER_SMALL => {
+                let (rate, body) = bitrate(&m.body)?;
+                (function, small) = (instance::RENDER, Some(rate));
+                body.to_vec()
+            }
+            instance::PROCESS_SMALL => {
+                function = instance::PROCESS;
+                stream.small(&m.body)?.to_vec()
+            }
+            instance::PROCESS => {
+                stream.exact()?;
+                m.body.clone()
+            }
+            _ => m.body.clone(),
+        };
+        let mut rate = None;
+        if function == instance::CONTROL {
             let op = i32::from_le_bytes(body.get(..4).ok_or_else(|| invalid("no opcode"))?.try_into().unwrap());
             if op == CONFIGURE {
                 let mut v = Value::decode(&body[4..]).map_err(|_| invalid("no CBOR"))?;
+                rate = v.get("sample_rate").number();
                 if let Value::Map(entries) = &mut v {
                     entries.retain(|(k, _)| k != "local");
                     entries.push(("local".into(), Value::Bool(self.peer.phone.is_none())));
@@ -535,7 +597,7 @@ impl Line {
                 body.extend(paths.encode());
             }
         }
-        let key = (m.function == instance::RENDER).then(|| {
+        let key = (function == instance::RENDER).then(|| {
             let mut h = Sha256::new();
             let version = p.text("version");
             for part in [FORM, VERSION.as_bytes(), p.id.as_bytes(), version.as_bytes(), files.join("\n").as_bytes(), &body] {
@@ -544,21 +606,60 @@ impl Line {
             }
             hex(&h.finalize())
         });
-        if let Some(sound) = key.as_ref().and_then(|k| self.app.sounds.get(k)) {
-            return Ok(sound);
+        if let Some(kept) = key.as_ref().and_then(|k| self.app.sounds.get(self.store(), k)) {
+            return self.sing(kept, small).await;
         }
         let call = program::number();
         *job.at.lock().unwrap() = Some((p.clone(), place, call));
-        let answer = p.call(place, call, m.function, body, Box::new(self.progress(m))).await?;
+        let answer = p.call(place, call, function, body, Box::new(self.progress(m))).await?;
         if let Some(k) = key {
             p.works();
-            // Do not persist completely silent renders (e.g. a sample library still loading on first use)
-            // so transient silence never permanently poisons the on-disk sound cache.
-            if !encoded_sound_is_silent(&answer) {
-                self.app.sounds.put(&k, &answer);
+            // Silence is not kept, as a sample library may still be loading when it is used first.
+            let keeps = !encoded_sound_is_silent(&answer);
+            let (app, id) = (self.app.clone(), self.store().to_string());
+            let put = move |kept: &Kept| {
+                if keeps {
+                    app.sounds.put(&id, k, kept.clone(), app.sound_bytes());
+                }
+            };
+            if self.peer.compress || small.is_some() {
+                let kept = tokio::task::spawn_blocking(move || Kept::new(answer)).await?;
+                put(&kept);
+                return self.sing(kept, small).await;
             }
+            // On this computer nobody waits until it is small.
+            if keeps {
+                let own = answer.clone();
+                tokio::task::spawn_blocking(move || put(&Kept::new(own)));
+            }
+            return Ok(Body::Whole(answer));
         }
-        Ok(answer)
+        if let Some(r) = rate {
+            stream.rate = r;
+        }
+        if m.function == instance::PROCESS_SMALL {
+            return stream.packets(&answer).map(Body::Small);
+        }
+        Ok(Body::Whole(answer))
+    }
+    /// The answer with a sound, in the form that is asked for.
+    async fn sing(&self, kept: Kept, small: Option<u32>) -> Answer<Body> {
+        let packs = self.peer.compress;
+        if packs && small.is_none() {
+            return Ok(Body::Sound(kept));
+        }
+        tokio::task::spawn_blocking(move || {
+            let whole = kept.plain();
+            Ok(match small {
+                None => Body::Whole(whole),
+                Some(bitrate) => match opus::small(&whole, bitrate).ok_or_else(|| Failure::new(status::INTERNAL, "the sound cannot become small"))? {
+                    // Exact sound may be the smaller one, as when it is very short.
+                    s if packs && s.len() >= kept.body.len() => Body::Sound(kept),
+                    s => Body::Small(s),
+                },
+            })
+        })
+        .await?
     }
 }
 

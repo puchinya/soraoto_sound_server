@@ -23,6 +23,8 @@ pub struct UiSnapshot {
     pub sites: Vec<SiteInfo>,
     pub keep_awake: bool,
     pub development: bool,
+    pub devices: usize,
+    pub sound_memory: (u64, u64),
     pub awake_error: Option<String>,
     /// Why a setting could not be kept.
     pub setting_error: Option<String>,
@@ -49,6 +51,8 @@ impl UiSnapshot {
             sites: Vec::new(),
             keep_awake: config.as_ref().is_some_and(|c| c.keep_awake()),
             development: config.as_ref().is_some_and(|c| c.development()),
+            devices: config.as_ref().map_or(2, |c| c.devices()),
+            sound_memory: config.as_ref().map_or((500, 500), |c| c.sound_memory()),
             awake_error: None,
             setting_error: None,
             vst3: config.as_ref().is_some_and(|c| c.vst3()),
@@ -75,6 +79,8 @@ impl UiSnapshot {
             sites: snap.sites,
             keep_awake: snap.keep_awake,
             development: snap.development,
+            devices: snap.devices,
+            sound_memory: snap.sound_memory,
             awake_error: snap.awake_error,
             setting_error: None,
             vst3: snap.vst3,
@@ -93,6 +99,9 @@ pub enum Command {
     ChangePort(u16),
     KeepAwake(bool),
     Development(bool),
+    Devices(usize),
+    /// In MB.
+    SoundMemory(u64),
     SetVst3(bool),
     SetAu(bool),
     Rescan,
@@ -255,12 +264,22 @@ pub fn spawn_supervisor(
                         send(snap);
                     }
                 },
-                Command::Development(on) => {
+                Command::Development(_) | Command::Devices(_) | Command::SoundMemory(_) => {
                     let saved = match &running {
-                        Some(server) => server.app.set_development(on),
+                        Some(server) => match cmd {
+                            Command::Development(on) => server.app.set_development(on),
+                            Command::Devices(n) => server.app.set_devices(n),
+                            Command::SoundMemory(mb) => server.app.set_sound_memory(mb),
+                            _ => Ok(()),
+                        },
                         None => options.resolve_home().and_then(|home| {
                             server::config::Config::open(home.join("config.yaml"))
-                                .and_then(|c| c.set_development(on))
+                                .and_then(|c| match cmd {
+                                    Command::Development(on) => c.set_development(on),
+                                    Command::Devices(n) => c.set_devices(n),
+                                    Command::SoundMemory(mb) => c.set_sound_memory(mb),
+                                    _ => Ok(()),
+                                })
                                 .map_err(|e| e.to_string())
                         }),
                     };

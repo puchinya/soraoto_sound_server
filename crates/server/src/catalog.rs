@@ -12,7 +12,7 @@ use std::{
 use tokio::{process::Command, time::timeout};
 
 pub const CACHE_FILE: &str = "plugin-scan-cache.json";
-const CACHE_SCHEMA: u32 = 3;
+const CACHE_SCHEMA: u32 = 4;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Format of a plugin hosted by the server.
@@ -281,7 +281,7 @@ pub fn lightweight_descriptor(entry: &CachedPlugin) -> Value {
             "dialects" => Vec::<Value>::new(),
         }],
         "io_modes" => vec![Value::from("offline")],
-        "process_modes" => vec![Value::from("offline")],
+        "process_modes" => vec![Value::from("offline"), Value::from("realtime")],
         "renderer" => map! {
             "bus_id" => 3u32,
             "parameters" => Vec::<Value>::new(),
