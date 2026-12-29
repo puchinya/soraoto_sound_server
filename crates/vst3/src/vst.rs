@@ -11,6 +11,7 @@ use crate::{
 use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event as BlockEvent, unsupported};
 use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
+    audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
     render_offline,
     state::state_hash,
@@ -335,7 +336,10 @@ fn extract_details_from_controller(ctrl: &ComPtr<IEditController>) -> Vst3Detail
         let display_name = if title.is_empty() { format!("Parameter {}", info.id) } else { title };
         let path = sanitize_param_path(&display_name, info.id, &mut used_paths);
         let units_str = string128_to_string(&info.units);
-        let def_norm = if info.defaultNormalizedValue.is_finite() {
+        let live_norm = unsafe { ctrl.getParamNormalized(info.id) };
+        let def_norm = if live_norm.is_finite() && (0.0..=1.0).contains(&live_norm) {
+            live_norm
+        } else if info.defaultNormalizedValue.is_finite() {
             info.defaultNormalizedValue.clamp(0.0, 1.0)
         } else {
             0.0
@@ -417,6 +421,8 @@ pub struct Vst3Instance {
     num_audio_outputs: usize,
     extra_output_channels: Vec<usize>,
     params_by_id: HashMap<u32, ParamSpec>,
+    overridden_params: HashSet<u32>,
+    warmed_up: bool,
     program_change_param: Option<(u32, i32)>,
     midi_cc_cache: HashMap<(i16, i16), Option<u32>>,
     store: Mutex<StateStore>,
@@ -481,6 +487,8 @@ impl Vst3Instance {
             num_audio_outputs: 1,
             extra_output_channels: Vec::new(),
             params_by_id,
+            overridden_params: HashSet::new(),
+            warmed_up: false,
             program_change_param,
             midi_cc_cache: HashMap::new(),
             store: Mutex::new(StateStore::new("vst3", begin.home.clone())),
@@ -955,6 +963,8 @@ impl Instrument for Vst3Instance {
                     unsafe { let _ = ctrl.setState(sref.as_ptr()); }
                 }
             }
+            self.overridden_params.clear();
+            self.warmed_up = false;
             self.last_state_hash = Some(state_hash(state));
             self.handler_events.lock().unwrap().dirty = false;
             let digest = self.current_state_digest();
@@ -1117,21 +1127,35 @@ impl Instrument for Vst3Instance {
         if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
             self.configure_audio(plan.sample_rate)?;
         }
-        let has_saved_state = plan
-            .state
-            .as_ref()
-            .is_some_and(|s| matches!(s, Value::Map(entries) if !entries.is_empty()));
         if let Some(state) = &plan.state {
             let hash = state_hash(state);
             if self.last_state_hash != Some(hash) {
                 self.set_state("song", state)?;
             }
         }
-        if has_saved_state {
-            plan.prune_default_lanes(&self.params_by_id);
-        }
+        plan.prune_default_lanes(&self.params_by_id, &mut self.overridden_params);
+
         self.reset_voices();
-        render_offline(self, &plan, call)
+        let mut sound = render_offline(self, &plan, call)?;
+
+        // Sample-based instruments (e.g. Spitfire LABS, Kontakt) may still be loading audio samples
+        // asynchronously right after instantiation or `setState`. Retry briefly before returning silence.
+        if plan.has_notes() && !self.warmed_up && sound_is_silent(&sound) {
+            for _ in 0..10 {
+                call.wanted()?;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                call.wanted()?;
+                self.reset_voices();
+                sound = render_offline(self, &plan, call)?;
+                if !sound_is_silent(&sound) {
+                    break;
+                }
+            }
+        }
+        if !sound_is_silent(&sound) {
+            self.warmed_up = true;
+        }
+        Ok(sound)
     }
 
     fn event(&mut self, event: &BlockEvent) {

@@ -5,7 +5,7 @@ use crate::{
 };
 use plugin::{Answer, Call, Sound, invalid};
 use protocol::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Samples per audio processing block during offline rendering.
 pub const BLOCK_SIZE: usize = 512;
@@ -188,27 +188,46 @@ impl RenderPlan {
         Ok(Self { sample_rate: rate, length: length_raw, events, state })
     }
 
-    /// Drops constant sample-0 parameter lanes that merely echo a parameter's factory default.
+    /// Returns whether this render plan contains at least one note-on event.
+    pub fn has_notes(&self) -> bool {
+        self.events.iter().any(|e| matches!(e, TimelineEvent::NoteOn { .. }))
+    }
+
+    /// Drops constant sample-0 parameter lanes that merely echo a parameter's factory default,
+    /// while preserving explicit Web Player edits, automation, and resets back to default.
     ///
     /// `soraoto_dsl` emits a lane for every parameter in `renderer.parameters`, filling untouched
-    /// parameters with `q.p.default`. When a non-empty `song` state (from a preset or native GUI)
-    /// is loaded before rendering, pruning untouched default lanes prevents overwriting the saved
-    /// plugin state while keeping explicit Web Player edits and automation intact.
-    pub fn prune_default_lanes(&mut self, params: &HashMap<u32, ParamSpec>) {
+    /// parameters with `q.p.default`. Pruning untouched default lanes prevents clobbering both
+    /// plugin init patches (where `AudioUnitParameterInfo.defaultValue` can disagree with the live
+    /// patch) and saved native-editor / preset `song` states.
+    pub fn prune_default_lanes(&mut self, params: &HashMap<u32, ParamSpec>, overridden: &mut HashSet<u32>) {
         let mut count_by_id: HashMap<u32, usize> = HashMap::new();
         for ev in &self.events {
             if let TimelineEvent::Parameter { id, .. } = *ev {
                 *count_by_id.entry(id).or_insert(0) += 1;
             }
         }
+        let mut next_overridden = HashSet::new();
         self.events.retain(|ev| match *ev {
             TimelineEvent::Parameter { sample: 0, id, value } if count_by_id.get(&id) == Some(&1) => {
-                params
+                let is_default = params
                     .get(&id)
-                    .is_none_or(|spec| (value - spec.default_plain()).abs() > 1e-5)
+                    .is_some_and(|spec| (value - spec.default_plain()).abs() <= 1e-5);
+                if is_default {
+                    // Only re-apply default if this parameter was previously overridden on this instance.
+                    overridden.contains(&id)
+                } else {
+                    next_overridden.insert(id);
+                    true
+                }
+            }
+            TimelineEvent::Parameter { id, .. } => {
+                next_overridden.insert(id);
+                true
             }
             _ => true,
         });
+        *overridden = next_overridden;
     }
 }
 
@@ -395,7 +414,8 @@ mod tests {
             hidden: false,
         };
         let params: HashMap<u32, ParamSpec> = [1, 2, 3].into_iter().map(|id| (id, make_spec(id))).collect();
-        plan.prune_default_lanes(&params);
+        let mut overridden = HashSet::new();
+        plan.prune_default_lanes(&params, &mut overridden);
         let ids: Vec<u32> = plan
             .events
             .iter()
@@ -405,5 +425,20 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec![2, 3, 3]);
+        assert!(overridden.contains(&2) && overridden.contains(&3) && !overridden.contains(&1));
+
+        // Resetting param 2 back to default IS applied once, then removed from `overridden`.
+        let reset_req = map! {
+            "sample_rate" => 48000.0,
+            "length" => 48000u32,
+            "notes" => Vec::<Value>::new(),
+            "parameters" => vec![
+                map! { "id" => 2u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0)] },
+            ],
+        };
+        let mut reset_plan = RenderPlan::parse(&reset_req).unwrap();
+        reset_plan.prune_default_lanes(&params, &mut overridden);
+        assert_eq!(reset_plan.events.len(), 1);
+        assert!(!overridden.contains(&2));
     }
 }

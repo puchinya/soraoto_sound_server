@@ -3,6 +3,7 @@ use crate::{editor, ffi::*};
 use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event, unsupported};
 use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
+    audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
     render_offline,
     state::state_hash,
@@ -444,7 +445,14 @@ pub fn inspect_details(info: &AuInfo) -> AuDetails {
         if !max_v.is_finite() || max_v < min_v {
             max_v = min_v + 1.0;
         }
-        let default_v = if pinfo.default_value.is_finite() {
+        let mut live_val: f32 = 0.0;
+        let has_live = unsafe {
+            AudioUnitGetParameter(unit, pid, kAudioUnitScope_Global, 0, &mut live_val)
+        } == 0
+            && live_val.is_finite();
+        let default_v = if has_live {
+            (live_val as f64).clamp(min_v, max_v)
+        } else if pinfo.default_value.is_finite() {
             (pinfo.default_value as f64).clamp(min_v, max_v)
         } else {
             min_v
@@ -507,6 +515,8 @@ pub struct AuInstance {
     initialized: bool,
     local: bool,
     params_by_id: HashMap<u32, ParamSpec>,
+    overridden_params: HashSet<u32>,
+    warmed_up: bool,
     store: StateStore,
     last_state_hash: Option<[u8; 32]>,
     sample_cursor: u64,
@@ -553,6 +563,8 @@ impl AuInstance {
             initialized: false,
             local: begin.local,
             params_by_id,
+            overridden_params: HashSet::new(),
+            warmed_up: false,
             store: StateStore::new("au", begin.home.clone()),
             last_state_hash: None,
             sample_cursor: 0,
@@ -868,6 +880,8 @@ impl Instrument for AuInstance {
         }
         if let Some((bytes, _)) = self.store.decode(state)? {
             self.set_class_info_plist(&bytes)?;
+            self.overridden_params.clear();
+            self.warmed_up = false;
             self.last_state_hash = Some(state_hash(state));
             let plist_hash = self.current_plist_hash();
             self.ui.lock().unwrap().last_synced_hash = plist_hash;
@@ -1005,21 +1019,35 @@ impl Instrument for AuInstance {
         if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
             self.configure_audio(plan.sample_rate)?;
         }
-        let has_saved_state = plan
-            .state
-            .as_ref()
-            .is_some_and(|s| matches!(s, Value::Map(entries) if !entries.is_empty()));
         if let Some(state) = &plan.state {
             let hash = state_hash(state);
             if self.last_state_hash != Some(hash) {
                 self.set_state("song", state)?;
             }
         }
-        if has_saved_state {
-            plan.prune_default_lanes(&self.params_by_id);
-        }
+        plan.prune_default_lanes(&self.params_by_id, &mut self.overridden_params);
+
         self.reset_voices();
-        render_offline(self, &plan, call)
+        let mut sound = render_offline(self, &plan, call)?;
+
+        // Sample-based instruments (e.g. Spitfire LABS, Kontakt) may still be loading audio samples
+        // asynchronously right after instantiation or `setState`. Retry briefly before returning silence.
+        if plan.has_notes() && !self.warmed_up && sound_is_silent(&sound) {
+            for _ in 0..10 {
+                call.wanted()?;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                call.wanted()?;
+                self.reset_voices();
+                sound = render_offline(self, &plan, call)?;
+                if !sound_is_silent(&sound) {
+                    break;
+                }
+            }
+        }
+        if !sound_is_silent(&sound) {
+            self.warmed_up = true;
+        }
+        Ok(sound)
     }
 
     fn event(&mut self, event: &Event) {
