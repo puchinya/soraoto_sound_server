@@ -11,6 +11,7 @@ use crate::{
 use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event as BlockEvent, unsupported};
 use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
+    audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
     render_offline,
     state::state_hash,
@@ -82,14 +83,17 @@ pub struct Vst3Details {
 
 struct ActivePlugin {
     info: ScannedVst3,
+    params_by_id: HashMap<u32, ParamSpec>,
     program_change_param: Option<(u32, i32)>,
 }
 
 static ACTIVE_PLUGIN: OnceLock<ActivePlugin> = OnceLock::new();
 
 pub fn set_active_plugin(info: ScannedVst3, details: &Vst3Details) {
+    let params_by_id = details.params.iter().map(|p| (p.id, p.clone())).collect();
     let _ = ACTIVE_PLUGIN.set(ActivePlugin {
         info,
+        params_by_id,
         program_change_param: details.program_change_param,
     });
 }
@@ -332,7 +336,10 @@ fn extract_details_from_controller(ctrl: &ComPtr<IEditController>) -> Vst3Detail
         let display_name = if title.is_empty() { format!("Parameter {}", info.id) } else { title };
         let path = sanitize_param_path(&display_name, info.id, &mut used_paths);
         let units_str = string128_to_string(&info.units);
-        let def_norm = if info.defaultNormalizedValue.is_finite() {
+        let live_norm = unsafe { ctrl.getParamNormalized(info.id) };
+        let def_norm = if live_norm.is_finite() && (0.0..=1.0).contains(&live_norm) {
+            live_norm
+        } else if info.defaultNormalizedValue.is_finite() {
             info.defaultNormalizedValue.clamp(0.0, 1.0)
         } else {
             0.0
@@ -413,6 +420,9 @@ pub struct Vst3Instance {
     processing: bool,
     num_audio_outputs: usize,
     extra_output_channels: Vec<usize>,
+    params_by_id: HashMap<u32, ParamSpec>,
+    overridden_params: HashSet<u32>,
+    warmed_up: bool,
     program_change_param: Option<(u32, i32)>,
     midi_cc_cache: HashMap<(i16, i16), Option<u32>>,
     store: Mutex<StateStore>,
@@ -446,7 +456,12 @@ impl Drop for Vst3Instance {
 }
 
 impl Vst3Instance {
-    pub fn new(info: &ScannedVst3, program_change_param: Option<(u32, i32)>, begin: &Begin) -> Answer<Self> {
+    pub fn new(
+        info: &ScannedVst3,
+        params_by_id: HashMap<u32, ParamSpec>,
+        program_change_param: Option<(u32, i32)>,
+        begin: &Begin,
+    ) -> Answer<Self> {
         let core = LoadedCore::open(Path::new(&info.bundle_path), &info.id)?;
         let handler_events = Arc::new(Mutex::new(HandlerEvents::default()));
         let handler = ComWrapper::new(ComponentHandler::new(Arc::clone(&handler_events)));
@@ -471,6 +486,9 @@ impl Vst3Instance {
             processing: false,
             num_audio_outputs: 1,
             extra_output_channels: Vec::new(),
+            params_by_id,
+            overridden_params: HashSet::new(),
+            warmed_up: false,
             program_change_param,
             midi_cc_cache: HashMap::new(),
             store: Mutex::new(StateStore::new("vst3", begin.home.clone())),
@@ -724,6 +742,22 @@ impl Vst3Instance {
         self.input_events.push(ev);
     }
 
+    fn apply_normalized_parameter(&mut self, id: u32, normalized: f64, offset: i32) {
+        let norm = normalized.clamp(0.0, 1.0);
+        self.input_params.add_point(id, offset, norm);
+        if let Some(ctrl) = &self.core.controller {
+            unsafe { let _ = ctrl.setParamNormalized(id, norm); }
+        }
+    }
+
+    fn apply_plain_parameter(&mut self, id: u32, plain: f64, offset: i32) {
+        let norm = self
+            .params_by_id
+            .get(&id)
+            .map_or_else(|| plain.clamp(0.0, 1.0), |spec| spec.normalize(plain));
+        self.apply_normalized_parameter(id, norm, offset);
+    }
+
     fn reset_voices(&mut self) {
         self.input_events.clear();
         self.active_notes.clear();
@@ -756,11 +790,8 @@ impl OfflineHost for Vst3Instance {
     }
 
     fn set_parameter(&mut self, id: u32, value: f64) {
-        let norm = value.clamp(0.0, 1.0);
-        self.input_params.add_point(id, 0, norm);
-        if let Some(ctrl) = &self.core.controller {
-            unsafe { let _ = ctrl.setParamNormalized(id, norm); }
-        }
+        // `DO.RENDER` parameter lanes from `soraoto_dsl` (`phrasesOf`) carry native/plain values.
+        self.apply_plain_parameter(id, value, 0);
     }
 
     fn handle_event(&mut self, event: &TimelineEvent, frame_offset: u32) {
@@ -790,11 +821,7 @@ impl OfflineHost for Vst3Instance {
                 }
             }
             TimelineEvent::Parameter { id, value, .. } => {
-                let norm = value.clamp(0.0, 1.0);
-                self.input_params.add_point(id, offset, norm);
-                if let Some(ctrl) = &self.core.controller {
-                    unsafe { let _ = ctrl.setParamNormalized(id, norm); }
-                }
+                self.apply_plain_parameter(id, value, offset);
             }
         }
     }
@@ -892,7 +919,8 @@ impl OfflineHost for Vst3Instance {
 
 impl Instrument for Vst3Instance {
     fn set_parameter(&mut self, id: u32, value: f64) {
-        OfflineHost::set_parameter(self, id, value);
+        // `SET_PARAMETER_VALUES` from Web Player editor passes normalized `0.0..=1.0`.
+        self.apply_normalized_parameter(id, value, 0);
         // Apply immediately so subsequent `getState` reflects Web Player knob edits even before render.
         let mut l = [0.0f32; 1];
         let mut r = [0.0f32; 1];
@@ -935,6 +963,8 @@ impl Instrument for Vst3Instance {
                     unsafe { let _ = ctrl.setState(sref.as_ptr()); }
                 }
             }
+            self.overridden_params.clear();
+            self.warmed_up = false;
             self.last_state_hash = Some(state_hash(state));
             self.handler_events.lock().unwrap().dirty = false;
             let digest = self.current_state_digest();
@@ -1093,7 +1123,7 @@ impl Instrument for Vst3Instance {
     }
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
-        let plan = RenderPlan::parse(request)?;
+        let mut plan = RenderPlan::parse(request)?;
         if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
             self.configure_audio(plan.sample_rate)?;
         }
@@ -1103,8 +1133,29 @@ impl Instrument for Vst3Instance {
                 self.set_state("song", state)?;
             }
         }
+        plan.prune_default_lanes(&self.params_by_id, &mut self.overridden_params);
+
         self.reset_voices();
-        render_offline(self, &plan, call)
+        let mut sound = render_offline(self, &plan, call)?;
+
+        // Sample-based instruments (e.g. Spitfire LABS, Kontakt) may still be loading audio samples
+        // asynchronously right after instantiation or `setState`. Retry briefly before returning silence.
+        if plan.has_notes() && !self.warmed_up && sound_is_silent(&sound) {
+            for _ in 0..10 {
+                call.wanted()?;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                call.wanted()?;
+                self.reset_voices();
+                sound = render_offline(self, &plan, call)?;
+                if !sound_is_silent(&sound) {
+                    break;
+                }
+            }
+        }
+        if !sound_is_silent(&sound) {
+            self.warmed_up = true;
+        }
+        Ok(sound)
     }
 
     fn event(&mut self, event: &BlockEvent) {
@@ -1147,7 +1198,12 @@ pub fn make_instance(begin: &Begin) -> Answer<Box<dyn Instrument>> {
     let active = ACTIVE_PLUGIN
         .get()
         .ok_or_else(|| Failure::new(status::INTERNAL, "VST3 plugin not configured"))?;
-    Ok(Box::new(Vst3Instance::new(&active.info, active.program_change_param, begin)?))
+    Ok(Box::new(Vst3Instance::new(
+        &active.info,
+        active.params_by_id.clone(),
+        active.program_change_param,
+        begin,
+    )?))
 }
 
 #[cfg(test)]
@@ -1196,7 +1252,8 @@ mod tests {
             local: false,
             home: std::env::temp_dir().join(format!("soraoto_vst3_test_{}", std::process::id())),
         };
-        let mut inst = Vst3Instance::new(info, details.program_change_param, &begin)
+        let params_by_id: HashMap<u32, ParamSpec> = details.params.iter().map(|p| (p.id, p.clone())).collect();
+        let mut inst = Vst3Instance::new(info, params_by_id, details.program_change_param, &begin)
             .expect("instantiate discovered VST3 instrument");
 
         // Remote WebRTC connection must refuse native editor window.

@@ -1,7 +1,11 @@
 //! Offline rendering timeline and block driver shared by AU and VST3 hosts.
-use crate::audio::{encode_sound, sanitize};
+use crate::{
+    audio::{encode_sound, sanitize},
+    descriptor::ParamSpec,
+};
 use plugin::{Answer, Call, Sound, invalid};
 use protocol::Value;
+use std::collections::{HashMap, HashSet};
 
 /// Samples per audio processing block during offline rendering.
 pub const BLOCK_SIZE: usize = 512;
@@ -18,11 +22,12 @@ pub const SILENCE_THRESHOLD: f32 = 1.5848932e-5;
 /// Maximum phrase length accepted in a single render request (30 minutes).
 const MAX_PHRASE_SECONDS: f64 = 1800.0;
 
-/// Expression IDs from `soraoto_dsl` §29.6.
+/// Expression IDs from `soraoto_dsl` (`engine/compiler/plan.ts`).
 pub const EXPR_PITCH: i128 = 1;
-pub const EXPR_PRESSURE: i128 = 5;
-pub const EXPR_EXPRESSION: i128 = 6;
-pub const EXPR_MODULATION: i128 = 7;
+pub const EXPR_PRESSURE: i128 = 2;
+pub const EXPR_TIMBRE: i128 = 3;
+pub const EXPR_EXPRESSION: i128 = 4;
+pub const EXPR_PAN: i128 = 5;
 
 /// Sample-accurate event dispatched to an `OfflineHost`.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,13 +145,17 @@ impl RenderPlan {
                             let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
                             events.push(TimelineEvent::ChannelPressure { sample, channel, value: v });
                         }
+                        EXPR_TIMBRE => {
+                            let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
+                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 74, value: v });
+                        }
                         EXPR_EXPRESSION => {
                             let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
                             events.push(TimelineEvent::ControlChange { sample, channel, cc: 11, value: v });
                         }
-                        EXPR_MODULATION => {
-                            let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
-                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 1, value: v });
+                        EXPR_PAN => {
+                            let v = (((val.clamp(-1.0, 1.0) + 1.0) * 0.5) * 127.0).round() as u8;
+                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 10, value: v });
                         }
                         _ => {}
                     }
@@ -182,6 +191,50 @@ impl RenderPlan {
         };
 
         Ok(Self { sample_rate: rate, length: length_raw, events, state })
+    }
+
+    /// Returns whether this render plan contains at least one note-on event.
+    pub fn has_notes(&self) -> bool {
+        self.events.iter().any(|e| matches!(e, TimelineEvent::NoteOn { .. }))
+    }
+
+    /// Drops constant sample-0 parameter lanes that merely echo a parameter's factory default,
+    /// while preserving explicit Web Player edits, automation, and resets back to default.
+    ///
+    /// `soraoto_dsl` emits a lane for every parameter in `renderer.parameters`, filling untouched
+    /// parameters with `q.p.default`. Pruning untouched default lanes prevents clobbering both
+    /// plugin init patches (where `AudioUnitParameterInfo.defaultValue` can disagree with the live
+    /// patch) and saved native-editor / preset `song` states.
+    pub fn prune_default_lanes(&mut self, params: &HashMap<u32, ParamSpec>, overridden: &mut HashSet<u32>) {
+        let mut count_by_id: HashMap<u32, usize> = HashMap::new();
+        for ev in &self.events {
+            if let TimelineEvent::Parameter { id, .. } = *ev {
+                *count_by_id.entry(id).or_insert(0) += 1;
+            }
+        }
+        let mut next_overridden = HashSet::new();
+        self.events.retain(|ev| match *ev {
+            TimelineEvent::Parameter { sample: 0, id, value } if count_by_id.get(&id) == Some(&1) => {
+                let is_default = params.get(&id).is_some_and(|spec| {
+                    let def = spec.default_plain();
+                    let tol = 1e-5_f64.max(def.abs() * 1e-5);
+                    (value - def).abs() <= tol
+                });
+                if is_default {
+                    // Only re-apply default if this parameter was previously overridden on this instance.
+                    overridden.contains(&id)
+                } else {
+                    next_overridden.insert(id);
+                    true
+                }
+            }
+            TimelineEvent::Parameter { id, .. } => {
+                next_overridden.insert(id);
+                true
+            }
+            _ => true,
+        });
+        *overridden = next_overridden;
     }
 }
 
@@ -313,7 +366,7 @@ mod tests {
                     "velocity" => 0.75,
                     "curves" => vec![
                         map! { "expression" => 1u32, "points" => vec![Value::List(vec![200u32.into(), 1.0.into()])] },
-                        map! { "expression" => 6u32, "points" => vec![Value::List(vec![100u32.into(), 0.5.into()])] },
+                        map! { "expression" => 4u32, "points" => vec![Value::List(vec![100u32.into(), 0.5.into()])] },
                     ],
                 },
             ],
@@ -338,5 +391,61 @@ mod tests {
         assert_eq!(semitones_to_midi_pitch_bend(0.0, 2.0), 8192);
         assert_eq!(semitones_to_midi_pitch_bend(2.0, 2.0), 16383);
         assert_eq!(semitones_to_midi_pitch_bend(-2.0, 2.0), 1);
+    }
+
+    #[test]
+    fn prune_default_lanes_drops_constant_defaults_and_keeps_edits_and_automation() {
+        use crate::descriptor::ParamType;
+        let req = map! {
+            "sample_rate" => 48000.0,
+            "length" => 48000u32,
+            "notes" => Vec::<Value>::new(),
+            "parameters" => vec![
+                // Constant default (0.0 dB) -> pruned
+                map! { "id" => 1u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0), Value::from(0.0)] },
+                // Constant non-default (-6.0 dB) -> kept
+                map! { "id" => 2u32, "control_hz" => 50.0, "values" => vec![Value::from(-6.0), Value::from(-6.0)] },
+                // Automated starting at default -> kept
+                map! { "id" => 3u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0), Value::from(6.0)] },
+            ],
+        };
+        let mut plan = RenderPlan::parse(&req).unwrap();
+        let make_spec = |id: u32| ParamSpec {
+            id,
+            path: format!("p_{id}"),
+            name: format!("P{id}"),
+            unit_id: 0,
+            kind: ParamType::Float { min: -120.0, max: 40.0, default: 0.0, log: false },
+            unit: "db".into(),
+            read_only: false,
+            hidden: false,
+        };
+        let params: HashMap<u32, ParamSpec> = [1, 2, 3].into_iter().map(|id| (id, make_spec(id))).collect();
+        let mut overridden = HashSet::new();
+        plan.prune_default_lanes(&params, &mut overridden);
+        let ids: Vec<u32> = plan
+            .events
+            .iter()
+            .filter_map(|e| match *e {
+                TimelineEvent::Parameter { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![2, 3, 3]);
+        assert!(overridden.contains(&2) && overridden.contains(&3) && !overridden.contains(&1));
+
+        // Resetting param 2 back to default IS applied once, then removed from `overridden`.
+        let reset_req = map! {
+            "sample_rate" => 48000.0,
+            "length" => 48000u32,
+            "notes" => Vec::<Value>::new(),
+            "parameters" => vec![
+                map! { "id" => 2u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0)] },
+            ],
+        };
+        let mut reset_plan = RenderPlan::parse(&reset_req).unwrap();
+        reset_plan.prune_default_lanes(&params, &mut overridden);
+        assert_eq!(reset_plan.events.len(), 1);
+        assert!(!overridden.contains(&2));
     }
 }

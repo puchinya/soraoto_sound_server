@@ -734,13 +734,19 @@ async fn macos_au_dls_music_device_scans_renders_s24_states_and_cancels() {
     let call = site.send(CONTROL, inst, set_song).await;
     site.answer(call).await.unwrap();
 
-    // RENDER a real C4 note and check that valid non-silent S24 audio comes back.
+    // RENDER a real C4 note with plain parameter lanes (matching `soraoto_dsl` `phrasesOf`, where
+    // DLSMusicDevice Volume is `0.0` dB on `-120..40`) and check that loud S24 audio comes back.
     let note = map! { "start" => 0u32, "end" => 12000u32, "pitch" => 60.0, "velocity" => 0.9 };
     let render_req = map! {
         "sample_rate" => 48000.0,
         "length" => 12000u32,
         "notes" => vec![note],
-        "state" => song_state,
+        "parameters" => vec![
+            map! { "id" => 0u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0), Value::from(0.0)] },
+            map! { "id" => 1u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0), Value::from(0.0)] },
+            map! { "id" => 2u32, "control_hz" => 50.0, "values" => vec![Value::from(0.0), Value::from(0.0)] },
+        ],
+        "state" => Value::Null,
     };
     let call = site.send(RENDER, inst, render_req.encode()).await;
     let sound_bytes = site.answer(call).await.unwrap();

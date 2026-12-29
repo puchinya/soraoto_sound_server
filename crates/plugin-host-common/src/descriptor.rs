@@ -65,6 +65,54 @@ impl ParamSpec {
         }
     }
 
+    /// Converts a native/plain value (from `DO.RENDER` `parameters[].values`) into normalized `0.0..=1.0`.
+    pub fn normalize(&self, plain: f64) -> f64 {
+        if !plain.is_finite() {
+            return 0.0;
+        }
+        match &self.kind {
+            ParamType::Float { min, max, log, .. } => {
+                if *max <= *min {
+                    return 0.0;
+                }
+                let v = plain.clamp(*min, *max);
+                if *log && *min > 0.0 {
+                    ((v / min).ln() / (max / min).ln()).clamp(0.0, 1.0)
+                } else {
+                    ((v - min) / (max - min)).clamp(0.0, 1.0)
+                }
+            }
+            ParamType::Int { min, max, .. } => {
+                if max <= min {
+                    return 0.0;
+                }
+                let lo = *min as f64;
+                let hi = *max as f64;
+                ((plain.clamp(lo, hi) - lo) / (hi - lo)).clamp(0.0, 1.0)
+            }
+            ParamType::Bool { .. } => {
+                if plain >= 0.5 { 1.0 } else { 0.0 }
+            }
+            ParamType::Enum { values, .. } => {
+                if values.len() <= 1 {
+                    0.0
+                } else {
+                    (plain.clamp(0.0, (values.len() - 1) as f64) / (values.len() - 1) as f64).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+
+    /// Returns this parameter's default value in native/plain numeric units (matching `phrasesOf` in `soraoto_dsl`).
+    pub fn default_plain(&self) -> f64 {
+        match &self.kind {
+            ParamType::Float { default, .. } => *default,
+            ParamType::Int { default, .. } => *default as f64,
+            ParamType::Bool { default } => if *default { 1.0 } else { 0.0 },
+            ParamType::Enum { values, default } => values.iter().position(|v| v == default).unwrap_or(0) as f64,
+        }
+    }
+
     pub fn to_cbor(&self) -> Value {
         let (ty, default_val, min_val, max_val, enum_vals, scale_kind, is_list) = match &self.kind {
             ParamType::Float { min, max, default, log } => (
@@ -507,5 +555,21 @@ mod tests {
         };
         let mid = log_param.denormalize(0.5);
         assert!((mid - (20.0f64 * 20000.0).sqrt()).abs() < 1e-3);
+        assert!((log_param.normalize(mid) - 0.5).abs() < 1e-6);
+        assert_eq!(log_param.default_plain(), 1000.0);
+
+        let vol_param = ParamSpec {
+            id: 1,
+            path: "volume".into(),
+            name: "Volume".into(),
+            unit_id: 0,
+            kind: ParamType::Float { min: -120.0, max: 40.0, default: 0.0, log: false },
+            unit: "db".into(),
+            read_only: false,
+            hidden: false,
+        };
+        assert!((vol_param.normalize(0.0) - 0.75).abs() < 1e-6);
+        assert!((vol_param.denormalize(0.75) - 0.0).abs() < 1e-6);
+        assert_eq!(vol_param.default_plain(), 0.0);
     }
 }

@@ -12,6 +12,15 @@ pub fn sanitize(sample: f32) -> f32 {
     if sample.is_finite() { sample } else { 0.0 }
 }
 
+/// Returns `true` when every sample in `sound` is effectively silent (below `-96 dBFS`).
+pub fn sound_is_silent(sound: &Sound) -> bool {
+    match &sound.samples {
+        Samples::S16(chs) => chs.iter().all(|c| c.iter().all(|&s| s.abs() <= 1)),
+        Samples::S24(chs) => chs.iter().all(|c| c.iter().all(|&s| s.abs() <= 133)),
+        Samples::F32(chs) => chs.iter().all(|c| c.iter().all(|&s| sanitize(s).abs() < 1.5848932e-5)),
+    }
+}
+
 /// Converts stereo `f32` audio into a `protocol::sound::Sound`:
 ///
 /// 1. Replaces non-finite values (`NaN` / `±Inf`) with `0.0`.
