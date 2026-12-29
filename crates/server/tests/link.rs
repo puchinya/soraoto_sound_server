@@ -159,8 +159,13 @@ async fn start(name: &str) -> Server {
     Server { own: run(&home).await, broker, home }
 }
 async fn run(home: &PathBuf) -> RunningServer {
-    let tone = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server")).with_file_name(format!("tone{}", std::env::consts::EXE_SUFFIX));
-    RunningServer::start(Options { port: Some(0), home: Some(home.clone()), plugins: vec![tone], ..Default::default() }).await.unwrap()
+    let bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"));
+    let tone = bin_dir.with_file_name(format!("tone{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(target_os = "macos")]
+    let au_host = Some(bin_dir.with_file_name(format!("soraoto-au{}", std::env::consts::EXE_SUFFIX)));
+    #[cfg(not(target_os = "macos"))]
+    let au_host = None;
+    RunningServer::start(Options { port: Some(0), home: Some(home.clone()), plugins: vec![tone], au_host, ..Default::default() }).await.unwrap()
 }
 async fn until(what: &str, f: impl Fn() -> bool) {
     timeout(WAIT, async {
@@ -389,6 +394,32 @@ async fn a_device_pairs_sings_comes_again_and_goes() {
     let user_state = Value::decode(&a.answer(call).await.unwrap()).unwrap();
     assert!(!user_state.get("state").get("local").bool());
     a.ask(DESTROY, map! { "instance" => ed }).await.unwrap();
+
+    // On macOS, a remote WebRTC client can use AU custom GUI (audition/parameters) while `open_editor` is refused and idle polling stays off.
+    #[cfg(target_os = "macos")]
+    {
+        s.own.app.set_au(true).await.unwrap();
+        let dls_id = "au.aumu.646c7320.6170706c";
+        let au_ed = a.ask(CREATE, map! { "plugin" => dls_id }).await.unwrap().get("instance").int().unwrap() as u32;
+        let au_cfg = [&2i32.to_le_bytes()[..], &map! { "sample_rate" => 48000.0, "role" => "editor", "local" => true }.encode()].concat();
+        let call = a.send(protocol::instance::CONTROL, au_ed, au_cfg).await;
+        a.answer(call).await.unwrap();
+
+        let open_cmd = [&42i32.to_le_bytes()[..], &map! { "id" => "open_editor", "arguments" => Vec::<Value>::new() }.encode()].concat();
+        let call = a.send(protocol::instance::CONTROL, au_ed, open_cmd).await;
+        assert_eq!(a.answer(call).await.unwrap_err().0, status::UNSUPPORTED);
+
+        let audition = [&42i32.to_le_bytes()[..], &map! { "id" => "audition", "arguments" => vec![Value::from(60u32)] }.encode()].concat();
+        let call = a.send(protocol::instance::CONTROL, au_ed, audition).await;
+        a.answer(call).await.unwrap();
+
+        let get_ui = [&44i32.to_le_bytes()[..], &Value::Null.encode()].concat();
+        let call = a.send(protocol::instance::CONTROL, au_ed, get_ui).await;
+        let ui_out = Value::decode(&a.answer(call).await.unwrap()).unwrap();
+        assert!(ui_out.get("actions").list().iter().any(|x| x.get("kind").text() == Some("note_on")));
+        assert_eq!(*ui_out.get("next_timer_ms"), Value::Null);
+        a.ask(DESTROY, map! { "instance" => au_ed }).await.unwrap();
+    }
 
     let v = a.ask(LIST_GRANTS, Value::Null).await.unwrap();
     assert!(v.get("grants").list().len() == 1 && v.get("grants").list()[0].get("own").bool() && v.get("grants").list()[0].get("kind").text() == Some("device"));

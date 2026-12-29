@@ -1,8 +1,9 @@
-//! Shared offline rendering, WebRTC audio encoding, state storage, and descriptor helpers for external plugin hosts (AU / VST3).
+//! Shared offline rendering, WebRTC audio encoding, state storage, descriptor, and dynamic `.soraotoui` helpers for external plugin hosts (AU / VST3).
 pub mod audio;
 pub mod descriptor;
 pub mod state;
 pub mod timeline;
+pub mod ui;
 
 pub use audio::encode_sound;
 pub use state::{INLINE_STATE_LIMIT, StateStore};

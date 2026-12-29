@@ -12,3 +12,10 @@ path = "src/main.rs"
 plugin.workspace = true
 plugin-host-common = { path = "../plugin-host-common" }
 protocol.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSURL"] }

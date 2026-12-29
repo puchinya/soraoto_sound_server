@@ -1,23 +1,29 @@
-//! macOS Audio Unit (AU) scanning, instantiation, ClassInfo state serialization, and offline rendering.
-use crate::ffi::*;
+//! macOS Audio Unit (AU) scanning, parameter/preset extraction, ClassInfo state sync, and offline rendering.
+use crate::{editor, ffi::*};
 use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event, unsupported};
 use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
-    descriptor::PluginMeta,
+    descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
     render_offline,
     state::state_hash,
     timeline::semitones_to_midi_pitch_bend,
 };
 use protocol::{Failure, Value, map, status};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
-    ffi::c_void,
-    mem::size_of,
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::{CStr, c_void},
+    mem::{MaybeUninit, size_of},
     ptr,
-    sync::OnceLock,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const MAX_FRAMES_PER_SLICE: u32 = 4096;
+const MAX_INSPECTED_PARAMS: usize = 1024;
+static NEXT_INSTANCE_KEY: AtomicU64 = AtomicU64::new(1);
 
 /// Metadata for a single discovered Audio Unit instrument.
 #[derive(Clone, Debug)]
@@ -39,12 +45,34 @@ impl AuInfo {
             format: "au",
         }
     }
+
+    pub fn window_title(&self) -> String {
+        if self.vendor.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}: {}", self.vendor, self.name)
+        }
+    }
 }
 
-static ACTIVE_INFO: OnceLock<AuInfo> = OnceLock::new();
+/// Extracted detailed AU metadata (parameter clumps, typed parameters, factory presets).
+#[derive(Clone, Debug, Default)]
+pub struct AuDetails {
+    pub units: Vec<UnitSpec>,
+    pub params: Vec<ParamSpec>,
+    pub presets: Vec<PresetSpec>,
+}
 
-pub fn set_active_info(info: AuInfo) {
-    let _ = ACTIVE_INFO.set(info);
+struct ActivePlugin {
+    info: AuInfo,
+    params_by_id: HashMap<u32, ParamSpec>,
+}
+
+static ACTIVE_PLUGIN: OnceLock<ActivePlugin> = OnceLock::new();
+
+pub fn set_active_plugin(info: AuInfo, details: &AuDetails) {
+    let params_by_id = details.params.iter().map(|p| (p.id, p.clone())).collect();
+    let _ = ACTIVE_PLUGIN.set(ActivePlugin { info, params_by_id });
 }
 
 /// Formats an `AudioComponentDescription` into canonical `au.<type>.<subtype-hex>.<mfr-hex>` ID.
@@ -129,7 +157,6 @@ fn inspect_component(comp: AudioComponent) -> Option<AuInfo> {
         "0.0.0".to_string()
     };
 
-    // Zero flags for lookup reproducibility.
     desc.component_flags = 0;
     desc.component_flags_mask = 0;
     Some(AuInfo { id, name, vendor, version, desc })
@@ -192,24 +219,305 @@ pub fn scan_cbor() -> Vec<u8> {
     .encode()
 }
 
+#[allow(non_upper_case_globals)]
+fn map_au_unit(unit: u32) -> &'static str {
+    match unit {
+        kAudioUnitParameterUnit_Boolean | kAudioUnitParameterUnit_Indexed => "none",
+        kAudioUnitParameterUnit_Percent => "percent",
+        kAudioUnitParameterUnit_Seconds => "seconds",
+        kAudioUnitParameterUnit_Hertz => "hz",
+        kAudioUnitParameterUnit_Cents => "cents",
+        kAudioUnitParameterUnit_RelativeSemiTones => "semitones",
+        kAudioUnitParameterUnit_Decibels => "db",
+        kAudioUnitParameterUnit_Degrees => "degrees",
+        kAudioUnitParameterUnit_Milliseconds => "ms",
+        _ => "norm",
+    }
+}
+
+fn query_value_strings(unit: AudioUnit, param_id: AudioUnitParameterID) -> Vec<String> {
+    let mut array: CFArrayRef = ptr::null();
+    let mut size = size_of::<CFArrayRef>() as u32;
+    let st = unsafe {
+        AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_ParameterValueStrings,
+            kAudioUnitScope_Global,
+            param_id,
+            &mut array as *mut CFArrayRef as *mut c_void,
+            &mut size,
+        )
+    };
+    if st != 0 {
+        return Vec::new();
+    }
+    let Some(owned) = (unsafe { CfOwned::from_raw(array) }) else {
+        return Vec::new();
+    };
+    let count = unsafe { CFArrayGetCount(owned.as_ptr()) };
+    let mut out = Vec::with_capacity(count.max(0) as usize);
+    for i in 0..count {
+        let cf_str = unsafe { CFArrayGetValueAtIndex(owned.as_ptr(), i) } as CFStringRef;
+        if let Some(s) = unsafe { cfstring_to_string(cf_str) } {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn query_clump_name(unit: AudioUnit, clump_id: u32) -> String {
+    let mut name_info = AudioUnitParameterNameInfo {
+        in_id: clump_id,
+        in_desired_length: -1,
+        out_name: ptr::null(),
+    };
+    let mut size = size_of::<AudioUnitParameterNameInfo>() as u32;
+    let st = unsafe {
+        AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_ParameterClumpName,
+            kAudioUnitScope_Global,
+            0,
+            &mut name_info as *mut AudioUnitParameterNameInfo as *mut c_void,
+            &mut size,
+        )
+    };
+    if st == 0
+        && let Some(owned) = (unsafe { CfOwned::from_raw(name_info.out_name) })
+        && let Some(name) = (unsafe { cfstring_to_string(owned.as_ptr()) })
+        && !name.is_empty()
+    {
+        return name;
+    }
+    format!("Group {clump_id}")
+}
+
+fn query_factory_presets(unit: AudioUnit) -> Vec<PresetSpec> {
+    let mut array: CFArrayRef = ptr::null();
+    let mut size = size_of::<CFArrayRef>() as u32;
+    let st = unsafe {
+        AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_FactoryPresets,
+            kAudioUnitScope_Global,
+            0,
+            &mut array as *mut CFArrayRef as *mut c_void,
+            &mut size,
+        )
+    };
+    if st != 0 {
+        return Vec::new();
+    }
+    let Some(owned) = (unsafe { CfOwned::from_raw(array) }) else {
+        return Vec::new();
+    };
+    let count = unsafe { CFArrayGetCount(owned.as_ptr()) };
+    let mut out = Vec::with_capacity(count.max(0) as usize);
+    for i in 0..count {
+        let raw = unsafe { CFArrayGetValueAtIndex(owned.as_ptr(), i) } as *const AUPreset;
+        if raw.is_null() {
+            continue;
+        }
+        let preset = unsafe { *raw };
+        let name = unsafe { cfstring_to_string(preset.preset_name) }
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Preset {}", preset.preset_number));
+        out.push(PresetSpec { id: preset.preset_number, name });
+    }
+    out
+}
+
+/// Instantiates a short-lived AU to extract its global parameters, parameter clumps, and factory presets.
+#[allow(non_upper_case_globals)]
+pub fn inspect_details(info: &AuInfo) -> AuDetails {
+    let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &info.desc) };
+    if comp.is_null() {
+        return AuDetails::default();
+    }
+    let mut unit: AudioComponentInstance = ptr::null_mut();
+    if unsafe { AudioComponentInstanceNew(comp, &mut unit) } != 0 || unit.is_null() {
+        return AuDetails::default();
+    }
+    struct Guard(AudioUnit);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { AudioComponentInstanceDispose(self.0) };
+            }
+        }
+    }
+    let _guard = Guard(unit);
+
+    let mut list_size: u32 = 0;
+    let mut writable: u8 = 0;
+    let mut param_ids: Vec<AudioUnitParameterID> = Vec::new();
+    if unsafe {
+        AudioUnitGetPropertyInfo(
+            unit,
+            kAudioUnitProperty_ParameterList,
+            kAudioUnitScope_Global,
+            0,
+            &mut list_size,
+            &mut writable,
+        )
+    } == 0
+        && list_size >= size_of::<AudioUnitParameterID>() as u32
+    {
+        let count = (list_size as usize / size_of::<AudioUnitParameterID>()).min(MAX_INSPECTED_PARAMS);
+        param_ids.resize(count, 0);
+        let mut actual = (count * size_of::<AudioUnitParameterID>()) as u32;
+        if unsafe {
+            AudioUnitGetProperty(
+                unit,
+                kAudioUnitProperty_ParameterList,
+                kAudioUnitScope_Global,
+                0,
+                param_ids.as_mut_ptr() as *mut c_void,
+                &mut actual,
+            )
+        } == 0
+        {
+            param_ids.truncate(actual as usize / size_of::<AudioUnitParameterID>());
+        } else {
+            param_ids.clear();
+        }
+    }
+
+    let mut used_paths = HashSet::new();
+    let mut clumps: BTreeMap<u32, String> = BTreeMap::new();
+    let mut params = Vec::with_capacity(param_ids.len());
+
+    for pid in param_ids {
+        let mut raw_info = MaybeUninit::<AudioUnitParameterInfo>::zeroed();
+        let mut info_size = size_of::<AudioUnitParameterInfo>() as u32;
+        if unsafe {
+            AudioUnitGetProperty(
+                unit,
+                kAudioUnitProperty_ParameterInfo,
+                kAudioUnitScope_Global,
+                pid,
+                raw_info.as_mut_ptr() as *mut c_void,
+                &mut info_size,
+            )
+        } != 0
+        {
+            continue;
+        }
+        let pinfo = unsafe { raw_info.assume_init() };
+
+        // Extract display name and release CFString only when `CFNameRelease` flag is set.
+        let cf_name = if (pinfo.flags & kAudioUnitParameterFlag_HasCFNameString) != 0 && !pinfo.cf_name_string.is_null() {
+            let s = unsafe { cfstring_to_string(pinfo.cf_name_string) };
+            if (pinfo.flags & kAudioUnitParameterFlag_CFNameRelease) != 0 {
+                unsafe { CFRelease(pinfo.cf_name_string) };
+            }
+            s
+        } else {
+            None
+        };
+        let c_name = {
+            let nul = pinfo.name.iter().position(|&c| c == 0).unwrap_or(pinfo.name.len());
+            let bytes: Vec<u8> = pinfo.name[..nul].iter().map(|&c| c as u8).collect();
+            CStr::from_bytes_with_nul(&[bytes.as_slice(), &[0]].concat())
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                .map(str::to_string)
+                .unwrap_or_default()
+        };
+        let display_name = cf_name.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            if c_name.is_empty() { format!("Parameter {pid}") } else { c_name }
+        });
+        let path = sanitize_param_path(&display_name, pid, &mut used_paths);
+
+        let unit_id = if (pinfo.flags & kAudioUnitParameterFlag_HasClump) != 0 && pinfo.clump_id != 0 {
+            clumps.entry(pinfo.clump_id).or_insert_with(|| query_clump_name(unit, pinfo.clump_id));
+            pinfo.clump_id
+        } else {
+            0
+        };
+
+        let mut min_v = pinfo.min_value as f64;
+        let mut max_v = pinfo.max_value as f64;
+        if !min_v.is_finite() {
+            min_v = 0.0;
+        }
+        if !max_v.is_finite() || max_v < min_v {
+            max_v = min_v + 1.0;
+        }
+        let default_v = if pinfo.default_value.is_finite() {
+            (pinfo.default_value as f64).clamp(min_v, max_v)
+        } else {
+            min_v
+        };
+
+        let kind = match pinfo.unit {
+            kAudioUnitParameterUnit_Boolean => ParamType::Bool { default: default_v >= 0.5 },
+            kAudioUnitParameterUnit_Indexed => {
+                let strings = query_value_strings(unit, pid);
+                if !strings.is_empty() {
+                    let idx = (default_v.round() as isize - min_v.round() as isize).clamp(0, strings.len() as isize - 1) as usize;
+                    ParamType::Enum { default: strings[idx].clone(), values: strings }
+                } else {
+                    ParamType::Int { min: min_v.round() as i64, max: max_v.round() as i64, default: default_v.round() as i64 }
+                }
+            }
+            _ => {
+                let is_log = (pinfo.flags & kAudioUnitParameterFlag_DisplayMask) == kAudioUnitParameterFlag_DisplayLogarithmic && min_v > 0.0 && max_v > min_v;
+                ParamType::Float { min: min_v, max: max_v, default: default_v, log: is_log }
+            }
+        };
+
+        params.push(ParamSpec {
+            id: pid,
+            path,
+            name: display_name,
+            unit_id,
+            kind,
+            unit: map_au_unit(pinfo.unit).to_string(),
+            read_only: (pinfo.flags & kAudioUnitParameterFlag_IsWritable) == 0,
+            hidden: false,
+        });
+    }
+
+    let units: Vec<UnitSpec> = clumps
+        .into_iter()
+        .map(|(id, name)| UnitSpec { id, parent_id: Some(0), name })
+        .collect();
+    let presets = query_factory_presets(unit);
+
+    AuDetails { units, params, presets }
+}
+
 fn os_err(what: &str, code: OSStatus) -> Failure {
     Failure::new(status::INTERNAL, format!("{what} failed (OSStatus {code})"))
 }
 
-/// Live headless Audio Unit instance for one `soraoto_sound_server` plugin instance.
+struct UiState {
+    editor_open: bool,
+    last_synced_hash: Option<[u8; 32]>,
+    pending_actions: Vec<Value>,
+}
+
+/// Live Audio Unit instance for one `soraoto_sound_server` plugin instance.
 pub struct AuInstance {
+    instance_key: u64,
+    title: String,
     unit: AudioUnit,
     sample_rate: f64,
     initialized: bool,
     local: bool,
+    params_by_id: HashMap<u32, ParamSpec>,
     store: StateStore,
     last_state_hash: Option<[u8; 32]>,
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
+    ui: Mutex<UiState>,
 }
 
 impl Drop for AuInstance {
     fn drop(&mut self) {
+        // Close native NSWindow synchronously BEFORE disposing the underlying AudioUnit.
+        editor::close_editor_window(self.instance_key);
         if !self.unit.is_null() {
             if self.initialized {
                 unsafe { AudioUnitUninitialize(self.unit) };
@@ -221,7 +529,7 @@ impl Drop for AuInstance {
 }
 
 impl AuInstance {
-    pub fn new(info: &AuInfo, begin: &Begin) -> Answer<Self> {
+    pub fn new(info: &AuInfo, params_by_id: HashMap<u32, ParamSpec>, begin: &Begin) -> Answer<Self> {
         let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &info.desc) };
         if comp.is_null() {
             return Err(Failure::new(status::ASSET_UNAVAILABLE, format!("Audio Unit {} is not installed", info.id)));
@@ -238,14 +546,22 @@ impl AuInstance {
             48000.0
         };
         let mut inst = Self {
+            instance_key: NEXT_INSTANCE_KEY.fetch_add(1, Ordering::Relaxed),
+            title: info.window_title(),
             unit,
             sample_rate: rate,
             initialized: false,
             local: begin.local,
+            params_by_id,
             store: StateStore::new("au", begin.home.clone()),
             last_state_hash: None,
             sample_cursor: 0,
             active_notes: HashMap::new(),
+            ui: Mutex::new(UiState {
+                editor_open: false,
+                last_synced_hash: None,
+                pending_actions: Vec::new(),
+            }),
         };
         inst.configure_audio(rate)?;
         Ok(inst)
@@ -257,7 +573,6 @@ impl AuInstance {
             self.initialized = false;
         }
 
-        // Request offline rendering mode where supported (ignore errors on units that don't expose it).
         let offline: u32 = 1;
         unsafe {
             let _ = AudioUnitSetProperty(
@@ -388,6 +703,10 @@ impl AuInstance {
         Ok(slice.to_vec())
     }
 
+    fn current_plist_hash(&self) -> Option<[u8; 32]> {
+        self.get_class_info_plist().ok().map(|b| Sha256::digest(&b).into())
+    }
+
     fn set_class_info_plist(&mut self, bytes: &[u8]) -> Answer<()> {
         let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
         let Some(data_owned) = (unsafe { CfOwned::from_raw(data) }) else {
@@ -431,13 +750,23 @@ impl AuInstance {
     }
 
     fn reset_voices(&mut self) {
-        self.midi(0xB0, 120, 0, 0); // All Sound Off
-        self.midi(0xB0, 123, 0, 0); // All Notes Off
-        self.midi(0xE0, 0, 64, 0); // Pitch Bend center (8192)
+        self.midi(0xB0, 120, 0, 0);
+        self.midi(0xB0, 123, 0, 0);
+        self.midi(0xE0, 0, 64, 0);
         unsafe {
             let _ = AudioUnitReset(self.unit, kAudioUnitScope_Global, 0);
         }
         self.active_notes.clear();
+    }
+
+    fn apply_normalized_parameter(&mut self, id: u32, normalized: f64) {
+        let native = self
+            .params_by_id
+            .get(&id)
+            .map_or(normalized, |spec| spec.denormalize(normalized));
+        unsafe {
+            let _ = AudioUnitSetParameter(self.unit, id, kAudioUnitScope_Global, 0, native as f32, 0);
+        }
     }
 }
 
@@ -455,9 +784,7 @@ impl OfflineHost for AuInstance {
     }
 
     fn set_parameter(&mut self, id: u32, value: f64) {
-        unsafe {
-            let _ = AudioUnitSetParameter(self.unit, id, kAudioUnitScope_Global, 0, value as f32, 0);
-        }
+        self.apply_normalized_parameter(id, value);
     }
 
     fn handle_event(&mut self, event: &TimelineEvent, frame_offset: u32) {
@@ -514,7 +841,13 @@ impl OfflineHost for AuInstance {
 
 impl Instrument for AuInstance {
     fn set_parameter(&mut self, id: u32, value: f64) {
-        OfflineHost::set_parameter(self, id, value);
+        self.apply_normalized_parameter(id, value);
+        // Keep synced baseline aligned so a Web Player edit isn't echoed back as a native edit.
+        let hash = self.current_plist_hash();
+        let mut ui = self.ui.lock().unwrap();
+        if hash.is_some() {
+            ui.last_synced_hash = hash;
+        }
     }
 
     fn check_state(&self, target: &str, state: &Value) -> Vec<(String, String)> {
@@ -528,6 +861,8 @@ impl Instrument for AuInstance {
         if let Some((bytes, _)) = self.store.decode(state)? {
             self.set_class_info_plist(&bytes)?;
             self.last_state_hash = Some(state_hash(state));
+            let plist_hash = self.current_plist_hash();
+            self.ui.lock().unwrap().last_synced_hash = plist_hash;
         }
         Ok(())
     }
@@ -551,16 +886,109 @@ impl Instrument for AuInstance {
         self.store.files()
     }
 
-    fn command(&mut self, id: &str, _arguments: &[Value], _call: &Call) -> Answer {
+    fn command(&mut self, id: &str, arguments: &[Value], _call: &Call) -> Answer {
         match id {
             "open_editor" => {
                 if !self.local {
-                    Err(Failure::new(status::UNSUPPORTED, "native plugin editor is only available on local connections"))
-                } else {
-                    Err(Failure::new(status::UNSUPPORTED, "native AU editor window is not enabled in this headless build"))
+                    return Err(Failure::new(
+                        status::UNSUPPORTED,
+                        "native plugin editor is only available on local connections",
+                    ));
                 }
+                editor::open_editor_window(self.instance_key, self.unit, &self.title)
+                    .map_err(|e| Failure::new(status::INTERNAL, e))?;
+                let hash = self.current_plist_hash();
+                let mut ui = self.ui.lock().unwrap();
+                ui.editor_open = true;
+                ui.last_synced_hash = hash;
+                Ok(())
+            }
+            "audition" => {
+                let pitch = arguments
+                    .first()
+                    .and_then(Value::int)
+                    .unwrap_or(60)
+                    .clamp(0, 127) as u32;
+                let mut ui = self.ui.lock().unwrap();
+                ui.pending_actions.push(map! { "kind" => "note_on", "pitch" => pitch, "velocity" => 0.85 });
+                Ok(())
+            }
+            "load_preset" => {
+                let preset_id = arguments
+                    .first()
+                    .and_then(Value::int)
+                    .ok_or_else(|| plugin::invalid("missing preset id"))? as i32;
+                let preset = AUPreset { preset_number: preset_id, preset_name: ptr::null() };
+                let st = unsafe {
+                    AudioUnitSetProperty(
+                        self.unit,
+                        kAudioUnitProperty_PresentPreset,
+                        kAudioUnitScope_Global,
+                        0,
+                        &preset as *const AUPreset as *const c_void,
+                        size_of::<AUPreset>() as u32,
+                    )
+                };
+                if st != 0 {
+                    return Err(os_err("AudioUnitSetProperty(PresentPreset)", st));
+                }
+                let hash = self.current_plist_hash();
+                let mut ui = self.ui.lock().unwrap();
+                ui.last_synced_hash = hash;
+                ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
+                Ok(())
             }
             _ => unsupported("this command"),
+        }
+    }
+
+    fn ui_events(&mut self, _events: &[Value]) -> Answer {
+        if !self.local {
+            return Ok(());
+        }
+        let open = editor::is_window_open(self.instance_key);
+        let current_hash = if open { self.current_plist_hash() } else { None };
+        let mut ui = self.ui.lock().unwrap();
+        ui.editor_open = open;
+        if open && let Some(hash) = current_hash {
+            if ui.last_synced_hash.is_some_and(|prev| prev != hash) {
+                ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
+            }
+            ui.last_synced_hash = Some(hash);
+        }
+        Ok(())
+    }
+
+    fn ui_output(&self) -> Value {
+        let mut ui = self.ui.lock().unwrap();
+        let actions = std::mem::take(&mut ui.pending_actions);
+        let label = if !self.local {
+            "遠隔接続中: プリセット・パラメータから編集できます（ネイティブ画面はローカル専用）"
+        } else if ui.editor_open {
+            "ネイティブ画面を開いています（音色の変更を自動同期中）"
+        } else {
+            "ローカル接続: 「プラグイン画面を開く」でネイティブ画面を表示できます"
+        };
+        let next_timer_ms = if !self.local {
+            Value::Null
+        } else if ui.editor_open {
+            Value::from(250u32)
+        } else {
+            Value::from(1000u32)
+        };
+        let drawing = map! {
+            "canvas" => "status",
+            "cursor" => "default",
+            "commands" => vec![
+                Value::List(vec!["fill".into(), 0x26262bffu32.into()]),
+                Value::List(vec!["text".into(), label.into(), 8.0.into(), 18.0.into(), 12.0.into(), 400u32.into(), "left".into()]),
+            ],
+            "regions" => Vec::<Value>::new(),
+        };
+        map! {
+            "actions" => actions,
+            "drawings" => vec![drawing],
+            "next_timer_ms" => next_timer_ms,
         }
     }
 
@@ -616,10 +1044,10 @@ impl Instrument for AuInstance {
 }
 
 pub fn make_instance(begin: &Begin) -> Answer<Box<dyn Instrument>> {
-    let info = ACTIVE_INFO
+    let active = ACTIVE_PLUGIN
         .get()
         .ok_or_else(|| Failure::new(status::INTERNAL, "AU component not configured"))?;
-    Ok(Box::new(AuInstance::new(info, begin)?))
+    Ok(Box::new(AuInstance::new(&active.info, active.params_by_id.clone(), begin)?))
 }
 
 #[cfg(test)]
@@ -650,8 +1078,23 @@ mod tests {
     }
 
     #[test]
+    fn inspects_dls_parameters_and_generates_valid_soraotoui() {
+        let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        assert!(!details.params.is_empty(), "DLSMusicDevice should expose global parameters");
+        let ui = plugin_host_common::ui::generate_soraotoui(&info.to_plugin_meta(), &details.units, &details.params, &details.presets);
+        assert!(ui.starts_with("ui "));
+        assert!(ui.contains("use plugin"));
+        assert!(ui.contains("presets { save: true"));
+        assert!(ui.contains("open_editor()"));
+        assert!(ui.contains("canvas status"));
+    }
+
+    #[test]
     fn dls_music_device_renders_non_silent_s24_and_roundtrips_state() {
         let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        let params_by_id: HashMap<u32, ParamSpec> = details.params.iter().map(|p| (p.id, p.clone())).collect();
         let cfg = map! { "sample_rate" => 48000.0, "role" => "processor" };
         let begin = Begin {
             config: &cfg,
@@ -660,7 +1103,7 @@ mod tests {
             local: true,
             home: std::env::temp_dir().join(format!("soraoto_au_test_{}", std::process::id())),
         };
-        let mut inst = AuInstance::new(&info, &begin).expect("instantiate DLSMusicDevice");
+        let mut inst = AuInstance::new(&info, params_by_id, &begin).expect("instantiate DLSMusicDevice");
 
         // ClassInfo state roundtrip.
         let state = inst.state("song");

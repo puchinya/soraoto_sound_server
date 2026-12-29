@@ -1,13 +1,15 @@
-//! `soraoto-au`: macOS Audio Unit (AU) scanner and isolated per-plugin host process.
+//! `soraoto-au`: macOS Audio Unit (AU) scanner and isolated per-plugin host process (with AppKit native editor support).
 #[cfg(target_os = "macos")]
 mod au;
+#[cfg(target_os = "macos")]
+mod editor;
 #[cfg(target_os = "macos")]
 mod ffi;
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use plugin_host_common::descriptor::{build_descriptor, build_minimal_archive};
-    use std::{borrow::Cow, io::Write};
+    use plugin_host_common::descriptor::{build_full_descriptor, build_ui_archive};
+    use std::{borrow::Cow, io::Write, thread};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--scan") {
@@ -26,16 +28,29 @@ fn main() {
         std::process::exit(1);
     };
 
+    let details = au::inspect_details(&info);
     let meta = info.to_plugin_meta();
-    let descriptor = build_descriptor(&meta, Vec::new()).encode();
-    let archive = build_minimal_archive(&meta);
-    au::set_active_info(info);
+    let descriptor = build_full_descriptor(&meta, &details.units, &details.params, &details.presets).encode();
+    let archive = build_ui_archive(&meta, &details.units, &details.params, &details.presets);
+    au::set_active_plugin(info, &details);
 
-    plugin::main(plugin::Program {
+    let program = plugin::Program {
         descriptor: Cow::Owned(descriptor),
         archive: Cow::Owned(archive),
         make: au::make_instance,
+    };
+
+    // `--describe` runs headless and exits immediately without starting AppKit.
+    if args.iter().any(|a| a == "--describe") {
+        plugin::main(program);
+        return;
+    }
+
+    // Live host mode: pipe & rendering run on a worker thread while AppKit owns the main thread.
+    thread::spawn(move || {
+        plugin::main(program);
     });
+    editor::run_appkit_main_loop();
 }
 
 #[cfg(not(target_os = "macos"))]
