@@ -96,6 +96,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>スマホと直接つなぐために使います。許可しないと、同じネットワークのスマホとも中継が必要になることがあります。</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
