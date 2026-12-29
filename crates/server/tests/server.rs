@@ -683,11 +683,44 @@ async fn macos_au_dls_music_device_scans_renders_s24_states_and_cancels() {
         "Apple DLSMusicDevice ({dls_id}) should be discovered by soraoto-au --scan"
     );
 
-    // Instantiate & configure DLSMusicDevice.
+    // Instantiate & configure DLSMusicDevice (processor + editor simultaneously).
     let inst = site.ask(CREATE, map! { "plugin" => dls_id }).await.unwrap().get("instance").int().unwrap() as u32;
     let cfg = [&2i32.to_le_bytes()[..], &map! { "sample_rate" => 48000.0, "role" => "processor" }.encode()].concat();
     let call = site.send(CONTROL, inst, cfg).await;
     site.answer(call).await.unwrap();
+
+    // Verify dynamic descriptor has real extracted parameters and GET_ARCHIVE has valid `/ui/main.soraotoui`.
+    let listed_detailed = site.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    let dls_entry = listed_detailed.get("plugins").list().iter().find(|p| p.get("id").text() == Some(dls_id)).unwrap();
+    let dls_desc = Value::decode(dls_entry.get("descriptor").bytes().unwrap()).unwrap();
+    let first_param_id = dls_desc.get("parameters").list().first().expect("DLS exposes parameters").get("id").int().unwrap() as u32;
+    let archive_call = site.send(GET_ARCHIVE, 0, map! { "plugin" => dls_id }.encode()).await;
+    let archive = site.answer(archive_call).await.unwrap();
+    let ui_marker = b"ui/main.soraotoui";
+    assert!(archive.windows(ui_marker.len()).any(|w| w == ui_marker));
+    let ui_text = String::from_utf8_lossy(&archive);
+    assert!(ui_text.contains("use plugin") && ui_text.contains("presets { save: true") && ui_text.contains("open_editor()"));
+
+    // Second simultaneous editor instance: audition + parameter control + local UI output heartbeat.
+    let editor = site.ask(CREATE, map! { "plugin" => dls_id }).await.unwrap().get("instance").int().unwrap() as u32;
+    let ed_cfg = [&2i32.to_le_bytes()[..], &map! { "sample_rate" => 48000.0, "role" => "editor" }.encode()].concat();
+    let call = site.send(CONTROL, editor, ed_cfg).await;
+    site.answer(call).await.unwrap();
+
+    let set_param = [&9i32.to_le_bytes()[..], &map! { "values" => vec![map! { "parameter_id" => first_param_id, "value" => map! { "normalized" => 0.5 } }] }.encode()].concat();
+    let call = site.send(CONTROL, editor, set_param).await;
+    site.answer(call).await.unwrap();
+
+    let audition = [&42i32.to_le_bytes()[..], &map! { "id" => "audition", "arguments" => vec![Value::from(60u32)] }.encode()].concat();
+    let call = site.send(CONTROL, editor, audition).await;
+    site.answer(call).await.unwrap();
+
+    let get_ui = [&44i32.to_le_bytes()[..], &Value::Null.encode()].concat();
+    let call = site.send(CONTROL, editor, get_ui).await;
+    let ui_out = Value::decode(&site.answer(call).await.unwrap()).unwrap();
+    assert!(ui_out.get("actions").list().iter().any(|a| a.get("kind").text() == Some("note_on") && a.get("pitch").int() == Some(60)));
+    assert_eq!(ui_out.get("next_timer_ms").int(), Some(1000));
+    site.ask(DESTROY, map! { "instance" => editor }).await.unwrap();
 
     // GET_STATE -> SET_STATE roundtrip via kAudioUnitProperty_ClassInfo plist.
     let get_song = [&36i32.to_le_bytes()[..], &map! { "target" => "song" }.encode()].concat();

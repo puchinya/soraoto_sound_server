@@ -18,6 +18,8 @@ pub type CFAllocatorRef = *const c_void;
 pub type CFTypeRef = *const c_void;
 pub type CFStringRef = *const c_void;
 pub type CFDataRef = *const c_void;
+pub type CFArrayRef = *const c_void;
+pub type CFURLRef = *const c_void;
 pub type CFPropertyListRef = *const c_void;
 pub type CFErrorRef = *const c_void;
 pub type CFIndex = isize;
@@ -30,11 +32,37 @@ pub const kAudioUnitScope_Output: AudioUnitScope = 2;
 
 pub const kAudioUnitProperty_ClassInfo: AudioUnitPropertyID = 0;
 pub const kAudioUnitProperty_SampleRate: AudioUnitPropertyID = 2;
+pub const kAudioUnitProperty_ParameterList: AudioUnitPropertyID = 3;
+pub const kAudioUnitProperty_ParameterInfo: AudioUnitPropertyID = 4;
 pub const kAudioUnitProperty_StreamFormat: AudioUnitPropertyID = 8;
 pub const kAudioUnitProperty_Latency: AudioUnitPropertyID = 12;
 pub const kAudioUnitProperty_MaximumFramesPerSlice: AudioUnitPropertyID = 14;
+pub const kAudioUnitProperty_ParameterValueStrings: AudioUnitPropertyID = 16;
 pub const kAudioUnitProperty_TailTime: AudioUnitPropertyID = 20;
+pub const kAudioUnitProperty_FactoryPresets: AudioUnitPropertyID = 24;
+pub const kAudioUnitProperty_CocoaUI: AudioUnitPropertyID = 31;
+pub const kAudioUnitProperty_ParameterClumpName: AudioUnitPropertyID = 35;
+pub const kAudioUnitProperty_PresentPreset: AudioUnitPropertyID = 36;
 pub const kAudioUnitProperty_OfflineRender: AudioUnitPropertyID = 37;
+
+pub const kAudioUnitParameterUnit_Generic: u32 = 0;
+pub const kAudioUnitParameterUnit_Indexed: u32 = 1;
+pub const kAudioUnitParameterUnit_Boolean: u32 = 2;
+pub const kAudioUnitParameterUnit_Percent: u32 = 3;
+pub const kAudioUnitParameterUnit_Seconds: u32 = 4;
+pub const kAudioUnitParameterUnit_Hertz: u32 = 8;
+pub const kAudioUnitParameterUnit_Cents: u32 = 9;
+pub const kAudioUnitParameterUnit_RelativeSemiTones: u32 = 10;
+pub const kAudioUnitParameterUnit_Decibels: u32 = 13;
+pub const kAudioUnitParameterUnit_Degrees: u32 = 15;
+pub const kAudioUnitParameterUnit_Milliseconds: u32 = 24;
+
+pub const kAudioUnitParameterFlag_CFNameRelease: u32 = 1 << 4;
+pub const kAudioUnitParameterFlag_DisplayMask: u32 = (7 << 16) | (1 << 22);
+pub const kAudioUnitParameterFlag_HasClump: u32 = 1 << 20;
+pub const kAudioUnitParameterFlag_DisplayLogarithmic: u32 = 1 << 22;
+pub const kAudioUnitParameterFlag_HasCFNameString: u32 = 1 << 27;
+pub const kAudioUnitParameterFlag_IsWritable: u32 = 1 << 31;
 
 pub const kAudioFormatLinearPCM: u32 = u32::from_be_bytes(*b"lpcm");
 pub const kAudioFormatFlagIsFloat: u32 = 1 << 0;
@@ -111,6 +139,39 @@ pub struct AudioTimeStamp {
     pub reserved: u32,
 }
 
+#[repr(C)]
+pub struct AudioUnitParameterInfo {
+    pub name: [c_char; 52],
+    pub unit_name: CFStringRef,
+    pub clump_id: u32,
+    pub cf_name_string: CFStringRef,
+    pub unit: u32,
+    pub min_value: f32,
+    pub max_value: f32,
+    pub default_value: f32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct AudioUnitParameterNameInfo {
+    pub in_id: AudioUnitParameterID,
+    pub in_desired_length: i32,
+    pub out_name: CFStringRef,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AUPreset {
+    pub preset_number: i32,
+    pub preset_name: CFStringRef,
+}
+
+#[repr(C)]
+pub struct AudioUnitCocoaViewInfo {
+    pub bundle_location: CFURLRef,
+    pub view_class: [CFStringRef; 1],
+}
+
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
     pub fn AudioComponentFindNext(
@@ -142,6 +203,14 @@ unsafe extern "C" {
         in_scope: AudioUnitScope,
         in_element: AudioUnitElement,
     ) -> OSStatus;
+    pub fn AudioUnitGetPropertyInfo(
+        in_unit: AudioUnit,
+        in_id: AudioUnitPropertyID,
+        in_scope: AudioUnitScope,
+        in_element: AudioUnitElement,
+        out_data_size: *mut u32,
+        out_writable: *mut u8,
+    ) -> OSStatus;
     pub fn AudioUnitGetProperty(
         in_unit: AudioUnit,
         in_id: AudioUnitPropertyID,
@@ -157,6 +226,13 @@ unsafe extern "C" {
         in_element: AudioUnitElement,
         in_data: *const c_void,
         in_data_size: u32,
+    ) -> OSStatus;
+    pub fn AudioUnitGetParameter(
+        in_unit: AudioUnit,
+        in_id: AudioUnitParameterID,
+        in_scope: AudioUnitScope,
+        in_element: AudioUnitElement,
+        out_value: *mut f32,
     ) -> OSStatus;
     pub fn AudioUnitSetParameter(
         in_unit: AudioUnit,
@@ -202,6 +278,8 @@ unsafe extern "C" {
     ) -> CFDataRef;
     pub fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
     pub fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+    pub fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+    pub fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
     pub fn CFPropertyListCreateData(
         allocator: CFAllocatorRef,
         property_list: CFPropertyListRef,
