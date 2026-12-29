@@ -142,6 +142,171 @@ fn format_plugin_detail(state: &str, reason: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginKind {
+    Builtin,
+    Au,
+    Vst3,
+}
+
+impl PluginKind {
+    fn from_id(id: Option<&str>) -> Self {
+        match id {
+            Some(s) if s.starts_with("vst.") => Self::Vst3,
+            Some(s) if s.starts_with("au.") => Self::Au,
+            _ => Self::Builtin,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Builtin => "内蔵",
+            Self::Au => "AU",
+            Self::Vst3 => "VST3",
+        }
+    }
+
+    fn sort_rank(self) -> u8 {
+        match self {
+            Self::Builtin => 0,
+            Self::Au => 1,
+            Self::Vst3 => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PluginFilter {
+    #[default]
+    All,
+    Running,
+    Builtin,
+    Vst3,
+    Au,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PluginCatalog(Vec<server::PluginInfo>);
+
+const COLLAPSED_PLUGIN_LIMIT: usize = 12;
+const EXPANDED_PLUGIN_LIMIT: usize = 60;
+
+fn plugin_state_rank(state: &str) -> u8 {
+    match state {
+        "running" => 0,
+        "broken" => 1,
+        "ready" => 2,
+        "stopped" => 3,
+        _ => 4,
+    }
+}
+
+fn format_plugin_row_detail(kind: PluginKind, state: &str, reason: &str, show_kind_prefix: bool) -> String {
+    let base = format_plugin_detail(state, reason);
+    if show_kind_prefix {
+        format!("{} · {base}", kind.label())
+    } else {
+        base
+    }
+}
+
+fn count_plugins(all: &[server::PluginInfo]) -> (usize, usize, usize, usize, usize) {
+    let mut builtin = 0;
+    let mut au = 0;
+    let mut vst3 = 0;
+    let mut running = 0;
+    for p in all {
+        match PluginKind::from_id(p.id.as_deref()) {
+            PluginKind::Builtin => builtin += 1,
+            PluginKind::Au => au += 1,
+            PluginKind::Vst3 => vst3 += 1,
+        }
+        if p.state == "running" || p.state == "broken" {
+            running += 1;
+        }
+    }
+    (all.len(), builtin, au, vst3, running)
+}
+
+fn format_plugin_summary(all: &[server::PluginInfo]) -> String {
+    let (total, builtin, au, vst3, _) = count_plugins(all);
+    if total == 0 {
+        return "0件".to_string();
+    }
+    let active = all.iter().filter(|p| p.state == "running").count();
+    if au == 0 && vst3 == 0 {
+        return if active > 0 {
+            format!("全 {total}件・稼働中 {active}")
+        } else {
+            format!("全 {total}件")
+        };
+    }
+    let mut parts = Vec::new();
+    if builtin > 0 {
+        parts.push(format!("内蔵 {builtin}"));
+    }
+    if au > 0 {
+        parts.push(format!("AU {au}"));
+    }
+    if vst3 > 0 {
+        parts.push(format!("VST3 {vst3}"));
+    }
+    let breakdown = parts.join(" / ");
+    if active > 0 {
+        format!("全 {total}件（{breakdown}・稼働中 {active}）")
+    } else {
+        format!("全 {total}件（{breakdown}）")
+    }
+}
+
+fn format_filter_button(active: bool, label: &str, count: usize) -> String {
+    if active {
+        format!("● {label} ({count})")
+    } else {
+        format!("{label} ({count})")
+    }
+}
+
+fn filter_and_sort_plugins<'a>(
+    all: &'a [server::PluginInfo],
+    filter: PluginFilter,
+    query: &str,
+) -> Vec<&'a server::PluginInfo> {
+    let q = query.trim().to_lowercase();
+    let mut list: Vec<&server::PluginInfo> = all
+        .iter()
+        .filter(|p| {
+            let kind = PluginKind::from_id(p.id.as_deref());
+            let kind_ok = match filter {
+                PluginFilter::All => true,
+                PluginFilter::Running => p.state == "running" || p.state == "broken",
+                PluginFilter::Builtin => kind == PluginKind::Builtin,
+                PluginFilter::Vst3 => kind == PluginKind::Vst3,
+                PluginFilter::Au => kind == PluginKind::Au,
+            };
+            if !kind_ok {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            p.name.to_lowercase().contains(&q)
+                || p.id.as_deref().is_some_and(|id| id.to_lowercase().contains(&q))
+                || kind.label().to_lowercase().contains(&q)
+                || plugin_state_label(&p.state).contains(&q)
+        })
+        .collect();
+
+    list.sort_by(|a, b| {
+        plugin_state_rank(&a.state)
+            .cmp(&plugin_state_rank(&b.state))
+            .then_with(|| PluginKind::from_id(a.id.as_deref()).sort_rank().cmp(&PluginKind::from_id(b.id.as_deref()).sort_rank()))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    list
+}
+
 fn format_home_display(home: &std::path::Path) -> String {
     match std::env::home_dir().and_then(|h| home.strip_prefix(h).ok().map(|p| p.to_path_buf())) {
         Some(p) if cfg!(windows) => format!("%USERPROFILE%\\{}", p.display()),
@@ -222,11 +387,14 @@ mod site_item_view_model {
 #[elwindui::viewmodel]
 mod tray_view_model {
     use super::{
-        Brush, BrushStyle, Color, Command, IconSource, PluginItemViewModel, ServerPhase,
-        SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, current_home,
-        current_options, format_connections, format_home_display, format_plugin_detail,
+        Brush, BrushStyle, COLLAPSED_PLUGIN_LIMIT, Color, Command, EXPANDED_PLUGIN_LIMIT,
+        IconSource, PluginCatalog, PluginFilter, PluginItemViewModel, PluginKind, ServerPhase,
+        SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, count_plugins,
+        current_home, current_options, filter_and_sort_plugins, format_connections,
+        format_filter_button, format_home_display, format_plugin_row_detail, format_plugin_summary,
         format_plugin_title, icon, parse_port_input, plugin_dot_brush, request_quit, send_command,
-        show_licenses, show_phones, status_dot_brush, system, update_runtime_home, with_switch_sync_guard,
+        show_licenses, show_phones, status_dot_brush, system, update_runtime_home,
+        with_switch_sync_guard,
     };
 
     struct TrayViewModel {
@@ -277,6 +445,54 @@ mod tray_view_model {
 
         #[observable(default = Vec::new())]
         plugins: Vec<PluginItemViewModel>,
+
+        #[observable(default = None)]
+        all_plugins: Option<PluginCatalog>,
+
+        #[observable(default = String::from("0件"))]
+        plugin_summary: String,
+
+        #[observable(default = false)]
+        show_plugin_controls: bool,
+
+        #[observable(default = String::new())]
+        plugin_search: String,
+
+        #[observable(default = PluginFilter::All)]
+        plugin_filter: PluginFilter,
+
+        #[observable(default = false)]
+        plugins_expanded: bool,
+
+        #[observable(default = false)]
+        has_more_plugins: bool,
+
+        #[observable(default = String::new())]
+        more_plugins_label: String,
+
+        #[observable(default = String::from("プラグインが見つかりません"))]
+        plugin_empty_message: String,
+
+        #[observable(default = String::from("● すべて (0)"))]
+        filter_all_label: String,
+
+        #[observable(default = String::from("稼働中 (0)"))]
+        filter_running_label: String,
+
+        #[observable(default = String::from("内蔵 (0)"))]
+        filter_builtin_label: String,
+
+        #[observable(default = String::from("VST3 (0)"))]
+        filter_vst3_label: String,
+
+        #[observable(default = String::from("AU (0)"))]
+        filter_au_label: String,
+
+        #[observable(default = false)]
+        show_filter_vst3: bool,
+
+        #[observable(default = false)]
+        show_filter_au: bool,
 
         #[observable(default = false)]
         has_plugins: bool,
@@ -487,27 +703,8 @@ mod tray_view_model {
                 waiting_url = snap.port.map(|p| format!("http://127.0.0.1:{p}/allow")).unwrap_or_default();
             }
 
-            // Reconcile plugins in place (preserves Rc identity and avoids clearing a cloned Vec).
-            let existing_plugins = plugins.clone();
-            for (i, p) in snap.plugins.iter().enumerate() {
-                let item = if i < existing_plugins.len() {
-                    existing_plugins[i].clone()
-                } else {
-                    let created = PluginItemViewModel::new();
-                    plugins.push(created.clone());
-                    created
-                };
-                item.set_plugin_id(p.id.clone().unwrap_or_default());
-                item.set_title(format_plugin_title(&p.name, &p.version));
-                item.set_detail(format_plugin_detail(&p.state, &p.reason));
-                item.set_dot_brush(plugin_dot_brush(&p.state));
-                item.set_can_restart(p.id.is_some());
-            }
-            while plugins.len() > snap.plugins.len() {
-                let last = plugins.len() - 1;
-                plugins.remove(last);
-            }
-            has_plugins = !plugins.is_empty();
+            all_plugins = Some(PluginCatalog(snap.plugins));
+            self.refresh_plugin_list();
 
             // Reconcile allowed sites in place.
             let existing_sites = sites.clone();
@@ -599,6 +796,112 @@ mod tray_view_model {
         fn rescan_plugins(&self) {
             send_command(Command::Rescan);
             footer_message = "プラグインを再スキャンしました".to_string();
+        }
+
+        fn refresh_plugin_list(&self) {
+            let catalog = all_plugins.clone().unwrap_or_default();
+            let all = &catalog.0;
+            let (total, builtin, au, vst3, running) = count_plugins(all);
+            let current_filter = plugin_filter;
+            let query = plugin_search.clone();
+            let expanded = plugins_expanded;
+            let has_external = au > 0 || vst3 > 0;
+
+            plugin_summary = format_plugin_summary(all);
+            show_plugin_controls = total > 3 || vst3_enabled || au_enabled;
+            show_filter_vst3 = vst3_enabled || vst3 > 0;
+            show_filter_au = supports_au && (au_enabled || au > 0);
+
+            filter_all_label = format_filter_button(current_filter == PluginFilter::All, "すべて", total);
+            filter_running_label = format_filter_button(current_filter == PluginFilter::Running, "稼働中", running);
+            filter_builtin_label = format_filter_button(current_filter == PluginFilter::Builtin, "内蔵", builtin);
+            filter_vst3_label = format_filter_button(current_filter == PluginFilter::Vst3, "VST3", vst3);
+            filter_au_label = format_filter_button(current_filter == PluginFilter::Au, "AU", au);
+
+            let filtered = filter_and_sort_plugins(all, current_filter, &query);
+            let limit = if expanded { EXPANDED_PLUGIN_LIMIT } else { COLLAPSED_PLUGIN_LIMIT };
+            let visible_len = filtered.len().min(limit);
+
+            let existing_plugins = plugins.clone();
+            for (i, p) in filtered.iter().take(visible_len).enumerate() {
+                let item = if i < existing_plugins.len() {
+                    existing_plugins[i].clone()
+                } else {
+                    let created = PluginItemViewModel::new();
+                    plugins.push(created.clone());
+                    created
+                };
+                let kind = PluginKind::from_id(p.id.as_deref());
+                item.set_plugin_id(p.id.clone().unwrap_or_default());
+                item.set_title(format_plugin_title(&p.name, &p.version));
+                item.set_detail(format_plugin_row_detail(kind, &p.state, &p.reason, has_external));
+                item.set_dot_brush(plugin_dot_brush(&p.state));
+                item.set_can_restart(p.id.is_some());
+            }
+            while plugins.len() > visible_len {
+                let last = plugins.len() - 1;
+                plugins.remove(last);
+            }
+            has_plugins = visible_len > 0;
+            plugin_empty_message = if total == 0 {
+                "プラグインが見つかりません".to_string()
+            } else {
+                "条件に一致するプラグインがありません".to_string()
+            };
+
+            if filtered.len() > COLLAPSED_PLUGIN_LIMIT {
+                has_more_plugins = true;
+                if expanded {
+                    if filtered.len() > EXPANDED_PLUGIN_LIMIT {
+                        more_plugins_label = format!(
+                            "折りたたむ（上位 {EXPANDED_PLUGIN_LIMIT} / {}件を表示中・検索で絞り込めます）",
+                            filtered.len()
+                        );
+                    } else {
+                        more_plugins_label = "折りたたむ".to_string();
+                    }
+                } else {
+                    more_plugins_label = format!("さらに表示（残り {}件）", filtered.len() - visible_len);
+                }
+            } else {
+                has_more_plugins = false;
+                more_plugins_label = String::new();
+            }
+        }
+
+        fn select_filter_all(&self) {
+            plugin_filter = PluginFilter::All;
+            plugins_expanded = false;
+            self.refresh_plugin_list();
+        }
+
+        fn select_filter_running(&self) {
+            plugin_filter = PluginFilter::Running;
+            plugins_expanded = false;
+            self.refresh_plugin_list();
+        }
+
+        fn select_filter_builtin(&self) {
+            plugin_filter = PluginFilter::Builtin;
+            plugins_expanded = false;
+            self.refresh_plugin_list();
+        }
+
+        fn select_filter_vst3(&self) {
+            plugin_filter = PluginFilter::Vst3;
+            plugins_expanded = false;
+            self.refresh_plugin_list();
+        }
+
+        fn select_filter_au(&self) {
+            plugin_filter = PluginFilter::Au;
+            plugins_expanded = false;
+            self.refresh_plugin_list();
+        }
+
+        fn toggle_plugins_expanded(&self) {
+            plugins_expanded = !plugins_expanded;
+            self.refresh_plugin_list();
         }
 
         fn open_data_folder(&self) {
@@ -1371,19 +1674,83 @@ struct TrayPopupView {
                                 columns: vec![GridLength::Star(1.0), GridLength::Auto]
                                 column_spacing: 8.0
 
-                                TextBlock {
+                                VerticalLayout {
                                     Grid::column: 0
+                                    spacing: 1.0
                                     vertical_alignment: VerticalAlignment::Center
-                                    text: "音源プラグイン"
-                                    font_size: 11.5
-                                    font_weight: FontWeight::SEMI_BOLD
-                                    opacity: 0.65
+
+                                    TextBlock {
+                                        text: "音源プラグイン"
+                                        font_size: 11.5
+                                        font_weight: FontWeight::SEMI_BOLD
+                                        opacity: 0.65
+                                    }
+                                    TextBlock {
+                                        text: vm.plugin_summary
+                                        font_size: 10.5
+                                        opacity: 0.6
+                                        text_wrapping: TextWrapping::Wrap
+                                    }
                                 }
                                 Button {
                                     Grid::column: 1
                                     vertical_alignment: VerticalAlignment::Center
                                     text: "再スキャン"
                                     on_click: vm.rescan_plugins
+                                }
+                            }
+
+                            if vm.show_plugin_controls {
+                                VerticalLayout {
+                                    spacing: 6.0
+
+                                    TextBox {
+                                        text <=> vm.plugin_search
+                                        placeholder: "プラグイン名で検索..."
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 4.0
+
+                                        Button {
+                                            text: vm.filter_all_label
+                                            on_click: vm.select_filter_all
+                                        }
+                                        Button {
+                                            text: vm.filter_running_label
+                                            on_click: vm.select_filter_running
+                                        }
+                                        Button {
+                                            text: vm.filter_builtin_label
+                                            on_click: vm.select_filter_builtin
+                                        }
+                                    }
+
+                                    if vm.show_filter_vst3 {
+                                        HorizontalLayout {
+                                            spacing: 4.0
+
+                                            Button {
+                                                text: vm.filter_vst3_label
+                                                on_click: vm.select_filter_vst3
+                                            }
+                                            if vm.show_filter_au {
+                                                Button {
+                                                    text: vm.filter_au_label
+                                                    on_click: vm.select_filter_au
+                                                }
+                                            }
+                                        }
+                                    } else if vm.show_filter_au {
+                                        HorizontalLayout {
+                                            spacing: 4.0
+
+                                            Button {
+                                                text: vm.filter_au_label
+                                                on_click: vm.select_filter_au
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -1398,9 +1765,17 @@ struct TrayPopupView {
                                 }
                             } else {
                                 TextBlock {
-                                    text: "プラグインが見つかりません"
+                                    text: vm.plugin_empty_message
                                     font_size: 12.0
                                     opacity: 0.65
+                                }
+                            }
+
+                            if vm.has_more_plugins {
+                                Button {
+                                    horizontal_alignment: HorizontalAlignment::Stretch
+                                    text: vm.more_plugins_label
+                                    on_click: vm.toggle_plugins_expanded
                                 }
                             }
                         }
@@ -1822,6 +2197,7 @@ fn main() {
             TrayViewModelProperty::development => vm_for_switches.apply_development_switch(),
             TrayViewModelProperty::vst3_enabled => vm_for_switches.apply_vst3_switch(),
             TrayViewModelProperty::au_enabled => vm_for_switches.apply_au_switch(),
+            TrayViewModelProperty::plugin_search => vm_for_switches.refresh_plugin_list(),
             _ => {}
         }
     });
@@ -1958,5 +2334,83 @@ mod tests {
         assert_eq!(vm.plugins().len(), 1);
         assert_eq!(vm.sites().len(), 0);
         assert!(!vm.has_sites() && !vm.development());
+    }
+
+    #[test]
+    fn large_plugin_catalog_prioritizes_running_filters_searches_and_folds() {
+        let vm = TrayViewModel::new();
+        assert_eq!(vm.supports_au(), cfg!(target_os = "macos"));
+
+        let mut list = vec![PluginInfo {
+            id: Some("voicevox".into()),
+            name: "VOICEVOX".into(),
+            version: "0.1.0".into(),
+            state: "ready".into(),
+            reason: String::new(),
+            path: PathBuf::from("/tmp/soraoto-voicevox"),
+        }];
+        for i in 0..20u32 {
+            list.push(PluginInfo {
+                id: Some(format!("vst.{i:032x}")),
+                name: format!("Synth {i:02}"),
+                version: "1.0.0".into(),
+                state: if i == 15 { "running" } else { "ready" }.into(),
+                reason: String::new(),
+                path: PathBuf::from("/tmp/soraoto-vst3"),
+            });
+        }
+        list.push(PluginInfo {
+            id: Some("au.aumu.646c7320.6170706c".into()),
+            name: "DLSMusicDevice".into(),
+            version: "1.0.0".into(),
+            state: "ready".into(),
+            reason: String::new(),
+            path: PathBuf::from("/tmp/soraoto-au"),
+        });
+
+        let snap = UiSnapshot {
+            phase: ServerPhase::Running,
+            port: Some(47810),
+            home: PathBuf::from("/tmp/soraoto-test"),
+            connections: Vec::new(),
+            waiting: None,
+            plugins: list,
+            sites: Vec::new(),
+            keep_awake: false,
+            development: false,
+            awake_error: None,
+            setting_error: None,
+            vst3: true,
+            au: cfg!(target_os = "macos"),
+            link: Default::default(),
+            records: Vec::new(),
+            note: None,
+        };
+        vm.apply_snapshot(snap);
+
+        // Collapsed cap keeps DOM small and puts running VST3 first.
+        assert!(vm.show_plugin_controls());
+        assert_eq!(vm.plugins().len(), COLLAPSED_PLUGIN_LIMIT);
+        assert!(vm.has_more_plugins());
+        assert_eq!(vm.plugins()[0].title(), "Synth 15 1.0.0");
+        assert!(vm.plugins()[0].detail().contains("VST3") && vm.plugins()[0].detail().contains("稼働中"));
+        assert!(vm.plugin_summary().contains("全 22件"));
+        assert!(vm.plugin_summary().contains("VST3 20"));
+
+        // Expanding reveals all 22 plugins.
+        vm.toggle_plugins_expanded();
+        assert_eq!(vm.plugins().len(), 22);
+
+        // Filter to Running shows only the running plugin.
+        vm.select_filter_running();
+        assert_eq!(vm.plugins().len(), 1);
+        assert_eq!(vm.plugins()[0].title(), "Synth 15 1.0.0");
+
+        // Search narrows across all plugins cleanly.
+        vm.select_filter_all();
+        vm.set_plugin_search("dls".into());
+        vm.refresh_plugin_list();
+        assert_eq!(vm.plugins().len(), 1);
+        assert_eq!(vm.plugins()[0].title(), "DLSMusicDevice 1.0.0");
     }
 }

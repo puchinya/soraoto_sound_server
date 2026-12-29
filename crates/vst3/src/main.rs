@@ -76,15 +76,15 @@ fn main() {
         return;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         std::thread::spawn(move || {
             plugin::main(program);
         });
-        editor::run_appkit_main_loop();
+        editor::run_main_loop();
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         plugin::main(program);
     }
