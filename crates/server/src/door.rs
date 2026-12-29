@@ -90,12 +90,12 @@ pub async fn page(app: &App, s: &mut TcpStream, r: Request) {
                         let form = format!(
                             "<p><span class=\"site\">{}</span> {}</p><p class=\"code\">{}</p><p>{}</p><form method=\"post\" action=\"/allow\"><input type=\"hidden\" name=\"nonce\" value=\"{}\"><button class=\"yes\" name=\"answer\" value=\"yes\">{}</button><button name=\"answer\" value=\"no\">{}</button></form>",
                             escape(&w.origin),
-                            say("が、このPCの音源を使おうとしています。", "wants to use the instruments of this computer."),
+                            say("が、このコンピューターの音源を使用しようとしています。", "wants to use the instruments of this computer."),
                             w.code,
-                            say("Web Playerに同じ番号が出ていることを確かめてください。違うときや、心当たりがないときは断ってください。", "Make sure that the Web Player shows the same number. Refuse when it does not, or when you did not ask for this."),
+                            say("Web Playerに同じ番号が出ていることを確かめてください。違うときや、心当たりがないときは拒否してください。", "Make sure that the Web Player shows the same number. Refuse when it does not, or when you did not ask for this."),
                             w.nonce,
-                            say("許可する", "Allow"),
-                            say("断る", "Refuse")
+                            say("許可", "Allow"),
+                            say("拒否", "Refuse")
                         );
                         show(say("このサイトを許可しますか", "Allow this site?"), form)
                     }
@@ -124,7 +124,7 @@ pub async fn page(app: &App, s: &mut TcpStream, r: Request) {
             let title = match (w.done.send(yes).is_ok(), yes) {
                 (false, _) => return answer(s, "409 Conflict", &nobody()).await,
                 (_, true) => say("許可しました", "Allowed"),
-                _ => say("断りました", "Refused"),
+                _ => say("拒否しました", "Refused"),
             };
             app.tell(crate::News::Waiting);
             answer(s, "200 OK", &show(title, format!("<p>{}</p>", say("このページは閉じてかまいません。", "You can close this page.")))).await;

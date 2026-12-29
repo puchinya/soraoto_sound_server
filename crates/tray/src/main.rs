@@ -333,7 +333,7 @@ fn devices_line(devices: usize) -> String {
 }
 
 fn sound_memory_line(most: u64) -> String {
-    format!("できた音を、端末ごとにこの量まで圧縮して持つ（{}〜{most} MB）。ディスクには書かない", server::config::LEAST_MEMORY)
+    format!("生成した音声を、デバイスごとにこの容量まで圧縮して保持します（{}〜{most} MB）。ディスクには保存しません", server::config::LEAST_MEMORY)
 }
 
 fn format_connections(connections: &[String]) -> String {
@@ -583,9 +583,9 @@ mod tray_view_model {
         login_item_label: String,
 
         #[computed(expr = if keep_awake {
-            String::from("✓ 起動中はスリープしない")
+            String::from("✓ 起動中はスリープを防止")
         } else {
-            String::from("起動中はスリープしない")
+            String::from("起動中はスリープを防止")
         })]
         keep_awake_label: String,
 
@@ -813,7 +813,7 @@ mod tray_view_model {
         fn refuse_waiting(&self) {
             close_approval_window(false);
             send_command(Command::AnswerWaiting(false));
-            footer_message = "サイトを断りました".to_string();
+            footer_message = "サイトを拒否しました".to_string();
         }
 
         fn open_allow_page(&self) {
@@ -987,7 +987,7 @@ mod tray_view_model {
             }
             devices = to;
             send_command(Command::Devices(to));
-            footer_message = format!("同時につなげる端末を {to}台 にしました");
+            footer_message = format!("同時接続数を {to}台 に変更しました");
         }
 
         fn apply_sound_memory(&self) {
@@ -995,7 +995,7 @@ mod tray_view_model {
                 Ok(mb) => {
                     sound_memory_input = mb.to_string();
                     send_command(Command::SoundMemory(mb));
-                    footer_message = format!("音のメモリを {mb} MB にしました");
+                    footer_message = format!("音声メモリを {mb} MB に変更しました");
                 }
                 Err(msg) => footer_message = msg,
             }
@@ -1223,7 +1223,7 @@ struct SiteRow {
         Button {
             Grid::column: 1
             vertical_alignment: VerticalAlignment::Center
-            text: "取り消し"
+            text: "許可を解除"
             role: elwindui::core::ui::ButtonRole::Destructive
             on_click: item.revoke
         }
@@ -1297,7 +1297,7 @@ struct ApprovalWindow {
                         text_wrapping: TextWrapping::Wrap
                     }
                     TextBlock {
-                        text: "このPCの音源を使おうとしています。Web Player に同じ番号が出ていることを確認してください。"
+                        text: "このコンピューターの音源を使用しようとしています。Web Player に同じ番号が出ていることを確認してください。"
                         font_size: 11.5
                         opacity: 0.75
                         text_wrapping: TextWrapping::Wrap
@@ -1343,13 +1343,13 @@ struct ApprovalWindow {
 
                 Button {
                     Grid::column: 1
-                    text: "断る"
+                    text: "拒否"
                     role: elwindui::core::ui::ButtonRole::Destructive
                     on_click: vm.refuse_waiting
                 }
                 Button {
                     Grid::column: 2
-                    text: "許可する"
+                    text: "許可"
                     role: elwindui::core::ui::ButtonRole::Primary
                     on_click: vm.allow_waiting
                 }
@@ -1659,14 +1659,14 @@ struct TrayPopupView {
                                         Button {
                                             Grid::column: 1
                                             vertical_alignment: VerticalAlignment::Center
-                                            text: "断る"
+                                            text: "拒否"
                                             role: elwindui::core::ui::ButtonRole::Destructive
                                             on_click: vm.refuse_waiting
                                         }
                                         Button {
                                             Grid::column: 2
                                             vertical_alignment: VerticalAlignment::Center
-                                            text: "許可する"
+                                            text: "許可"
                                             role: elwindui::core::ui::ButtonRole::Primary
                                             on_click: vm.allow_waiting
                                         }
@@ -1681,6 +1681,12 @@ struct TrayPopupView {
 
                             VerticalLayout {
                                 spacing: 2.0
+                                TextBlock {
+                                    text: "このコンピューター（WebSocket）"
+                                    font_size: 11.0
+                                    font_weight: FontWeight::SEMI_BOLD
+                                    opacity: 0.65
+                                }
                                 TextBlock {
                                     text: vm.endpoint_text
                                     font_size: 13.0
@@ -1854,7 +1860,7 @@ struct TrayPopupView {
                         spacing: 8.0
 
                         TextBlock {
-                            text: "スマホ"
+                            text: "他のデバイス（WebRTC）"
                             font_size: 11.5
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
@@ -1873,13 +1879,13 @@ struct TrayPopupView {
                             Button {
                                 Grid::column: 1
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "スマホとつなぐ"
+                                text: "デバイスを追加"
                                 on_click: vm.open_phones
                             }
                         }
 
                         TextBlock {
-                            text: "許可済みサイト"
+                            text: "許可済みのサイト（WebSocket）"
                             font_size: 11.5
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
@@ -1919,6 +1925,19 @@ struct TrayPopupView {
                         margin: 12.0
                         spacing: 10.0
 
+                        TextBlock {
+                            text: "このコンピューター（WebSocket）"
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+                        TextBlock {
+                            text: "このコンピューターのブラウザからの接続に使用します。音声は圧縮されません。"
+                            font_size: 11.0
+                            opacity: 0.65
+                            text_wrapping: TextWrapping::Wrap
+                        }
+
                         Grid {
                             columns: vec![GridLength::Star(1.0), GridLength::Fixed(88.0), GridLength::Auto]
                             column_spacing: 8.0
@@ -1949,75 +1968,36 @@ struct TrayPopupView {
                             fill: vm.divider_brush
                         }
 
-                        Grid {
-                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
-                            column_spacing: 8.0
-
-                            TextBlock {
-                                Grid::column: 0
-                                vertical_alignment: VerticalAlignment::Center
-                                text: "ログイン時に起動"
-                                font_size: 12.5
-                            }
-                            ToggleSwitch {
-                                Grid::column: 1
-                                is_on <=> vm.login_item_enabled
-                                vertical_alignment: VerticalAlignment::Center
-                            }
-                        }
-
-                        Grid {
-                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
-                            column_spacing: 8.0
-
-                            TextBlock {
-                                Grid::column: 0
-                                vertical_alignment: VerticalAlignment::Center
-                                text: "起動中はスリープしない"
-                                font_size: 12.5
-                            }
-                            ToggleSwitch {
-                                Grid::column: 1
-                                is_on <=> vm.keep_awake
-                                vertical_alignment: VerticalAlignment::Center
-                            }
-                        }
-
-                        Grid {
-                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
-                            column_spacing: 8.0
-
-                            VerticalLayout {
-                                Grid::column: 0
-                                vertical_alignment: VerticalAlignment::Center
-                                TextBlock {
-                                    text: "開発モード"
-                                    font_size: 12.5
-                                }
-                                TextBlock {
-                                    text: "スマホとの接続に、開発用のサーバーを使う"
-                                    font_size: 11.0
-                                    opacity: 0.65
-                                    text_wrapping: TextWrapping::Wrap
-                                }
-                            }
-                            ToggleSwitch {
-                                Grid::column: 1
-                                is_on <=> vm.development
-                                vertical_alignment: VerticalAlignment::Center
-                            }
-                        }
-
-                        Rectangle {
-                            height: 1.0
-                            fill: vm.divider_brush
-                        }
-
                         TextBlock {
-                            text: "端末と音のメモリ"
+                            text: "他のデバイス（WebRTC）"
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
+                        }
+                        TextBlock {
+                            text: "スマートフォンや他のコンピューターからの接続に使用します。音声の圧縮は、接続する側の Web Player で設定します。"
+                            font_size: 11.0
+                            opacity: 0.65
+                            text_wrapping: TextWrapping::Wrap
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: vm.phone_line
+                                font_size: 12.5
+                                text_wrapping: TextWrapping::Wrap
+                            }
+                            Button {
+                                Grid::column: 1
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "デバイスを追加"
+                                on_click: vm.open_phones
+                            }
                         }
 
                         Grid {
@@ -2027,7 +2007,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "同時につなげる端末"
+                                text: "同時接続数"
                                 font_size: 12.5
                             }
                             Button {
@@ -2052,13 +2032,50 @@ struct TrayPopupView {
                         }
 
                         Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            VerticalLayout {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                TextBlock {
+                                    text: "開発モード"
+                                    font_size: 12.5
+                                }
+                                TextBlock {
+                                    text: "他のデバイスとの接続に、開発用のサーバーを使用します"
+                                    font_size: 11.0
+                                    opacity: 0.65
+                                    text_wrapping: TextWrapping::Wrap
+                                }
+                            }
+                            ToggleSwitch {
+                                Grid::column: 1
+                                is_on <=> vm.development
+                                vertical_alignment: VerticalAlignment::Center
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1.0
+                            fill: vm.divider_brush
+                        }
+
+                        TextBlock {
+                            text: "音声メモリ"
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+
+                        Grid {
                             columns: vec![GridLength::Star(1.0), GridLength::Fixed(88.0), GridLength::Auto]
                             column_spacing: 8.0
 
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "1台が使う音のメモリ（MB）"
+                                text: "デバイスごとの音声メモリ（MB）"
                                 font_size: 12.5
                             }
                             TextBox {
@@ -2088,6 +2105,52 @@ struct TrayPopupView {
                         }
 
                         TextBlock {
+                            text: "起動"
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "ログイン時に起動"
+                                font_size: 12.5
+                            }
+                            ToggleSwitch {
+                                Grid::column: 1
+                                is_on <=> vm.login_item_enabled
+                                vertical_alignment: VerticalAlignment::Center
+                            }
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: "起動中はスリープを防止"
+                                font_size: 12.5
+                            }
+                            ToggleSwitch {
+                                Grid::column: 1
+                                is_on <=> vm.keep_awake
+                                vertical_alignment: VerticalAlignment::Center
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1.0
+                            fill: vm.divider_brush
+                        }
+
+                        TextBlock {
                             text: "外部プラグイン"
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
@@ -2101,7 +2164,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "VST3 プラグインを使う"
+                                text: "VST3 プラグインを使用"
                                 font_size: 12.5
                             }
                             ToggleSwitch {
@@ -2119,7 +2182,7 @@ struct TrayPopupView {
                                 TextBlock {
                                     Grid::column: 0
                                     vertical_alignment: VerticalAlignment::Center
-                                    text: "Audio Unit (AU) プラグインを使う"
+                                    text: "Audio Unit (AU) プラグインを使用"
                                     font_size: 12.5
                                 }
                                 ToggleSwitch {
@@ -2251,7 +2314,7 @@ struct SoundServerTray {
                 on_select: vm.open_allow_page
             }
             MenuItem {
-                text: "スマホとつなぐ"
+                text: "デバイスを追加"
                 on_select: vm.open_phones
             }
             MenuItem {

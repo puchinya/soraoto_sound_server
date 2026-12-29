@@ -378,7 +378,7 @@ pub fn spawn_supervisor(
                     let (app, updates) = (app.clone(), updates.clone());
                     elwindui::core::task::spawn_background(async move {
                         let status = app.link.status(&app).await;
-                        let note = if status.get("relay").text() == Some("unreachable") { "仲介サーバーにつながりません" } else { "確認しました" };
+                        let note = if status.get("relay").text() == Some("unreachable") { "仲介サーバーに接続できません" } else { "確認しました" };
                         let _ = updates.send(UiSnapshot { note: Some(note.into()), ..UiSnapshot::from_app(&app) });
                     });
                 }),

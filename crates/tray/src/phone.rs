@@ -68,9 +68,9 @@ fn record_detail(r: &Record, online: bool) -> String {
             None => "記録は途中まで",
             Some("silent") => "応答がなくなった",
             Some("broken") => "データが壊れていた",
-            Some("revoked") => "登録を取り消した",
+            Some("revoked") => "許可を解除した",
             Some("stopped") => "サーバーを止めた",
-            Some("replaced") => "同じ端末がつなぎ直した",
+            Some("replaced") => "同じデバイスが再接続した",
             Some(_) => "切断した",
         }
         .into(),
@@ -81,14 +81,14 @@ fn record_detail(r: &Record, online: bool) -> String {
 fn relay_line(relay: Option<&RelayStatus>) -> String {
     let Some(relay) = relay else { return "状態はまだ確認していません".into() };
     match relay.reason.as_deref() {
-        None => "使えます",
-        Some("none") => "登録コードがありません。直接つながるときは、コードがなくても使えます",
-        Some("code") => "この登録コードの今月の上限に達しました。直接つながるときは使えます",
-        Some("total") => "全体の今月の上限に達しました。直接つながるときは使えます",
+        None => "使用できます",
+        Some("none") => "登録コードがありません。直接接続できる場合は、コードがなくても使用できます",
+        Some("code") => "この登録コードの今月の上限に達しました。直接接続できる場合は使用できます",
+        Some("total") => "全体の今月の上限に達しました。直接接続できる場合は使用できます",
         Some("stopped") => "この登録コードは止められています",
-        Some("unknown") => "使用量を確認できないため、いまは使えません",
+        Some("unknown") => "使用量を確認できないため、現在は使用できません",
         Some("many") => "短い間に何度も求めました。少し待ってください",
-        Some(_) => "中継のサービスにつながりません",
+        Some(_) => "中継サービスに接続できません",
     }
     .into()
 }
@@ -101,17 +101,17 @@ pub fn code_line(answer: &Result<(), String>) -> String {
         Err("wrong") => "登録コードが違います",
         Err("expired") => "この登録コードは期限が切れています",
         Err("many") => "何度も間違えたため、しばらく登録できません",
-        Err(_) => "仲介サーバーにつながりません",
+        Err(_) => "仲介サーバーに接続できません",
     }
     .into()
 }
 /// What the user has to know about the broker. The second part tells whether they can connect again.
 fn broker_line(link: &LinkInfo) -> (String, bool) {
     match &link.broker {
-        Broker::Moved => ("登録コードが別のPCで使われたため、切断しました。".into(), true),
-        Broker::Replaced => ("別の音源サーバーが同じ設定でつないだため、切断しました。".into(), true),
-        Broker::Lost(_) => ("仲介サーバーにつながりません。自動でつなぎ直しています。".into(), false),
-        Broker::Connecting if link.qr.is_some() => ("仲介サーバーにつないでいます...".into(), false),
+        Broker::Moved => ("登録コードが他のコンピューターで使用されたため、切断しました。".into(), true),
+        Broker::Replaced => ("別の音源サーバーが同じ設定で接続したため、切断しました。".into(), true),
+        Broker::Lost(_) => ("仲介サーバーに接続できません。自動で再接続しています。".into(), false),
+        Broker::Connecting if link.qr.is_some() => ("仲介サーバーに接続しています...".into(), false),
         _ => (String::new(), false),
     }
 }
@@ -119,10 +119,10 @@ fn broker_line(link: &LinkInfo) -> (String, bool) {
 pub fn summary(link: &LinkInfo) -> String {
     let online = link.devices.iter().filter(|d| d.online).count();
     match (&link.broker, link.devices.len()) {
-        (Broker::Moved | Broker::Replaced, _) => "ほかのPCが使っているため、切断しました".into(),
-        (_, 0) => "登録した端末はありません".into(),
-        (_, n) if online > 0 => format!("登録した端末: {n}台(接続中 {online}台)"),
-        (_, n) => format!("登録した端末: {n}台"),
+        (Broker::Moved | Broker::Replaced, _) => "他のコンピューターで使用中のため、切断しました".into(),
+        (_, 0) => "登録済みのデバイスはありません".into(),
+        (_, n) if online > 0 => format!("登録済みのデバイス: {n}台(接続中 {online}台)"),
+        (_, n) => format!("登録済みのデバイス: {n}台"),
     }
 }
 /// The picture with its white edge, and its width on the screen.
@@ -273,7 +273,7 @@ mod phone_view_model {
             is_running = snap.phase == crate::service::ServerPhase::Running;
             if let Some((id, name)) = &link.paired {
                 paired_id = id.clone();
-                paired_text = format!("新しい端末を登録しました: {name}");
+                paired_text = format!("新しいデバイスを登録しました: {name}");
             }
             has_paired = link.paired.is_some();
             advise_awake = link.advise_awake && !snap.keep_awake;
@@ -412,7 +412,7 @@ struct DeviceRow {
         Button {
             Grid::column: 1
             vertical_alignment: VerticalAlignment::Center
-            text: "取り消し"
+            text: "許可を解除"
             role: elwindui::core::ui::ButtonRole::Destructive
             on_click: item.revoke
         }
@@ -463,7 +463,7 @@ pub struct PhoneWindow {
     body: view! {
         on_unmount: { on_unmount(); }
 
-        title: "SoraotoSoundServer — スマホ"
+        title: "SoraotoSoundServer — デバイスを追加"
         width: 460.0
         height: 660.0
         content: Grid {
@@ -496,7 +496,7 @@ pub struct PhoneWindow {
                                     text_wrapping: TextWrapping::Wrap
                                 }
                                 TextBlock {
-                                    text: "この端末は、外出先からもこのPCの音源を使えます。覚えがないときは取り消してください。"
+                                    text: "このデバイスは、外出先からもこのコンピューターの音源を使用できます。心当たりがない場合は、許可を解除してください。"
                                     font_size: 11.5
                                     opacity: 0.75
                                     text_wrapping: TextWrapping::Wrap
@@ -504,7 +504,7 @@ pub struct PhoneWindow {
                                 HorizontalLayout {
                                     spacing: 8.0
                                     Button {
-                                        text: "取り消し"
+                                        text: "許可を解除"
                                         role: elwindui::core::ui::ButtonRole::Destructive
                                         on_click: vm.revoke_paired
                                     }
@@ -532,13 +532,13 @@ pub struct PhoneWindow {
                                 spacing: 8.0
 
                                 TextBlock {
-                                    text: "PCがスリープすると、スマホからつながりません。サーバーの起動中はスリープしないようにできます。"
+                                    text: "スリープ中は、他のデバイスから接続できません。サーバーの起動中は、スリープを防止できます。"
                                     font_size: 11.5
                                     text_wrapping: TextWrapping::Wrap
                                 }
                                 HorizontalLayout {
                                     Button {
-                                        text: "起動中はスリープしない"
+                                        text: "起動中はスリープを防止"
                                         on_click: vm.keep_awake
                                     }
                                 }
@@ -557,7 +557,7 @@ pub struct PhoneWindow {
                             if vm.can_reconnect {
                                 HorizontalLayout {
                                     Button {
-                                        text: "このPCでつなぎ直す"
+                                        text: "このコンピューターで再接続"
                                         on_click: vm.reconnect
                                     }
                                 }
@@ -576,20 +576,20 @@ pub struct PhoneWindow {
                                 horizontal_alignment: HorizontalAlignment::Center
                             }
                             TextBlock {
-                                text: "スマホのカメラで読み取ってください。5分間、1台だけ使えます。"
+                                text: "追加するデバイスのカメラで読み取ってください。有効期限は5分で、1台だけ登録できます。"
                                 font_size: 11.5
                                 opacity: 0.75
                                 text_wrapping: TextWrapping::Wrap
                             }
                             TextBlock {
-                                text: "ほかの人に見せないでください。"
+                                text: "他の人に見せないでください。"
                                 font_size: 11.5
                                 opacity: 0.75
                                 text_wrapping: TextWrapping::Wrap
                             }
                             Button {
                                 horizontal_alignment: HorizontalAlignment::Center
-                                text: "QRコードを消す"
+                                text: "QRコードを非表示"
                                 on_click: vm.hide_code
                             }
                         }
@@ -597,7 +597,7 @@ pub struct PhoneWindow {
                         VerticalLayout {
                             spacing: 8.0
                             TextBlock {
-                                text: "スマホのWeb Playerから、外出先でもこのPCの音源を使えます。"
+                                text: "スマートフォンなどのWeb Playerから、外出先でもこのコンピューターの音源を使用できます。"
                                 font_size: 12.0
                                 text_wrapping: TextWrapping::Wrap
                             }
@@ -618,7 +618,7 @@ pub struct PhoneWindow {
                     }
 
                     TextBlock {
-                        text: "登録した端末"
+                        text: "登録済みのデバイス"
                         font_size: 12.5
                         font_weight: FontWeight::SEMI_BOLD
                     }
@@ -645,7 +645,7 @@ pub struct PhoneWindow {
                     }
 
                     TextBlock {
-                        text: "中継(TURN。直接つながらないときに使い、上限があるのはこれだけです)"
+                        text: "中継(TURN。直接接続できないときに使用します。上限があるのは中継だけです)"
                         font_size: 12.5
                         font_weight: FontWeight::SEMI_BOLD
                     }
@@ -702,7 +702,7 @@ pub struct PhoneWindow {
                     }
 
                     TextBlock {
-                        text: "接続の記録(このPCだけに残ります)"
+                        text: "接続履歴(このコンピューターだけに保存されます)"
                         font_size: 12.5
                         font_weight: FontWeight::SEMI_BOLD
                     }
@@ -761,11 +761,11 @@ mod tests {
         let noon = at(3, 28).timestamp_millis() as u64;
         let relay = RelayStatus { reason: None, usage: Some(Usage { used: 1_200_000_000, cap: 10_000_000_000, until: noon }) };
         assert!(usage_line(Some(&relay)).starts_with("中継(TURN)の今月の使用量(推計): 1.20 GB / 上限 10.00 GB。3月2"));
-        assert_eq!(relay_line(Some(&relay)), "使えます");
+        assert_eq!(relay_line(Some(&relay)), "使用できます");
         let mut link = LinkInfo::default();
-        assert_eq!(summary(&link), "登録した端末はありません");
+        assert_eq!(summary(&link), "登録済みのデバイスはありません");
         link.devices.push(DeviceInfo { id: "a".into(), name: "iPhone".into(), added: 1, used: noon, online: true });
-        assert_eq!(summary(&link), "登録した端末: 1台(接続中 1台)");
+        assert_eq!(summary(&link), "登録済みのデバイス: 1台(接続中 1台)");
         link.broker = Broker::Moved;
         assert!(broker_line(&link).1 && summary(&link).contains("切断"));
         let r = Record { device: "a".into(), name: "iPhone".into(), began: noon, until: noon + 60_000, end: None, lan: Bytes { sent: 2_000_000, received: 1000 }, ..Default::default() };

@@ -161,6 +161,10 @@ impl Rtc {
         // The statistics leave out the address of a browser that does not tell it.
         let pair = self.pc.sctp().await?.transport().ice_transport().get_selected_candidate_pair().await.ok()??;
         let (own, other) = (pair.local(), pair.remote());
+        // The name that a browser gives in place of its address. Only computers in one network find it (multicast DNS).
+        if other.address.ends_with(".local") {
+            return Some(Route::Lan);
+        }
         let (a, b): (IpAddr, IpAddr) = (own.address.parse().ok()?, other.address.parse().ok()?);
         let relayed = other.typ == RTCIceCandidateType::Relay || self.relays.lock().unwrap().contains(&SocketAddr::new(b, other.port));
         Some(if relayed { Route::Relay } else if near(a, b) { Route::Lan } else { Route::Direct })
