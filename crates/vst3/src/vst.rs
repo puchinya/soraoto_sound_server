@@ -13,13 +13,18 @@ use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
     audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
+    presets::{
+        MAX_PRESET_FILE_BYTES, MidiProgramParamIds, PresetSource, append_midi_program_params,
+        merge_presets, midi_bank_from_plain, midi_program_from_plain, parse_vstpreset,
+        scan_preset_files_in_dirs, vst3_preset_search_dirs, vstpreset_matches_class_id,
+    },
     render_offline,
     state::state_hash,
 };
 use protocol::{Failure, Value, map, status};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::c_void,
     mem::MaybeUninit,
     path::Path,
@@ -72,19 +77,39 @@ impl ScannedVst3 {
     }
 }
 
-/// Extracted detailed VST3 metadata (units, typed parameters, factory presets, program change param).
-#[derive(Clone, Debug, Default)]
+/// Extracted detailed VST3 metadata (units, typed parameters, factory & OS presets, program change param).
+#[derive(Clone, Debug)]
 pub struct Vst3Details {
     pub units: Vec<UnitSpec>,
     pub params: Vec<ParamSpec>,
     pub presets: Vec<PresetSpec>,
+    pub preset_sources: BTreeMap<i32, PresetSource>,
     pub program_change_param: Option<(u32, i32)>,
+    pub midi_params: MidiProgramParamIds,
+}
+
+impl Default for Vst3Details {
+    fn default() -> Self {
+        let mut units = Vec::new();
+        let mut params = Vec::new();
+        let midi_params = append_midi_program_params(&mut units, &mut params);
+        Self {
+            units,
+            params,
+            presets: Vec::new(),
+            preset_sources: BTreeMap::new(),
+            program_change_param: None,
+            midi_params,
+        }
+    }
 }
 
 struct ActivePlugin {
     info: ScannedVst3,
     params_by_id: HashMap<u32, ParamSpec>,
+    preset_sources: BTreeMap<i32, PresetSource>,
     program_change_param: Option<(u32, i32)>,
+    midi_params: MidiProgramParamIds,
 }
 
 static ACTIVE_PLUGIN: OnceLock<ActivePlugin> = OnceLock::new();
@@ -94,7 +119,9 @@ pub fn set_active_plugin(info: ScannedVst3, details: &Vst3Details) {
     let _ = ACTIVE_PLUGIN.set(ActivePlugin {
         info,
         params_by_id,
+        preset_sources: details.preset_sources.clone(),
         program_change_param: details.program_change_param,
+        midi_params: details.midi_params,
     });
 }
 
@@ -244,21 +271,39 @@ fn map_vst3_unit(raw: &str) -> &'static str {
     }
 }
 
-/// Instantiates a short-lived VST3 component/controller to extract units, parameters, and factory presets.
+/// Instantiates a short-lived VST3 component/controller to extract units, parameters, factory & OS presets.
 pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
     let Ok(mut core) = LoadedCore::open(Path::new(&info.bundle_path), &info.id) else {
         return Vst3Details::default();
     };
-    let details = if let Some(ctrl) = &core.controller {
+    let (mut units, mut params, factory_presets, program_change_param) = if let Some(ctrl) = &core.controller {
         extract_details_from_controller(ctrl)
     } else {
-        Vst3Details::default()
+        (Vec::new(), Vec::new(), Vec::new(), None)
     };
     core.shutdown();
-    details
+
+    let midi_params = append_midi_program_params(&mut units, &mut params);
+    let expected_tuid = info.id.strip_prefix("vst.").unwrap_or("");
+    let file_presets = scan_preset_files_in_dirs(&vst3_preset_search_dirs(&info.vendor, &info.name), "vstpreset")
+        .into_iter()
+        .filter(|p| expected_tuid.len() != 32 || vstpreset_matches_class_id(&p.path, expected_tuid))
+        .collect();
+    let (presets, preset_sources) = merge_presets(factory_presets, file_presets);
+
+    Vst3Details {
+        units,
+        params,
+        presets,
+        preset_sources,
+        program_change_param,
+        midi_params,
+    }
 }
 
-fn extract_details_from_controller(ctrl: &ComPtr<IEditController>) -> Vst3Details {
+fn extract_details_from_controller(
+    ctrl: &ComPtr<IEditController>,
+) -> (Vec<UnitSpec>, Vec<ParamSpec>, Vec<PresetSpec>, Option<(u32, i32)>) {
     let mut units = Vec::new();
     let mut presets = Vec::new();
     let mut root_program_list_id = kNoProgramListId;
@@ -401,7 +446,7 @@ fn extract_details_from_controller(ctrl: &ComPtr<IEditController>) -> Vst3Detail
         });
     }
 
-    Vst3Details { units, params, presets, program_change_param }
+    (units, params, presets, program_change_param)
 }
 
 struct UiState {
@@ -413,6 +458,7 @@ struct UiState {
 /// Live VST3 instrument instance for one `soraoto_sound_server` plugin instance.
 pub struct Vst3Instance {
     instance_key: u64,
+    plugin_tuid_hex: String,
     title: String,
     local: bool,
     /// It makes sound while somebody plays.
@@ -423,6 +469,11 @@ pub struct Vst3Instance {
     num_audio_outputs: usize,
     extra_output_channels: Vec<usize>,
     params_by_id: HashMap<u32, ParamSpec>,
+    preset_sources: BTreeMap<i32, PresetSource>,
+    midi_params: MidiProgramParamIds,
+    midi_program: Option<u8>,
+    midi_bank_msb: u8,
+    midi_bank_lsb: u8,
     overridden_params: HashSet<u32>,
     warmed_up: bool,
     program_change_param: Option<(u32, i32)>,
@@ -461,7 +512,9 @@ impl Vst3Instance {
     pub fn new(
         info: &ScannedVst3,
         params_by_id: HashMap<u32, ParamSpec>,
+        preset_sources: BTreeMap<i32, PresetSource>,
         program_change_param: Option<(u32, i32)>,
+        midi_params: MidiProgramParamIds,
         begin: &Begin,
     ) -> Answer<Self> {
         let core = LoadedCore::open(Path::new(&info.bundle_path), &info.id)?;
@@ -481,6 +534,7 @@ impl Vst3Instance {
 
         let mut inst = Self {
             instance_key: NEXT_INSTANCE_KEY.fetch_add(1, Ordering::Relaxed),
+            plugin_tuid_hex: info.id.strip_prefix("vst.").unwrap_or("").to_ascii_lowercase(),
             title: info.window_title(),
             local: begin.local,
             realtime: begin.realtime(),
@@ -490,6 +544,11 @@ impl Vst3Instance {
             num_audio_outputs: 1,
             extra_output_channels: Vec::new(),
             params_by_id,
+            preset_sources,
+            midi_params,
+            midi_program: None,
+            midi_bank_msb: 0,
+            midi_bank_lsb: 0,
             overridden_params: HashSet::new(),
             warmed_up: false,
             program_change_param,
@@ -749,7 +808,67 @@ impl Vst3Instance {
         self.input_events.push(ev);
     }
 
+    fn is_midi_program_param(&self, id: u32) -> bool {
+        id == self.midi_params.program || id == self.midi_params.bank_msb || id == self.midi_params.bank_lsb
+    }
+
+    fn send_midi_program(&mut self, offset: i32) {
+        let Some(program) = self.midi_program else {
+            return;
+        };
+        if let Some(pid) = self.lookup_midi_cc_param(0, 0) {
+            self.input_params
+                .add_point(pid, offset, (self.midi_bank_msb as f64 / 127.0).clamp(0.0, 1.0));
+        }
+        if let Some(pid) = self.lookup_midi_cc_param(0, 32) {
+            self.input_params
+                .add_point(pid, offset, (self.midi_bank_lsb as f64 / 127.0).clamp(0.0, 1.0));
+        }
+        if let Some((pid, step_count)) = self.program_change_param {
+            let steps = if step_count > 0 { step_count as f64 } else { 127.0 };
+            let norm = (program as f64 / steps).clamp(0.0, 1.0);
+            self.apply_normalized_parameter(pid, norm, offset);
+        }
+    }
+
+    fn apply_raw_state(&mut self, comp_bytes: Vec<u8>, ctrl_bytes: Option<Vec<u8>>) -> Answer<()> {
+        let comp_stream = ComWrapper::new(MemoryStream::from_bytes(comp_bytes));
+        if let Some(sref) = comp_stream.as_com_ref::<IBStream>() {
+            let st = unsafe { self.core.component.setState(sref.as_ptr()) };
+            if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
+                return Err(vst_err("IComponent::setState", st));
+            }
+            if let Some(ctrl) = &self.core.controller {
+                comp_stream.reset();
+                unsafe { let _ = ctrl.setComponentState(sref.as_ptr()); }
+            }
+        }
+        if self.core.split_controller
+            && let Some(ctrl) = &self.core.controller
+            && let Some(cb) = ctrl_bytes
+        {
+            let ctrl_stream = ComWrapper::new(MemoryStream::from_bytes(cb));
+            if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>() {
+                unsafe { let _ = ctrl.setState(sref.as_ptr()); }
+            }
+        }
+        self.overridden_params.clear();
+        self.warmed_up = false;
+        self.handler_events.lock().unwrap().dirty = false;
+        let digest = self.current_state_digest();
+        self.ui.lock().unwrap().last_synced_hash = digest;
+        Ok(())
+    }
+
     fn apply_normalized_parameter(&mut self, id: u32, normalized: f64, offset: i32) {
+        if self.is_midi_program_param(id) {
+            let plain = self
+                .params_by_id
+                .get(&id)
+                .map_or(normalized, |spec| spec.denormalize(normalized));
+            self.apply_plain_parameter(id, plain, offset);
+            return;
+        }
         let norm = normalized.clamp(0.0, 1.0);
         self.input_params.add_point(id, offset, norm);
         if let Some(ctrl) = &self.core.controller {
@@ -758,6 +877,24 @@ impl Vst3Instance {
     }
 
     fn apply_plain_parameter(&mut self, id: u32, plain: f64, offset: i32) {
+        if !plain.is_finite() {
+            return;
+        }
+        if id == self.midi_params.program {
+            self.midi_program = midi_program_from_plain(plain);
+            self.send_midi_program(offset);
+            return;
+        }
+        if id == self.midi_params.bank_msb {
+            self.midi_bank_msb = midi_bank_from_plain(plain);
+            self.send_midi_program(offset);
+            return;
+        }
+        if id == self.midi_params.bank_lsb {
+            self.midi_bank_lsb = midi_bank_from_plain(plain);
+            self.send_midi_program(offset);
+            return;
+        }
         let norm = self
             .params_by_id
             .get(&id)
@@ -774,6 +911,7 @@ impl Vst3Instance {
                 let _ = self.core.processor.setProcessing(1);
             }
         }
+        self.send_midi_program(0);
     }
 }
 
@@ -954,32 +1092,8 @@ impl Instrument for Vst3Instance {
         }
         let decoded = self.store.lock().unwrap().decode(state)?;
         if let Some((comp_bytes, ctrl_bytes)) = decoded {
-            let comp_stream = ComWrapper::new(MemoryStream::from_bytes(comp_bytes));
-            if let Some(sref) = comp_stream.as_com_ref::<IBStream>() {
-                let st = unsafe { self.core.component.setState(sref.as_ptr()) };
-                if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
-                    return Err(vst_err("IComponent::setState", st));
-                }
-                if let Some(ctrl) = &self.core.controller {
-                    comp_stream.reset();
-                    unsafe { let _ = ctrl.setComponentState(sref.as_ptr()); }
-                }
-            }
-            if self.core.split_controller
-                && let Some(ctrl) = &self.core.controller
-                && let Some(cb) = ctrl_bytes
-            {
-                let ctrl_stream = ComWrapper::new(MemoryStream::from_bytes(cb));
-                if let Some(sref) = ctrl_stream.as_com_ref::<IBStream>() {
-                    unsafe { let _ = ctrl.setState(sref.as_ptr()); }
-                }
-            }
-            self.overridden_params.clear();
-            self.warmed_up = false;
+            self.apply_raw_state(comp_bytes, ctrl_bytes)?;
             self.last_state_hash = Some(state_hash(state));
-            self.handler_events.lock().unwrap().dirty = false;
-            let digest = self.current_state_digest();
-            self.ui.lock().unwrap().last_synced_hash = digest;
         }
         Ok(())
     }
@@ -1041,18 +1155,40 @@ impl Instrument for Vst3Instance {
                     .first()
                     .and_then(Value::int)
                     .ok_or_else(|| plugin::invalid("missing preset id"))? as i32;
-                let Some((param_id, step_count)) = self.program_change_param else {
-                    return Err(Failure::new(
-                        status::UNSUPPORTED,
-                        "VST3 plugin does not expose a program-change parameter",
-                    ));
-                };
-                let norm = if step_count > 0 {
-                    (preset_id as f64 / step_count as f64).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                Instrument::set_parameter(self, param_id, norm);
+                match self.preset_sources.get(&preset_id).cloned() {
+                    Some(PresetSource::File(path)) => {
+                        let meta = std::fs::metadata(&path)
+                            .map_err(|e| Failure::new(status::ASSET_UNAVAILABLE, format!("preset file unavailable: {e}")))?;
+                        if meta.len() > MAX_PRESET_FILE_BYTES {
+                            return Err(plugin::invalid("preset file exceeds maximum allowed size"));
+                        }
+                        let bytes = std::fs::read(&path)
+                            .map_err(|e| Failure::new(status::INTERNAL, format!("failed to read preset file: {e}")))?;
+                        let preset = parse_vstpreset(&bytes).map_err(plugin::invalid)?;
+                        if self.plugin_tuid_hex.len() == 32 && preset.class_id_hex != self.plugin_tuid_hex {
+                            return Err(plugin::invalid("vstpreset belongs to a different plugin"));
+                        }
+                        self.apply_raw_state(preset.component_state, preset.controller_state)?;
+                    }
+                    source => {
+                        let idx = match source {
+                            Some(PresetSource::Factory(i)) => i,
+                            _ => preset_id,
+                        };
+                        let Some((param_id, step_count)) = self.program_change_param else {
+                            return Err(Failure::new(
+                                status::UNSUPPORTED,
+                                "VST3 plugin does not expose a program-change parameter",
+                            ));
+                        };
+                        let norm = if step_count > 0 {
+                            (idx as f64 / step_count as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        Instrument::set_parameter(self, param_id, norm);
+                    }
+                }
                 let mut ui = self.ui.lock().unwrap();
                 ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
                 Ok(())
@@ -1212,7 +1348,9 @@ pub fn make_instance(begin: &Begin) -> Answer<Box<dyn Instrument>> {
     Ok(Box::new(Vst3Instance::new(
         &active.info,
         active.params_by_id.clone(),
+        active.preset_sources.clone(),
         active.program_change_param,
+        active.midi_params,
         begin,
     )?))
 }
@@ -1264,8 +1402,15 @@ mod tests {
             home: std::env::temp_dir().join(format!("soraoto_vst3_test_{}", std::process::id())),
         };
         let params_by_id: HashMap<u32, ParamSpec> = details.params.iter().map(|p| (p.id, p.clone())).collect();
-        let mut inst = Vst3Instance::new(info, params_by_id, details.program_change_param, &begin)
-            .expect("instantiate discovered VST3 instrument");
+        let mut inst = Vst3Instance::new(
+            info,
+            params_by_id,
+            details.preset_sources.clone(),
+            details.program_change_param,
+            details.midi_params,
+            &begin,
+        )
+        .expect("instantiate discovered VST3 instrument");
 
         // Remote WebRTC connection must refuse native editor window.
         let ui_out = inst.ui_output();

@@ -382,8 +382,8 @@ pub fn build_full_descriptor(
             },
             map! {
                 "id" => "load_preset",
-                "name" => "Load Factory Preset",
-                "description" => "Applies a factory preset by number.",
+                "name" => "Load Preset",
+                "description" => "Applies a factory or OS-standard preset by number.",
                 "parameters" => vec![map! { "name" => "id", "type" => "int" }],
                 "result" => "none",
                 "timeout_ms" => 3000u32,

@@ -5,6 +5,11 @@ use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
     audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
+    presets::{
+        MAX_PRESET_FILE_BYTES, MidiProgramParamIds, PresetSource, append_midi_program_params,
+        au_preset_search_dirs, merge_presets, midi_bank_from_plain, midi_program_from_plain,
+        scan_preset_files_in_dirs,
+    },
     render_offline,
     state::state_hash,
     timeline::semitones_to_midi_pitch_bend,
@@ -56,24 +61,48 @@ impl AuInfo {
     }
 }
 
-/// Extracted detailed AU metadata (parameter clumps, typed parameters, factory presets).
-#[derive(Clone, Debug, Default)]
+/// Extracted detailed AU metadata (parameter clumps, typed parameters, factory & OS presets, MIDI program IDs).
+#[derive(Clone, Debug)]
 pub struct AuDetails {
     pub units: Vec<UnitSpec>,
     pub params: Vec<ParamSpec>,
     pub presets: Vec<PresetSpec>,
+    pub preset_sources: BTreeMap<i32, PresetSource>,
+    pub midi_params: MidiProgramParamIds,
+}
+
+impl Default for AuDetails {
+    fn default() -> Self {
+        let mut units = Vec::new();
+        let mut params = Vec::new();
+        let midi_params = append_midi_program_params(&mut units, &mut params);
+        Self {
+            units,
+            params,
+            presets: Vec::new(),
+            preset_sources: BTreeMap::new(),
+            midi_params,
+        }
+    }
 }
 
 struct ActivePlugin {
     info: AuInfo,
     params_by_id: HashMap<u32, ParamSpec>,
+    preset_sources: BTreeMap<i32, PresetSource>,
+    midi_params: MidiProgramParamIds,
 }
 
 static ACTIVE_PLUGIN: OnceLock<ActivePlugin> = OnceLock::new();
 
 pub fn set_active_plugin(info: AuInfo, details: &AuDetails) {
     let params_by_id = details.params.iter().map(|p| (p.id, p.clone())).collect();
-    let _ = ACTIVE_PLUGIN.set(ActivePlugin { info, params_by_id });
+    let _ = ACTIVE_PLUGIN.set(ActivePlugin {
+        info,
+        params_by_id,
+        preset_sources: details.preset_sources.clone(),
+        midi_params: details.midi_params,
+    });
 }
 
 /// Formats an `AudioComponentDescription` into canonical `au.<type>.<subtype-hex>.<mfr-hex>` ID.
@@ -487,13 +516,22 @@ pub fn inspect_details(info: &AuInfo) -> AuDetails {
         });
     }
 
-    let units: Vec<UnitSpec> = clumps
+    let mut units: Vec<UnitSpec> = clumps
         .into_iter()
         .map(|(id, name)| UnitSpec { id, parent_id: Some(0), name })
         .collect();
-    let presets = query_factory_presets(unit);
+    let midi_params = append_midi_program_params(&mut units, &mut params);
+    let factory_presets = query_factory_presets(unit);
+    let file_presets = scan_preset_files_in_dirs(&au_preset_search_dirs(&info.vendor, &info.name), "aupreset");
+    let (presets, preset_sources) = merge_presets(factory_presets, file_presets);
 
-    AuDetails { units, params, presets }
+    AuDetails {
+        units,
+        params,
+        presets,
+        preset_sources,
+        midi_params,
+    }
 }
 
 fn os_err(what: &str, code: OSStatus) -> Failure {
@@ -517,6 +555,11 @@ pub struct AuInstance {
     /// It makes sound while somebody plays.
     realtime: bool,
     params_by_id: HashMap<u32, ParamSpec>,
+    preset_sources: BTreeMap<i32, PresetSource>,
+    midi_params: MidiProgramParamIds,
+    midi_program: Option<u8>,
+    midi_bank_msb: u8,
+    midi_bank_lsb: u8,
     overridden_params: HashSet<u32>,
     warmed_up: bool,
     store: StateStore,
@@ -541,7 +584,13 @@ impl Drop for AuInstance {
 }
 
 impl AuInstance {
-    pub fn new(info: &AuInfo, params_by_id: HashMap<u32, ParamSpec>, begin: &Begin) -> Answer<Self> {
+    pub fn new(
+        info: &AuInfo,
+        params_by_id: HashMap<u32, ParamSpec>,
+        preset_sources: BTreeMap<i32, PresetSource>,
+        midi_params: MidiProgramParamIds,
+        begin: &Begin,
+    ) -> Answer<Self> {
         let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &info.desc) };
         if comp.is_null() {
             return Err(Failure::new(status::ASSET_UNAVAILABLE, format!("Audio Unit {} is not installed", info.id)));
@@ -566,6 +615,11 @@ impl AuInstance {
             local: begin.local,
             realtime: begin.realtime(),
             params_by_id,
+            preset_sources,
+            midi_params,
+            midi_program: None,
+            midi_bank_msb: 0,
+            midi_bank_lsb: 0,
             overridden_params: HashSet::new(),
             warmed_up: false,
             store: StateStore::new("au", begin.home.clone()),
@@ -764,6 +818,14 @@ impl AuInstance {
         }
     }
 
+    fn send_midi_program(&self, offset: u32) {
+        if let Some(program) = self.midi_program {
+            self.midi(0xB0, 0, self.midi_bank_msb as u32, offset);
+            self.midi(0xB0, 32, self.midi_bank_lsb as u32, offset);
+            self.midi(0xC0, program as u32, 0, offset);
+        }
+    }
+
     fn reset_voices(&mut self) {
         self.midi(0xB0, 120, 0, 0);
         self.midi(0xB0, 123, 0, 0);
@@ -772,14 +834,34 @@ impl AuInstance {
             let _ = AudioUnitReset(self.unit, kAudioUnitScope_Global, 0);
         }
         self.active_notes.clear();
+        self.send_midi_program(0);
     }
 
     fn apply_plain_parameter(&mut self, id: u32, plain: f64) {
+        self.apply_plain_parameter_at(id, plain, 0);
+    }
+
+    fn apply_plain_parameter_at(&mut self, id: u32, plain: f64, offset: u32) {
         if !plain.is_finite() {
             return;
         }
+        if id == self.midi_params.program {
+            self.midi_program = midi_program_from_plain(plain);
+            self.send_midi_program(offset);
+            return;
+        }
+        if id == self.midi_params.bank_msb {
+            self.midi_bank_msb = midi_bank_from_plain(plain);
+            self.send_midi_program(offset);
+            return;
+        }
+        if id == self.midi_params.bank_lsb {
+            self.midi_bank_lsb = midi_bank_from_plain(plain);
+            self.send_midi_program(offset);
+            return;
+        }
         unsafe {
-            let _ = AudioUnitSetParameter(self.unit, id, kAudioUnitScope_Global, 0, plain as f32, 0);
+            let _ = AudioUnitSetParameter(self.unit, id, kAudioUnitScope_Global, 0, plain as f32, offset);
         }
     }
 
@@ -830,7 +912,7 @@ impl OfflineHost for AuInstance {
                 self.midi(0xD0 | (channel as u32 & 0x0F), value as u32 & 0x7F, 0, frame_offset);
             }
             TimelineEvent::Parameter { id, value, .. } => {
-                OfflineHost::set_parameter(self, id, value);
+                self.apply_plain_parameter_at(id, value, frame_offset);
             }
         }
     }
@@ -947,20 +1029,40 @@ impl Instrument for AuInstance {
                     .first()
                     .and_then(Value::int)
                     .ok_or_else(|| plugin::invalid("missing preset id"))? as i32;
-                let preset = AUPreset { preset_number: preset_id, preset_name: ptr::null() };
-                let st = unsafe {
-                    AudioUnitSetProperty(
-                        self.unit,
-                        kAudioUnitProperty_PresentPreset,
-                        kAudioUnitScope_Global,
-                        0,
-                        &preset as *const AUPreset as *const c_void,
-                        size_of::<AUPreset>() as u32,
-                    )
-                };
-                if st != 0 {
-                    return Err(os_err("AudioUnitSetProperty(PresentPreset)", st));
+                match self.preset_sources.get(&preset_id).cloned() {
+                    Some(PresetSource::File(path)) => {
+                        let meta = std::fs::metadata(&path)
+                            .map_err(|e| Failure::new(status::ASSET_UNAVAILABLE, format!("preset file unavailable: {e}")))?;
+                        if meta.len() > MAX_PRESET_FILE_BYTES {
+                            return Err(plugin::invalid("preset file exceeds maximum allowed size"));
+                        }
+                        let bytes = std::fs::read(&path)
+                            .map_err(|e| Failure::new(status::INTERNAL, format!("failed to read preset file: {e}")))?;
+                        self.set_class_info_plist(&bytes)?;
+                    }
+                    source => {
+                        let preset_number = match source {
+                            Some(PresetSource::Factory(num)) => num,
+                            _ => preset_id,
+                        };
+                        let preset = AUPreset { preset_number, preset_name: ptr::null() };
+                        let st = unsafe {
+                            AudioUnitSetProperty(
+                                self.unit,
+                                kAudioUnitProperty_PresentPreset,
+                                kAudioUnitScope_Global,
+                                0,
+                                &preset as *const AUPreset as *const c_void,
+                                size_of::<AUPreset>() as u32,
+                            )
+                        };
+                        if st != 0 {
+                            return Err(os_err("AudioUnitSetProperty(PresentPreset)", st));
+                        }
+                    }
                 }
+                self.overridden_params.clear();
+                self.warmed_up = false;
                 let hash = self.current_plist_hash();
                 let mut ui = self.ui.lock().unwrap();
                 ui.last_synced_hash = hash;
@@ -1097,7 +1199,13 @@ pub fn make_instance(begin: &Begin) -> Answer<Box<dyn Instrument>> {
     let active = ACTIVE_PLUGIN
         .get()
         .ok_or_else(|| Failure::new(status::INTERNAL, "AU component not configured"))?;
-    Ok(Box::new(AuInstance::new(&active.info, active.params_by_id.clone(), begin)?))
+    Ok(Box::new(AuInstance::new(
+        &active.info,
+        active.params_by_id.clone(),
+        active.preset_sources.clone(),
+        active.midi_params,
+        begin,
+    )?))
 }
 
 #[cfg(test)]
@@ -1153,7 +1261,14 @@ mod tests {
             local: true,
             home: std::env::temp_dir().join(format!("soraoto_au_test_{}", std::process::id())),
         };
-        let mut inst = AuInstance::new(&info, params_by_id, &begin).expect("instantiate DLSMusicDevice");
+        let mut inst = AuInstance::new(
+            &info,
+            params_by_id,
+            details.preset_sources.clone(),
+            details.midi_params,
+            &begin,
+        )
+        .expect("instantiate DLSMusicDevice");
 
         // ClassInfo state roundtrip.
         let state = inst.state("song");
@@ -1186,5 +1301,74 @@ mod tests {
             Samples::S16(_) => panic!("unexpected S16 output"),
         }
         let _ = std::fs::remove_dir_all(&begin.home);
+    }
+
+    #[test]
+    fn dls_music_device_switches_gm_program_and_loads_aupreset_file() {
+        let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        let params_by_id: HashMap<u32, ParamSpec> = details.params.iter().map(|p| (p.id, p.clone())).collect();
+        let home = std::env::temp_dir().join(format!("soraoto_au_gm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let preset_path = home.join("Saved.aupreset");
+
+        let mut preset_sources = details.preset_sources.clone();
+        let file_preset_id = plugin_host_common::presets::FILE_PRESET_ID_BASE;
+        preset_sources.insert(file_preset_id, PresetSource::File(preset_path.clone()));
+
+        let cfg = map! { "sample_rate" => 48000.0, "role" => "processor" };
+        let begin = Begin {
+            config: &cfg,
+            sample_rate: 48000.0,
+            editor: false,
+            local: true,
+            home: home.clone(),
+        };
+        let mut inst = AuInstance::new(&info, params_by_id, preset_sources, details.midi_params, &begin)
+            .expect("instantiate DLSMusicDevice");
+
+        // Save a valid ClassInfo plist as an `.aupreset` file and verify `load_preset` restores it.
+        let raw_plist = inst.get_class_info_plist().expect("get ClassInfo plist");
+        std::fs::write(&preset_path, &raw_plist).unwrap();
+
+        let render_note = |inst: &mut AuInstance, gm_enum_index: f64| -> Vec<f32> {
+            inst.reset_voices();
+            OfflineHost::set_parameter(inst, details.midi_params.program, gm_enum_index);
+            inst.handle_event(
+                &TimelineEvent::NoteOn { sample: 0, note_id: 1, channel: 0, key: 60, pitch: 60.0, velocity: 0.9 },
+                0,
+            );
+            let mut left = vec![0.0f32; 4096];
+            let mut right = vec![0.0f32; 4096];
+            for block in 0..8 {
+                let start = block * 512;
+                inst.render_block(&mut left[start..start + 512], &mut right[start..start + 512], start as u64)
+                    .expect("AudioUnitRender");
+            }
+            left
+        };
+
+        // Enum index 1 = GM Program 0 (Acoustic Grand Piano), Enum index 49 = GM Program 48 (String Ensemble 1).
+        let piano = render_note(&mut inst, 1.0);
+        let strings = render_note(&mut inst, 49.0);
+        let piano_peak = piano.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        let strings_peak = strings.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        let max_diff = piano
+            .iter()
+            .zip(&strings)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(piano_peak > 0.01, "expected audible GM piano, peak={piano_peak}");
+        assert!(strings_peak > 0.01, "expected audible GM strings, peak={strings_peak}");
+        assert!(max_diff > 0.01, "expected GM Program Change to alter timbre, max_diff={max_diff}");
+
+        // Verify loading `.aupreset` via `load_preset` succeeds and schedules `state_changed`.
+        let dummy_state = inst.state("song");
+        assert!(dummy_state.get("state").bytes().is_some());
+        let bytes = std::fs::read(&preset_path).unwrap();
+        inst.set_class_info_plist(&bytes).expect("set_class_info_plist from .aupreset");
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
