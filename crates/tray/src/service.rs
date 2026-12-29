@@ -22,7 +22,10 @@ pub struct UiSnapshot {
     pub plugins: Vec<PluginInfo>,
     pub sites: Vec<SiteInfo>,
     pub keep_awake: bool,
+    pub development: bool,
     pub awake_error: Option<String>,
+    /// Why a setting could not be kept.
+    pub setting_error: Option<String>,
     pub link: LinkInfo,
     pub records: Vec<Record>,
     /// The answer to what the user asked of the broker.
@@ -42,8 +45,10 @@ impl UiSnapshot {
             waiting: None,
             plugins: Vec::new(),
             sites: Vec::new(),
-            keep_awake: config.is_some_and(|c| c.keep_awake()),
+            keep_awake: config.as_ref().is_some_and(|c| c.keep_awake()),
+            development: config.is_some_and(|c| c.development()),
             awake_error: None,
+            setting_error: None,
             link: LinkInfo::default(),
             records: Vec::new(),
             note: None,
@@ -65,7 +70,9 @@ impl UiSnapshot {
             plugins: snap.plugins,
             sites: snap.sites,
             keep_awake: snap.keep_awake,
+            development: snap.development,
             awake_error: snap.awake_error,
+            setting_error: None,
             link: snap.link,
             records: app.link.traffic.list(),
             note: None,
@@ -79,6 +86,7 @@ pub enum Command {
     Restart,
     ChangePort(u16),
     KeepAwake(bool),
+    Development(bool),
     Rescan,
     RestartPlugin(String),
     RevokeSite(String),
@@ -239,6 +247,22 @@ pub fn spawn_supervisor(
                         send(snap);
                     }
                 },
+                Command::Development(on) => {
+                    let saved = match &running {
+                        Some(server) => server.app.set_development(on),
+                        None => options.resolve_home().and_then(|home| {
+                            server::config::Config::open(home.join("config.yaml"))
+                                .and_then(|c| c.set_development(on))
+                                .map_err(|e| e.to_string())
+                        }),
+                    };
+                    let mut snap = match &running {
+                        Some(server) => UiSnapshot::from_running(server),
+                        None => UiSnapshot::inactive(ServerPhase::Stopped, &options),
+                    };
+                    snap.setting_error = saved.err();
+                    send(snap);
+                }
                 Command::Rescan => {
                     if let Some(server) = &running {
                         server.app.scan().await;

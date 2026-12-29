@@ -148,8 +148,8 @@ enum Ask {
 pub struct Link {
     pub devices: Devices,
     pub traffic: Traffic,
-    broker: String,
-    site: String,
+    /// The addresses of the broker and of the site.
+    place: Mutex<(String, String)>,
     state: Mutex<State>,
     /// Something about who needs the broker is different.
     changed: Notify,
@@ -160,12 +160,22 @@ pub struct Link {
 impl Link {
     pub fn new(devices: Devices, traffic: Traffic, broker: String, site: String) -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
-        Self { devices, traffic, broker, site, state: Mutex::default(), changed: Notify::new(), asks, asked: Mutex::new(Some(asked)), next: AtomicU64::new(1) }
+        Self { devices, traffic, place: Mutex::new((broker, site)), state: Mutex::default(), changed: Notify::new(), asks, asked: Mutex::new(Some(asked)), next: AtomicU64::new(1) }
+    }
+    /// Uses another broker and site from now on. The devices that are here stay.
+    pub fn go(&self, app: &App, broker: String, site: String) {
+        *self.place.lock().unwrap() = (broker, site);
+        // The code is for the other site, and what the other broker said is not true here.
+        self.want(app, |s| (s.qr, s.hold, s.relay) = (None, None, None));
+    }
+    fn broker(&self) -> String {
+        self.place.lock().unwrap().0.clone()
     }
     pub fn info(&self) -> LinkInfo {
+        let site = self.place.lock().unwrap().1.clone();
         let s = self.state.lock().unwrap();
         let devices = self.devices.list().into_iter().map(|d| DeviceInfo { online: s.online.iter().any(|p| p.id == d.id), id: d.id, name: d.name, added: d.added, used: d.used }).collect();
-        let qr = s.qr.as_ref().filter(|q| q.ends > Instant::now()).map(|q| (format!("{}#pair=1.{}.{}", self.site, seal::text(&self.devices.room()), seal::text(&q.secret)), q.until));
+        let qr = s.qr.as_ref().filter(|q| q.ends > Instant::now()).map(|q| (format!("{site}#pair=1.{}.{}", seal::text(&self.devices.room()), seal::text(&q.secret)), q.until));
         LinkInfo { broker: s.broker.clone(), relay: s.relay.clone(), qr, devices, paired: s.paired.clone(), advise_awake: s.advise_awake }
     }
     fn set(&self, app: &App, f: impl FnOnce(&mut State)) {
@@ -373,6 +383,8 @@ impl Phone {
 enum End {
     /// Nobody needs it.
     Unwanted,
+    /// Another broker is used now.
+    Elsewhere,
     Lost(String),
     Replaced,
     Moved,
@@ -423,6 +435,10 @@ async fn stay(app: Arc<App>) {
         }
         match end {
             End::Unwanted => failures = 0,
+            End::Elsewhere => {
+                failures = 0;
+                link.set(&app, |s| s.relay = None);
+            }
             End::Replaced => link.set(&app, |s| (s.broker, s.hold) = (Broker::Replaced, None)),
             End::Moved => link.set(&app, |s| (s.broker, s.hold, s.relay) = (Broker::Moved, None, None)),
             End::Lost(why) => {
@@ -445,7 +461,8 @@ fn old(app: &App) {
 async fn talk(app: &Arc<App>, asked: &mut mpsc::UnboundedReceiver<Ask>) -> End {
     let link = &app.link;
     let lost = |why: &str| End::Lost(why.to_string());
-    let url = format!("{}/v1/rooms/{}/owner", link.broker.trim_end_matches('/'), seal::text(&link.devices.room()));
+    let broker = link.broker();
+    let url = format!("{}/v1/rooms/{}/owner", broker.trim_end_matches('/'), seal::text(&link.devices.room()));
     let connect = async {
         let request = url.into_client_request().map_err(|e| e.to_string())?;
         let connector = Connector::Rustls(TLS.clone());
@@ -550,6 +567,10 @@ async fn talk(app: &Arc<App>, asked: &mut mpsc::UnboundedReceiver<Ask>) -> End {
                 if heard.elapsed() > PING * 5 / 2 {
                     return lost("the broker is silent");
                 }
+                if link.broker() != broker {
+                    let _ = ws.close(None).await;
+                    return End::Elsewhere;
+                }
                 if !link.wanted() {
                     let _ = ws.close(None).await;
                     return End::Unwanted;
@@ -559,6 +580,10 @@ async fn talk(app: &Arc<App>, asked: &mut mpsc::UnboundedReceiver<Ask>) -> End {
                 }
             }
             _ = link.changed.notified() => {
+                if link.broker() != broker {
+                    let _ = ws.close(None).await;
+                    return End::Elsewhere;
+                }
                 if !link.wanted() {
                     let _ = ws.close(None).await;
                     return End::Unwanted;

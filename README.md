@@ -114,6 +114,14 @@ ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への
 
 接続ごとの通信量は、経路ごとにこのPCに記録し、90日で消す。`config.yaml`の`record_days`で日数を変えられる。
 
+### 開発モード
+
+トレイの設定タブの「開発モード」をオンにすると、スマホとの接続に、開発用の仲介サーバー(`linkdev.soraoto.app`)とサイト(`dev.soraoto.app`)を使う。初めはオフで、切り替えはすぐに効く。CLI版では、`config.yaml`に`development: true`と書いてから起動する。
+
+- 登録コードは、開発用と本番用で別である。それぞれで登録する。
+- 登録した端末は、登録したときのサイトから使う。もう一方のモードの間は、接続できない。
+- 切り替えると、出していたQRコードは使えなくなる。使っている途中の接続は続く。
+
 ## PCをスリープさせない
 
 トレイの「起動中はスリープしない」をオンにすると、サーバーの起動中は、操作がなくてもPCが自動でスリープしない。初めはオフで、切り替えはすぐに効く。CLI版では、`config.yaml`に`keep_awake: true`と書いてから起動する。サーバーを終了すると元に戻る。
@@ -128,7 +136,7 @@ ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への
 
 | 場所 | 中身 |
 |---|---|
-| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、許可したサイト |
+| `~/.soraoto_sound_server/config.yaml` | ポート、スリープの禁止、開発モード、許可したサイト |
 | `~/.soraoto_sound_server/devices.json` | 登録した端末と、その鍵。ほかの人に渡さない |
 | `~/.soraoto_sound_server/connections.jsonl` | スマホの接続ごとの通信量の記録 |
 | `~/.soraoto_sound_server/resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約 |
