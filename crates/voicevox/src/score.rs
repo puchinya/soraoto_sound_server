@@ -260,4 +260,15 @@ mod tests {
         let pitch = 12.0 * (f0[60] / 440.0).log2() + 69.0;
         assert!((pitch - 61.0).abs() < 1e-9, "{pitch}");
     }
+    #[test]
+    fn negative_key_range_raises_teacher_score_for_low_notes() {
+        let p = phrase(vec![note(0.0, 1.0, 48.0, None)]).unwrap();
+        // Lower key_range (-17) asks the teacher to sing 17 semitones higher (C3 -> F4), then shifts pitch back to C3.
+        assert_eq!(p.score(-17.0)["notes"][1]["key"].as_i64(), Some(65));
+        assert_eq!(p.score(12.0)["notes"][1]["key"].as_i64(), Some(36));
+        let mut f0 = vec![440.0 * ((65.25f64 - 69.0) / 12.0).exp2(); 100];
+        p.bend(&mut f0, -17.0);
+        let pitch = 12.0 * (f0[60] / 440.0).log2() + 69.0;
+        assert!((pitch - 48.25).abs() < 1e-9, "{pitch}");
+    }
 }

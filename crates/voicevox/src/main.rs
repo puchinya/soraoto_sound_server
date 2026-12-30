@@ -214,10 +214,11 @@ impl Instrument for Voicevox {
         (self.result, self.actions) = (Value::Null, Vec::new());
         match id {
             "voices" | "teachers" => {
+                let voices = id == "voices";
                 let mut all = Vec::new();
                 for f in Self::first(arguments)? {
-                    for s in voice::styles(&f.path)?.into_iter().filter(|s| if id == "voices" { s.sings } else { s.teaches }) {
-                        all.push(map! { "value" => s.id.to_string(), "label" => format!("{} ({}) {}", s.character, s.name, f.name) });
+                    for s in voice::styles(&f.path)?.into_iter().filter(|s| if voices { s.sings } else { s.teaches }) {
+                        all.push(choice(&s, &f.name, voices));
                     }
                 }
                 self.result = all.into();
@@ -286,5 +287,50 @@ impl Instrument for Voicevox {
         let (gain_hz, gain) = phrase.volume(VOLUME, lead / phrase.rate, audio.len() as f64 / made.rate);
         call.progress(1.0, "")?;
         Ok(Sound { lead: lead as u32, rate: made.rate, samples: Samples::S16(vec![audio]), gain_hz, gain })
+    }
+}
+
+fn choice(s: &Style, file: &str, voice: bool) -> Value {
+    let mut fields = vec![
+        ("value".into(), s.id.to_string().into()),
+        ("label".into(), format!("{} ({}) {}", s.character, s.name, file).into()),
+    ];
+    let description = if voice { s.voice_description() } else { s.teacher_description() };
+    if let Some(d) = description {
+        fields.push(("description".into(), d.into()));
+    }
+    Value::Map(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style(id: u32, character: &str, name: &str, sings: bool, teaches: bool) -> Style {
+        Style { id, character: character.into(), name: name.into(), sings, teaches }
+    }
+
+    #[test]
+    fn voices_distinguish_humming_and_song() {
+        let humming = choice(&style(3011, "玄野武宏", "ノーマル", true, false), "s0.vvm", true);
+        assert_eq!(humming.get("value").text(), Some("3011"));
+        assert_eq!(humming.get("label").text(), Some("玄野武宏 (ノーマル) s0.vvm"));
+        assert_eq!(humming.get("description").text(), Some("ハミング(喋り声に近い声)"));
+
+        let song = choice(&style(6000, "波音リツ", "ノーマル", true, true), "s0.vvm", true);
+        assert_eq!(song.get("value").text(), Some("6000"));
+        assert_eq!(song.get("description").text(), Some("ソング(歌声らしい声)。音域の基準は key_range: 0"));
+    }
+
+    #[test]
+    fn teachers_omit_description_when_unknown() {
+        let song_teacher = choice(&style(6000, "波音リツ", "ノーマル", true, true), "s0.vvm", false);
+        assert_eq!(song_teacher.get("description").text(), Some("ソングの手本。音域の基準は key_range: 0"));
+
+        let teacher_only = choice(&style(7000, "手本", "ノーマル", false, true), "s1.vvm", false);
+        assert_eq!(teacher_only.get("value").text(), Some("7000"));
+        assert_eq!(teacher_only.get("description"), &Value::Null);
+        let Value::Map(fields) = teacher_only else { panic!("expected map") };
+        assert_eq!(fields.len(), 2);
     }
 }
