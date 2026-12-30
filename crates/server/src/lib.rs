@@ -735,6 +735,7 @@ impl RunningServer {
         }
         self.link.abort();
         self.app.tell(News::Shutdown);
+        self.app.link.wait_drained(Duration::from_secs(2)).await;
         self.app.stop_all();
         if let Some(task) = self.task.take() {
             let _ = task.await;

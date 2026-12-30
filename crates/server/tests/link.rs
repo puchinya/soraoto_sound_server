@@ -697,3 +697,69 @@ async fn another_broker_can_be_used_at_once() {
     until("the first one again", || s.info().relay.is_some_and(|r| r.usage.is_some())).await;
     assert!(s.broker.room.lock().unwrap().owner.is_some());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_keeps_device_and_shutdown_records_end_and_bytes() {
+    struct TempHome(PathBuf);
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let broker = Broker::start().await;
+    let home = TempHome(std::env::temp_dir().join(format!("sound-link-restart-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&home.0);
+    std::fs::create_dir_all(&home.0).unwrap();
+    std::fs::write(home.0.join("config.yaml"), format!("broker: ws://127.0.0.1:{}\n", broker.port)).unwrap();
+
+    let own = run(&home.0).await;
+    // Borrow `Server` semantics without transferring ownership of `home.0` deletion.
+    let fake_home = std::env::temp_dir().join(format!("sound-link-restart-empty-{}", std::process::id()));
+    let s = Server { own, broker: broker.clone(), home: fake_home };
+    let mut a = come(&s, &pair(s.code().await), same).await.unwrap();
+    let (key, _) = keys(&a.hello().await);
+    a.ask(CONFIRM, Value::Null).await.unwrap();
+    let call = a.send(MEASURE, 0, map! { "size" => 1u32 << 20 }.encode()).await;
+    assert_eq!(a.answer(call).await.unwrap().len(), 1 << 20);
+
+    // Graceful shutdown waits for active device lines to flush `end: "stopped"` and all transferred bytes.
+    s.own.app.tell(server::News::Shutdown);
+    s.own.app.link.wait_drained(Duration::from_secs(2)).await;
+    drop(s);
+    let _ = a.pc.close().await;
+
+    let saved = server::traffic::Traffic::open(home.0.join("connections.jsonl"), 90).unwrap().list();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(saved[0].end.as_deref(), Some("stopped"), "{:?}", saved[0]);
+    assert!(saved[0].lan.sent >= (1 << 20) && saved[0].lan.received > 0, "{:?}", saved[0]);
+
+    // After restart, the paired device reconnects without a QR code.
+    let restarted = Server { own: run(&home.0).await, broker, home: home.0.clone() };
+    until("restarted broker is ready", || restarted.info().broker == Phase::Ready).await;
+    let mut b = come(&restarted, &key, same).await.unwrap();
+    b.hello().await;
+    b.ask(LIST_PLUGINS, Value::Null).await.unwrap();
+    b.pc.close().await.unwrap();
+    drop(restarted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_megabytes_over_webrtc_without_stall() {
+    let s = start("tenmb").await;
+    let mut a = come(&s, &pair(s.code().await), same).await.unwrap();
+    a.hello().await;
+    a.ask(CONFIRM, Value::Null).await.unwrap();
+
+    let began = std::time::Instant::now();
+    for _ in 0..10 {
+        let call = a.send(MEASURE, 0, map! { "size" => 1u32 << 20 }.encode()).await;
+        assert_eq!(a.answer(call).await.unwrap().len(), 1 << 20);
+    }
+    assert!(began.elapsed() < Duration::from_secs(10), "10 MiB took {:?}", began.elapsed());
+
+    a.pc.close().await.unwrap();
+    until("record saved", || s.own.app.link.traffic.list().iter().any(|r| r.end.is_some())).await;
+    let saved = server::traffic::Traffic::open(s.home.join("connections.jsonl"), 90).unwrap().list();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(saved[0].lan.sent >= (10 << 20), "{:?}", saved[0]);
+}
