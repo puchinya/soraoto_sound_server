@@ -68,6 +68,7 @@ flowchart LR
 | AU / VST3に共通のレンダリングと音の変換 | `crates/plugin-host-common/src/timeline.rs`、`audio.rs` |
 | AU / VST3に共通の状態とプリセット | `crates/plugin-host-common/src/state.rs`、`presets.rs` |
 | AU / VST3に共通の音符の送り方（MPE、Note Expression） | `crates/plugin-host-common/src/notes.rs` |
+| AU / VST3に伝えるテンポ、拍子、位置 | `crates/plugin-host-common/src/tempo.rs` |
 | AU / VST3の自動生成UI（`.soraotoui`、§69）と記述子 | `crates/plugin-host-common/src/ui.rs`、`descriptor.rs` |
 | AUのスキャンとレンダリング、ウィンドウ、OSのAPI | `crates/au/src/au.rs`、`editor.rs`、`ffi.rs` |
 | VST3のスキャン、読み込み、レンダリング、ウィンドウ、COM | `crates/vst3/src/scanner.rs`、`module.rs`、`vst.rs`、`editor.rs`、`com.rs` |

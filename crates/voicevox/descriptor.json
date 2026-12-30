@@ -282,6 +282,7 @@
    5
   ],
   "control_hz": 50,
+  "timeline": "none",
   "timeout_ms": 120000,
   "repeatable": false,
   "phonemes": true

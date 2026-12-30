@@ -11,6 +11,7 @@ use plugin_host_common::{
         scan_preset_files_in_dirs,
     },
     notes::{NoteSetup, NoteSupport},
+    tempo::{Moment, SongClock},
     render_offline,
     state::state_hash,
     timeline::{MovedControllers, semitones_to_midi_pitch_bend, send_setup},
@@ -24,7 +25,7 @@ use std::{
     mem::{MaybeUninit, size_of},
     ptr,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -570,6 +571,9 @@ pub struct AuInstance {
     store: Mutex<StateStore>,
     last_state_hash: Option<[u8; 32]>,
     sample_cursor: u64,
+    clock: SongClock,
+    /// `Drop` ends the unit, which points to it, first.
+    song: Arc<HostSong>,
     active_notes: HashMap<u64, u8>,
     moved: MovedControllers,
     support: NoteSupport,
@@ -579,6 +583,95 @@ pub struct AuInstance {
     /// Where the sound of the native window goes, and what makes it.
     listener: Option<window::Listener>,
     window_sound: Option<window::WindowSound>,
+}
+
+/// What a unit hears about the song when it asks. The unit keeps a pointer to it.
+struct HostSong {
+    now: Mutex<Song>,
+}
+
+#[derive(Clone, Copy)]
+struct Song {
+    moment: Moment,
+    rate: f64,
+    plays: bool,
+}
+
+impl HostSong {
+    fn new(rate: f64) -> Self {
+        Self { now: Mutex::new(Song { moment: SongClock::plain(rate).at(0), rate, plays: false }) }
+    }
+
+    fn plays(&self, moment: Moment, rate: f64) {
+        *self.now.lock().unwrap() = Song { moment, rate, plays: true };
+    }
+
+    /// In a window the song stands still, so that nothing plays before the user plays it.
+    fn stops(&self, rate: f64) {
+        *self.now.lock().unwrap() = Song { moment: SongClock::plain(rate).at(0), rate, plays: false };
+    }
+
+    fn callbacks(&self) -> HostCallbackInfo {
+        HostCallbackInfo {
+            host_user_data: self as *const Self as *mut c_void,
+            beat_and_tempo: Some(beat_and_tempo),
+            musical_time_location: Some(musical_time_location),
+            transport_state: Some(transport_state),
+            transport_state2: Some(transport_state2),
+        }
+    }
+
+    /// # Safety
+    /// `data` is `host_user_data` of `callbacks`.
+    unsafe fn of(data: *mut c_void) -> Song {
+        *unsafe { &*(data as *const Self) }.now.lock().unwrap()
+    }
+}
+
+/// Writes an answer that the unit wants.
+unsafe fn tell<T>(to: *mut T, value: T) {
+    if !to.is_null() {
+        unsafe { to.write(value) };
+    }
+}
+
+unsafe extern "C" fn beat_and_tempo(data: *mut c_void, beat: *mut f64, tempo: *mut f64) -> OSStatus {
+    unsafe {
+        let Song { moment, .. } = HostSong::of(data);
+        tell(beat, moment.beat);
+        tell(tempo, moment.bpm);
+    }
+    0
+}
+
+unsafe extern "C" fn musical_time_location(data: *mut c_void, to_next_beat: *mut u32, numerator: *mut f32, denominator: *mut u32, bar_beat: *mut f64) -> OSStatus {
+    unsafe {
+        let Song { moment, rate, .. } = HostSong::of(data);
+        tell(to_next_beat, moment.to_next_beat(rate));
+        tell(numerator, moment.numerator as f32);
+        tell(denominator, moment.denominator);
+        tell(bar_beat, moment.bar_beat);
+    }
+    0
+}
+
+unsafe extern "C" fn transport_state(data: *mut c_void, plays: *mut u8, changed: *mut u8, sample: *mut f64, cycles: *mut u8, cycle_start: *mut f64, cycle_end: *mut f64) -> OSStatus {
+    unsafe { transport_state2(data, plays, ptr::null_mut(), changed, sample, cycles, cycle_start, cycle_end) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn transport_state2(data: *mut c_void, plays: *mut u8, records: *mut u8, changed: *mut u8, sample: *mut f64, cycles: *mut u8, cycle_start: *mut f64, cycle_end: *mut f64) -> OSStatus {
+    unsafe {
+        let song = HostSong::of(data);
+        tell(plays, song.plays as u8);
+        tell(records, 0);
+        tell(changed, 0);
+        tell(sample, song.moment.sample as f64);
+        tell(cycles, 0);
+        tell(cycle_start, 0.0);
+        tell(cycle_end, 0.0);
+    }
+    0
 }
 
 impl Drop for AuInstance {
@@ -654,6 +747,8 @@ impl AuInstance {
             store: Mutex::new(StateStore::new("au", begin.home.clone())),
             last_state_hash: None,
             sample_cursor: 0,
+            clock: SongClock::plain(rate),
+            song: Arc::new(HostSong::new(rate)),
             active_notes: HashMap::new(),
             moved: MovedControllers::default(),
             support: NoteSupport {
@@ -670,6 +765,18 @@ impl AuInstance {
             listener: begin.window.clone(),
             window_sound: None,
         };
+        let callbacks = inst.song.callbacks();
+        // A unit that does not ask refuses it.
+        unsafe {
+            let _ = AudioUnitSetProperty(
+                unit,
+                kAudioUnitProperty_HostCallbacks,
+                kAudioUnitScope_Global,
+                0,
+                &callbacks as *const HostCallbackInfo as *const c_void,
+                size_of::<HostCallbackInfo>() as u32,
+            );
+        }
         inst.configure_audio(rate)?;
         Ok(inst)
     }
@@ -956,6 +1063,7 @@ impl AuInstance {
         }
         let Some(to) = self.listener.clone() else { return };
         let (key, unit, channels) = (self.instance_key, self.unit as usize, self.channels);
+        let (song, rate) = (self.song.clone(), self.sample_rate);
         // Joins the threads of the window before.
         self.window_sound = None;
         self.window_sound = Some(window::WindowSound::start(
@@ -963,7 +1071,10 @@ impl AuInstance {
             self.sample_rate,
             move || editor::is_window_open(key),
             // `AudioUnitRender` runs beside the main thread in every host, and `Drop` ends this thread before the unit.
-            move |left, right, at| render_unit(unit as AudioUnit, channels, left, right, at).is_ok(),
+            move |left, right, at| {
+                song.stops(rate);
+                render_unit(unit as AudioUnit, channels, left, right, at).is_ok()
+            },
         ));
     }
 
@@ -1053,6 +1164,11 @@ impl OfflineHost for AuInstance {
     }
 
     fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+        if self.listener.is_none() {
+            self.song.plays(self.clock.at(sample_time), self.sample_rate);
+        } else {
+            self.song.stops(self.sample_rate);
+        }
         render_unit(self.unit, self.channels, left, right, sample_time)
     }
 }
@@ -1226,6 +1342,7 @@ impl Instrument for AuInstance {
             }
         }
         plan.prune_default_lanes(&self.params_by_id, &mut self.overridden_params);
+        self.clock = plan.clock.clone();
 
         self.begin_phrase(plan.setup)?;
         let mut sound = render_offline(self, &plan, call)?;
@@ -1463,6 +1580,26 @@ mod tests {
         inst.set_class_info_plist(&bytes).expect("set_class_info_plist from .aupreset");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_unit_hears_about_the_song() {
+        let song = HostSong::new(48000.0);
+        let of = song.callbacks();
+        let ask = || unsafe {
+            let (mut beat, mut tempo, mut next, mut above, mut below, mut bar) = (0.0, 0.0, 0u32, 0f32, 0u32, 0.0);
+            assert_eq!(of.beat_and_tempo.unwrap()(of.host_user_data, &mut beat, &mut tempo), 0);
+            assert_eq!(of.musical_time_location.unwrap()(of.host_user_data, &mut next, &mut above, &mut below, &mut bar), 0);
+            let (mut plays, mut changed, mut sample, mut cycles) = (9u8, 9u8, 0.0, 9u8);
+            assert_eq!(of.transport_state.unwrap()(of.host_user_data, &mut plays, &mut changed, &mut sample, &mut cycles, ptr::null_mut(), ptr::null_mut()), 0);
+            (beat, tempo, next, above, below, bar, plays, changed, sample, cycles)
+        };
+        assert_eq!(ask(), (0.0, 120.0, 0, 4.0, 4, 0.0, 0, 0, 0.0, 0));
+        song.plays(Moment { sample: 100, beat: 9.5, bar_beat: 9.0, bpm: 60.0, numerator: 3, denominator: 4 }, 48000.0);
+        assert_eq!(ask(), (9.5, 60.0, 24000, 3.0, 4, 9.0, 1, 0, 100.0, 0));
+        song.stops(48000.0);
+        assert_eq!(ask().6, 0);
+        assert_eq!(unsafe { of.beat_and_tempo.unwrap()(of.host_user_data, ptr::null_mut(), ptr::null_mut()) }, 0);
     }
 
     #[test]

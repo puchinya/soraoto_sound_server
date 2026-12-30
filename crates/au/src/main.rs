@@ -9,6 +9,7 @@ mod ffi;
 #[cfg(target_os = "macos")]
 fn main() {
     use plugin_host_common::descriptor::{build_full_descriptor, build_ui_archive};
+    use plugin_host_common::tempo::TimelineNeed;
     use std::{borrow::Cow, io::Write, thread};
 
     // Before any plugin is loaded, as it may print.
@@ -32,7 +33,8 @@ fn main() {
 
     let details = au::inspect_details(&info);
     let meta = info.to_plugin_meta();
-    let descriptor = build_full_descriptor(&meta, &details.units, &details.params, &details.presets).encode();
+    // An Audio Unit cannot be asked what it needs.
+    let descriptor = build_full_descriptor(&meta, &details.units, &details.params, &details.presets, TimelineNeed::Position).encode();
     let archive = build_ui_archive(&meta, &details.units, &details.params, &details.presets);
     au::set_active_plugin(info, &details);
 

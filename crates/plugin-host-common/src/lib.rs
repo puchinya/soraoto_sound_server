@@ -4,6 +4,7 @@ pub mod descriptor;
 pub mod notes;
 pub mod presets;
 pub mod state;
+pub mod tempo;
 pub mod timeline;
 pub mod ui;
 
