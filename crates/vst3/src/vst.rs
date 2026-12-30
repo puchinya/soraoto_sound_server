@@ -21,6 +21,7 @@ use plugin_host_common::{
     },
     render_offline,
     state::state_hash,
+    timeline::MovedControllers,
     ui::StatusLine,
 };
 use protocol::{Failure, Value, map, status};
@@ -483,6 +484,7 @@ pub struct Vst3Instance {
     last_state_hash: Option<[u8; 32]>,
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
+    moved: MovedControllers,
     ui: Mutex<UiState>,
     /// Where the sound of the native window goes, and what makes it.
     listener: Option<window::Listener>,
@@ -586,6 +588,7 @@ impl Vst3Instance {
             last_state_hash: None,
             sample_cursor: 0,
             active_notes: HashMap::new(),
+            moved: MovedControllers::default(),
             ui: Mutex::new(UiState {
                 status: StatusLine::new(begin.local),
                 last_synced_hash: None,
@@ -997,6 +1000,12 @@ impl Vst3Instance {
                 let _ = self.core_ref().processor.setProcessing(1);
             }
         }
+        // `setProcessing` keeps the values of parameters, so those of the last phrase would stay.
+        for event in self.moved.take_resets() {
+            self.handle_event(&event, 0);
+        }
+        // The resets themselves moved nothing.
+        self.moved = MovedControllers::default();
         self.send_midi_program(0);
     }
 
@@ -1239,6 +1248,12 @@ impl Blocks {
     }
 }
 
+/// The tuning of a note in cents. `bends` is whether the plugin takes pitch bends, which carry the fraction of the pitch then.
+/// Many plugins ignore the tuning, and one that takes both would add them up.
+fn note_tuning(pitch: f64, key: u8, bends: bool) -> f32 {
+    if bends { 0.0 } else { ((pitch - key as f64) * 100.0) as f32 }
+}
+
 impl OfflineHost for Vst3Instance {
     fn sample_rate(&self) -> f64 {
         self.sample_rate
@@ -1264,10 +1279,12 @@ impl OfflineHost for Vst3Instance {
     }
 
     fn handle_event(&mut self, event: &TimelineEvent, frame_offset: u32) {
+        self.moved.follow(event);
         let offset = frame_offset as i32;
         match *event {
             TimelineEvent::NoteOn { note_id, channel, key, pitch, velocity, .. } => {
-                let cents = ((pitch - key as f64) * 100.0) as f32;
+                let bends = self.lookup_midi_cc_param(channel as i16, ControllerNumbers_::kPitchBend as i16).is_some();
+                let cents = note_tuning(pitch, key, bends);
                 self.push_note_on(channel as i16, key as i16, cents, velocity as f32, note_id as i32, offset);
             }
             TimelineEvent::NoteOff { note_id, channel, key, .. } => {
@@ -1511,7 +1528,8 @@ impl Instrument for Vst3Instance {
         match *event {
             BlockEvent::NoteOn { id, pitch, velocity } => {
                 let key = pitch.round().clamp(0.0, 127.0) as u8;
-                let cents = ((pitch - key as f64) * 100.0) as f32;
+                // No bend comes with it, as `reset_voices` left the bend at the center.
+                let cents = note_tuning(pitch, key, false);
                 self.active_notes.insert(id, key);
                 self.push_note_on(0, key as i16, cents, velocity as f32, id as i32, 0);
             }
@@ -1562,6 +1580,7 @@ mod tests {
     use super::*;
     use crate::scanner::{default_search_dirs, scan_dirs};
     use protocol::sound::Samples;
+    use vst3::Steinberg::Vst::{IParamValueQueueTrait, IParameterChangesTrait};
 
     #[test]
     fn maps_vst3_unit_strings() {
@@ -1573,6 +1592,30 @@ mod tests {
         assert_eq!(map_vst3_unit("cents"), "cents");
         assert_eq!(map_vst3_unit(""), "none");
         assert_eq!(map_vst3_unit("octaves"), "norm");
+    }
+
+    #[test]
+    fn the_fraction_of_a_pitch_goes_to_the_plugin_only_once() {
+        // The pitch bend carries it for a plugin that takes one, and the tuning of the note for the others.
+        assert_eq!(note_tuning(60.4, 60, true), 0.0);
+        assert!((note_tuning(60.4, 60, false) - 40.0).abs() < 1e-3);
+        assert!((note_tuning(59.75, 60, false) + 25.0).abs() < 1e-3);
+    }
+
+    /// The values that wait for a parameter, as `(offset, value)`.
+    fn waiting(inst: &Vst3Instance, id: u32) -> Vec<(i32, f64)> {
+        let mut out = Vec::new();
+        unsafe {
+            for i in 0..inst.input_params.getParameterCount() {
+                let queue = vst3::ComRef::from_raw(inst.input_params.getParameterData(i)).unwrap();
+                for n in (0..queue.getPointCount()).filter(|_| queue.getParameterId() == id) {
+                    let (mut at, mut value) = (0, 0.0);
+                    queue.getPoint(n, &mut at, &mut value);
+                    out.push((at, value));
+                }
+            }
+        }
+        out
     }
 
     #[test]
@@ -1624,6 +1667,13 @@ mod tests {
         assert!(inst.check_state("song", &state).is_empty());
         assert_eq!(state.get("format").text(), Some("vst3"));
         inst.set_state("song", &state).expect("restore VST3 state");
+
+        // The bend of a phrase does not reach the next one.
+        if let Some(bend) = inst.lookup_midi_cc_param(0, ControllerNumbers_::kPitchBend as i16) {
+            inst.handle_event(&TimelineEvent::PitchBend { sample: 0, channel: 0, semitones: 0.4 }, 0);
+            inst.reset_voices();
+            assert_eq!(waiting(&inst, bend), [(0, 0.5)]);
+        }
 
         // Offline render a middle-C note and confirm valid audio output.
         let mut left = vec![0.0f32; 4096];

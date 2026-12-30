@@ -92,6 +92,7 @@ impl RenderPlan {
         }
 
         let mut events = Vec::new();
+        let mut asking = Vec::new();
         let mut next_note_id = 1u32;
 
         for note in request.get("notes").list() {
@@ -119,12 +120,14 @@ impl RenderPlan {
             let channel = 0u8;
 
             let detune = pitch - (key as f64);
+            let end = end.max(start.saturating_add(1));
+            let mut points = Vec::new();
             if detune.abs() > 1e-4 {
-                events.push(TimelineEvent::PitchBend { sample: start, channel, semitones: detune });
+                points.push((Controller::Bend, start, detune));
             }
 
             events.push(TimelineEvent::NoteOn { sample: start, note_id, channel, key, pitch, velocity });
-            events.push(TimelineEvent::NoteOff { sample: end.max(start.saturating_add(1)), note_id, channel, key });
+            events.push(TimelineEvent::NoteOff { sample: end, note_id, channel, key });
 
             for curve in note.get("curves").list() {
                 let expr = curve.get("expression").int().unwrap_or(0);
@@ -137,30 +140,21 @@ impl RenderPlan {
                         continue;
                     };
                     let sample = pos.round() as usize;
-                    match expr {
-                        EXPR_PITCH => {
-                            events.push(TimelineEvent::PitchBend { sample, channel, semitones: val + detune });
-                        }
-                        EXPR_PRESSURE => {
-                            let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
-                            events.push(TimelineEvent::ChannelPressure { sample, channel, value: v });
-                        }
-                        EXPR_TIMBRE => {
-                            let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
-                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 74, value: v });
-                        }
-                        EXPR_EXPRESSION => {
-                            let v = (val.clamp(0.0, 1.0) * 127.0).round() as u8;
-                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 11, value: v });
-                        }
-                        EXPR_PAN => {
-                            let v = (((val.clamp(-1.0, 1.0) + 1.0) * 0.5) * 127.0).round() as u8;
-                            events.push(TimelineEvent::ControlChange { sample, channel, cc: 10, value: v });
-                        }
-                        _ => {}
-                    }
+                    let (controller, value) = match expr {
+                        EXPR_PITCH => (Controller::Bend, val + detune),
+                        EXPR_PRESSURE => (Controller::Pressure, midi_value(val)),
+                        EXPR_TIMBRE => (Controller::Cc(CC_TIMBRE), midi_value(val)),
+                        EXPR_EXPRESSION => (Controller::Cc(CC_EXPRESSION), midi_value(val)),
+                        EXPR_PAN => (Controller::Cc(CC_PAN), midi_value((val.clamp(-1.0, 1.0) + 1.0) * 0.5)),
+                        _ => continue,
+                    };
+                    points.push((controller, sample.max(start), value));
                 }
             }
+            asking.push(AskingNote { start, end, points });
+        }
+        for controller in Controller::ALL {
+            events.extend(channel_values(&asking, controller).into_iter().map(|(sample, value)| controller.event(sample, value)));
         }
 
         for param in request.get("parameters").list() {
@@ -235,6 +229,133 @@ impl RenderPlan {
             _ => true,
         });
         *overridden = next_overridden;
+    }
+}
+
+const CC_PAN: u8 = 10;
+const CC_EXPRESSION: u8 = 11;
+const CC_TIMBRE: u8 = 74;
+
+/// Something that all notes of the channel share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controller {
+    Bend,
+    Pressure,
+    Cc(u8),
+}
+
+impl Controller {
+    const ALL: [Self; 5] = [Self::Bend, Self::Pressure, Self::Cc(CC_TIMBRE), Self::Cc(CC_EXPRESSION), Self::Cc(CC_PAN)];
+
+    /// The value for a note that asks for none.
+    fn neutral(self) -> f64 {
+        match self {
+            Self::Bend | Self::Pressure => 0.0,
+            Self::Cc(CC_EXPRESSION) => 127.0,
+            Self::Cc(_) => 64.0,
+        }
+    }
+
+    fn event(self, sample: usize, value: f64) -> TimelineEvent {
+        let channel = 0;
+        match self {
+            Self::Bend => TimelineEvent::PitchBend { sample, channel, semitones: value },
+            Self::Pressure => TimelineEvent::ChannelPressure { sample, channel, value: value as u8 },
+            Self::Cc(cc) => TimelineEvent::ControlChange { sample, channel, cc, value: value as u8 },
+        }
+    }
+}
+
+/// A value from 0 to 1 as one of MIDI, from 0 to 127.
+fn midi_value(value: f64) -> f64 {
+    (value.clamp(0.0, 1.0) * 127.0).round()
+}
+
+/// When a note sounds, and the values it asks for as `(controller, sample, value)`.
+struct AskingNote {
+    start: usize,
+    end: usize,
+    points: Vec<(Controller, usize, f64)>,
+}
+
+/// The values of a controller of the channel that all `notes` share, as `(sample, value)`.
+///
+/// The latest value that a sounding note asked for holds. Without one it returns to neutral as long as any note sounds.
+/// When none sounds it stays, as the last notes may still be in their release.
+fn channel_values(notes: &[AskingNote], controller: Controller) -> Vec<(usize, f64)> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Moment {
+        End,
+        Start,
+        Point,
+    }
+    let mut moments = Vec::new();
+    for (i, n) in notes.iter().enumerate() {
+        moments.push((n.start, Moment::Start, i, 0.0));
+        moments.push((n.end, Moment::End, i, 0.0));
+        moments.extend(n.points.iter().filter(|p| p.0 == controller).map(|&(_, at, value)| (at, Moment::Point, i, value)));
+    }
+    // Stable, so points at the same sample keep their order and the last one holds.
+    moments.sort_by_key(|&(at, moment, ..)| (at, moment));
+
+    let mut out = Vec::new();
+    // Hosts center the bend before each phrase. What a sound does with another controller before its first value is up to
+    // the plugin, so nothing is sent until a note asks for it.
+    let mut sent = (controller == Controller::Bend).then_some(controller.neutral());
+    let mut sounding = 0usize;
+    // The values for the notes that sound, the latest at the end.
+    let mut asked: Vec<(usize, f64)> = Vec::new();
+    for same in moments.chunk_by(|a, b| a.0 == b.0) {
+        let mut release = sent;
+        for &(at, moment, i, value) in same {
+            match moment {
+                Moment::End => {
+                    sounding -= 1;
+                    asked.retain(|&(of, _)| of != i);
+                }
+                Moment::Start => sounding += 1,
+                Moment::Point if at < notes[i].end => {
+                    asked.retain(|&(of, _)| of != i);
+                    asked.push((i, value));
+                }
+                Moment::Point => release = Some(value),
+            }
+        }
+        let value = match asked.last() {
+            Some(&(_, value)) => Some(value),
+            None if sounding > 0 => sent.map(|_| controller.neutral()),
+            None => release,
+        };
+        if let Some(value) = value
+            && sent != Some(value)
+        {
+            out.push((same[0].0, value));
+            sent = Some(value);
+        }
+    }
+    out
+}
+
+/// The controllers that a phrase moved, which would stay so for the next one on the same instance.
+#[derive(Debug, Default)]
+pub struct MovedControllers(Vec<Controller>);
+
+impl MovedControllers {
+    pub fn follow(&mut self, event: &TimelineEvent) {
+        let controller = match *event {
+            TimelineEvent::PitchBend { .. } => Controller::Bend,
+            TimelineEvent::ChannelPressure { .. } => Controller::Pressure,
+            TimelineEvent::ControlChange { cc, .. } => Controller::Cc(cc),
+            _ => return,
+        };
+        if !self.0.contains(&controller) {
+            self.0.push(controller);
+        }
+    }
+
+    /// The events that bring them back to neutral, once.
+    pub fn take_resets(&mut self) -> Vec<TimelineEvent> {
+        std::mem::take(&mut self.0).into_iter().map(|c| c.event(0, c.neutral())).collect()
     }
 }
 
@@ -384,6 +505,118 @@ mod tests {
         assert!(matches!(plan.events[3], TimelineEvent::PitchBend { sample: 200, .. }));
         assert!(matches!(plan.events[4], TimelineEvent::NoteOff { sample: 500, key: 60, .. }));
         assert!(matches!(plan.events[5], TimelineEvent::Parameter { sample: 960, id: 7, .. }));
+    }
+
+    /// A note of a request, with the points of its pitch curve.
+    fn note(start: u32, end: u32, pitch: f64, curve: &[(u32, f64)]) -> Value {
+        let points: Vec<Value> = curve.iter().map(|&(at, v)| Value::List(vec![at.into(), v.into()])).collect();
+        let curves = if points.is_empty() { vec![] } else { vec![map! { "expression" => 1u32, "points" => points }] };
+        map! { "start" => start, "end" => end, "pitch" => pitch, "velocity" => 0.8, "curves" => curves }
+    }
+
+    /// The pitch bends that the notes make, as `(sample, semitones)`.
+    fn bends(notes: Vec<Value>) -> Vec<(usize, f64)> {
+        let plan = RenderPlan::parse(&map! { "sample_rate" => 48000.0, "length" => 48000u32, "notes" => notes }).unwrap();
+        plan.events
+            .iter()
+            .filter_map(|e| match *e {
+                TimelineEvent::PitchBend { sample, semitones, .. } => Some((sample, semitones)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_bend_returns_to_the_center_for_the_next_whole_note() {
+        // After a pitch between two semitones, and after a curve. A gap keeps the bend for the release of the note.
+        assert_eq!(bends(vec![note(0, 100, 60.25, &[]), note(100, 200, 62.0, &[])]), [(0, 0.25), (100, 0.0)]);
+        assert_eq!(bends(vec![note(0, 100, 60.0, &[(0, 0.0), (50, 1.0)]), note(150, 200, 62.0, &[])]), [(50, 1.0), (150, 0.0)]);
+        // Notes that need no bend send none.
+        assert_eq!(bends(vec![note(0, 100, 60.0, &[]), note(100, 200, 62.0, &[])]), []);
+    }
+
+    #[test]
+    fn a_whole_note_leaves_the_bend_of_a_sounding_note_alone() {
+        // In a chord, and when it begins later. The bend returns once the bent note ends while the other still sounds.
+        assert_eq!(bends(vec![note(0, 100, 60.25, &[]), note(0, 100, 64.0, &[])]), [(0, 0.25)]);
+        assert_eq!(bends(vec![note(0, 100, 64.0, &[]), note(0, 100, 60.25, &[])]), [(0, 0.25)]);
+        assert_eq!(bends(vec![note(0, 110, 60.25, &[]), note(100, 200, 62.0, &[])]), [(0, 0.25), (110, 0.0)]);
+        // The end of a whole note changes nothing.
+        assert_eq!(bends(vec![note(0, 200, 60.25, &[]), note(0, 100, 64.0, &[])]), [(0, 0.25)]);
+    }
+
+    #[test]
+    fn the_latest_change_of_the_bent_notes_that_sound_wins() {
+        assert_eq!(bends(vec![note(0, 200, 60.25, &[]), note(50, 100, 63.75, &[])]), [(0, 0.25), (50, -0.25), (100, 0.25)]);
+        // A point after the end of its note moves no other note, but still bends its own release.
+        assert_eq!(bends(vec![note(0, 100, 60.0, &[(50, 1.0), (100, 2.0)]), note(100, 200, 62.0, &[])]), [(50, 1.0), (100, 0.0)]);
+        assert_eq!(bends(vec![note(0, 100, 60.0, &[(50, 1.0), (100, 2.0)])]), [(50, 1.0), (100, 2.0)]);
+    }
+
+    #[test]
+    fn the_bend_comes_between_the_note_off_and_the_note_on() {
+        let notes = vec![note(0, 100, 60.25, &[]), note(100, 200, 62.0, &[])];
+        let plan = RenderPlan::parse(&map! { "sample_rate" => 48000.0, "length" => 200u32, "notes" => notes }).unwrap();
+        assert!(matches!(
+            plan.events[2..5],
+            [
+                TimelineEvent::NoteOff { sample: 100, key: 60, .. },
+                TimelineEvent::PitchBend { sample: 100, .. },
+                TimelineEvent::NoteOn { sample: 100, key: 62, .. }
+            ]
+        ));
+    }
+
+    /// What the notes send besides pitch bends, as `(sample, controller, value)`. The pressure of the channel is controller 128.
+    fn controls(notes: Vec<Value>) -> Vec<(usize, u8, u8)> {
+        let plan = RenderPlan::parse(&map! { "sample_rate" => 48000.0, "length" => 48000u32, "notes" => notes }).unwrap();
+        plan.events
+            .iter()
+            .filter_map(|e| match *e {
+                TimelineEvent::ControlChange { sample, cc, value, .. } => Some((sample, cc, value)),
+                TimelineEvent::ChannelPressure { sample, value, .. } => Some((sample, 128, value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A note with one value of an expression at its start.
+    fn expressive(start: u32, end: u32, expression: i128, value: f64) -> Value {
+        let points = vec![Value::List(vec![start.into(), value.into()])];
+        map! { "start" => start, "end" => end, "pitch" => 60.0, "curves" => vec![map! { "expression" => expression as u32, "points" => points }] }
+    }
+
+    #[test]
+    fn an_expression_does_not_reach_the_next_note() {
+        for (expression, value, cc, sent, neutral) in
+            [(EXPR_PRESSURE, 1.0, 128, 127, 0), (EXPR_TIMBRE, 1.0, 74, 127, 64), (EXPR_EXPRESSION, 0.0, 11, 0, 127), (EXPR_PAN, -1.0, 10, 0, 64)]
+        {
+            assert_eq!(controls(vec![expressive(0, 100, expression, value), note(150, 200, 62.0, &[])]), [(0, cc, sent), (150, cc, neutral)]);
+            // A note that sounds together with it leaves it alone.
+            assert_eq!(controls(vec![expressive(0, 100, expression, value), note(0, 100, 64.0, &[])]), [(0, cc, sent)]);
+        }
+        // Without an expression nothing is sent, and one that is asked for is sent even when it is the usual value.
+        assert_eq!(controls(vec![note(0, 100, 60.0, &[])]), []);
+        assert_eq!(controls(vec![expressive(0, 100, EXPR_TIMBRE, 0.5)]), [(0, 74, 64)]);
+    }
+
+    #[test]
+    fn what_a_phrase_moved_returns_once() {
+        let mut moved = MovedControllers::default();
+        assert_eq!(moved.take_resets(), []);
+        for value in [3, 4] {
+            moved.follow(&TimelineEvent::ControlChange { sample: 9, channel: 0, cc: 11, value });
+        }
+        moved.follow(&TimelineEvent::ChannelPressure { sample: 9, channel: 0, value: 5 });
+        moved.follow(&TimelineEvent::NoteOff { sample: 9, note_id: 1, channel: 0, key: 60 });
+        assert_eq!(
+            moved.take_resets(),
+            [
+                TimelineEvent::ControlChange { sample: 0, channel: 0, cc: 11, value: 127 },
+                TimelineEvent::ChannelPressure { sample: 0, channel: 0, value: 0 },
+            ]
+        );
+        assert_eq!(moved.take_resets(), []);
     }
 
     #[test]
