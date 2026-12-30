@@ -14,8 +14,12 @@
 | `sound_memory_mb` | `500` | デバイスごとの音声メモリ（MB、200以上） |
 | `record_days` | `90` | 通信量の記録を残す日数 |
 | `development` | `false` | [開発モード](development.md#開発モード)を使う |
+| `broker` | `wss://link.soraoto.app` | 他のデバイスとの接続に使う仲介サーバー |
+| `site` | `https://soraoto.app/` | 登録のQRコードで開くWeb Player |
 
 許可したサイトも、このファイルに保存する。
+
+知らないキーや、形の違う値があると起動しない。`devices`と`sound_memory_mb`が範囲の外なら、最も近い値を使う。書いたコメントは残らない。
 
 ## 保存する場所
 

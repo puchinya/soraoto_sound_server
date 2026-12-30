@@ -52,7 +52,8 @@ Audio Unitを使えるのは、macOSだけです。
 | [設定](docs/configuration.md) | 「設定」タブ、`config.yaml`、保存する場所 |
 | [開発](docs/development.md) | ビルド、フォルダの構成、試験、配布物、リリース |
 | [コードマップ](docs/code-map.md) | 変更する場所と試験の索引 |
-| [VST3 / Audio Unitの設計書](docs/design/vst3-au.md) | 外部プラグインの設計 |
+| [仕様書](docs/specs/README.md) | 何をするか |
+| [設計書](docs/design/README.md) | どう作るか |
 
 ## 開発に参加する
 

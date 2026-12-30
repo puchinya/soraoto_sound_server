@@ -1,6 +1,6 @@
 # コードマップ
 
-変更する場所を探すための索引。フォルダごとの役割は[開発](development.md#フォルダの構成)、各ファイルの詳しい役割は、ソースの先頭の`//!`コメントにある。
+変更する場所を探すための索引。フォルダごとの役割は[開発](development.md#フォルダの構成)、各ファイルの詳しい役割は、ソースの先頭の`//!`コメントにある。動作は[仕様書](specs/README.md)、しくみと理由は[設計書](design/README.md)にある。
 
 「§」は、soraotoDSLの仕様の節である。§71は[音源サーバーの仕様](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)。
 
@@ -70,6 +70,7 @@ flowchart LR
 | AU / VST3の自動生成UI（`.soraotoui`、§69）と記述子 | `crates/plugin-host-common/src/ui.rs`、`descriptor.rs` |
 | AUのスキャンとレンダリング、ウィンドウ、OSのAPI | `crates/au/src/au.rs`、`editor.rs`、`ffi.rs` |
 | VST3のスキャン、読み込み、レンダリング、ウィンドウ、COM | `crates/vst3/src/scanner.rs`、`module.rs`、`vst.rs`、`editor.rs`、`com.rs` |
+| 試験用の音源 | `crates/tone/src/main.rs` |
 
 ### 配布物
 

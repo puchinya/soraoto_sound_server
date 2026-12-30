@@ -12,11 +12,15 @@ soraotoDSLのWeb Playerから、このコンピューターの音源を使うた
 | ビルド、起動の引数、配布物、リリース | [docs/development.md](docs/development.md) | 同じ文書 |
 | 画面と操作 | [docs/usage.md](docs/usage.md) | 同じ文書。特徴や動作環境が変わるなら[README.md](README.md)も |
 | 設定と保存する場所 | [docs/configuration.md](docs/configuration.md) | 同じ文書 |
-| VST3 / Audio Unit | [docs/design/vst3-au.md](docs/design/vst3-au.md) | 同じ文書 |
+| 動作（何をするか） | [docs/specs/README.md](docs/specs/README.md)から、対象の仕様書 | 同じ仕様書 |
+| 内部のしくみ（どう作るか） | [docs/design/README.md](docs/design/README.md)から、対象の設計書 | 同じ設計書 |
 | VOICEVOXの音源の説明 | [crates/voicevox/archive/docs/guide.md](crates/voicevox/archive/docs/guide.md) | 同じ文書 |
 | 通信 | soraotoDSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md) | 仕様は`soraoto_dsl`にある。食い違うなら、利用者に確認する |
 
-設計書は書いた時点の案を含む。コードと食い違うときは、コードを今の動作とみなす。
+- 仕様書には外から見える動作（WHAT）、設計書には作り方と理由（HOW）を書く。書き方は、それぞれの`README.md`に従う。
+- 動作を変えたら、同じ変更で仕様書を直す。
+- 設計書とコードが食い違うときは、コードを今の動作とみなし、設計書を直す。仕様書とコードが食い違うときは、どちらを直すかを利用者に確認する。
+- 文書を追加、移動、削除したら、[docs/README.md](docs/README.md)と、`specs/`か`design/`の`README.md`も直す。
 
 ## 変更を確認する
 

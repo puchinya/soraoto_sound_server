@@ -53,7 +53,8 @@ cargo build --release
 音源は別のプロセスで動き、WASM Pluginと同じIFを持つ。WebSocketとWebRTCは、その呼び出しを運ぶ。
 
 - 通信の決まり: soraotoDSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)
-- VST3 / Audio Unitの設計: [設計書](design/vst3-au.md)
+- このサーバーの動作: [仕様書](specs/README.md)
+- 内部のしくみ: [設計書](design/README.md)
 
 ## 試験
 
