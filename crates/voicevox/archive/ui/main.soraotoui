@@ -26,7 +26,7 @@ ui VOICEVOX {
       when missing(models) or missing(runtime) { note @first { kind: warning } }
       group { title: @voice  canvas voice { height: 64 }  note @teacher }
       group { title: @tune
-        grid { columns: 4  knob key_range  knob intonation  knob dynamics  knob volume }
+        grid { columns: 5  knob key_range  knob voice_volume  knob intonation  knob dynamics  knob volume }
         note @notes
       }
       group { title: @credit

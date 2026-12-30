@@ -26,6 +26,7 @@
   - 音声モデル(`.vvm`)からは声ごとの推奨音域を取得できないため、音程が不安定なときや声が細くなるときは`key_range`を調整する。
   - VOICEVOX公式エディタの音域調整の説明: https://voicevox.hiroshiba.jp/how_to_use/#音域調整
   - 公式エディタのキャラクター別調整量の参考実装(LGPL v3のためこのプラグインには同梱していない): https://github.com/VOICEVOX/voicevox/blob/main/src/song/workaroundKeyRangeAdjustment.ts
+- `voice_volume`(声量、`-20`〜`20`dB)は、合成前の発声の強さを変える。声がかすれるときは`5`〜`10`程度に上げると発声が強くなる。合成後の出力の大きさだけを変える`volume`(音量)とは別で、オートメーションで曲の途中から変化させることもできる。
 
 ## 曲での書き方
 

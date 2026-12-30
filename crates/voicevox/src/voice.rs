@@ -142,6 +142,7 @@ pub fn sing(home: &Path, model: &Path, singer: u32, teacher: u32, phrase: &Phras
     let taught: FrameAudioQuery = serde_json::from_value(query.clone())?;
     let mut volume = numbers(&serde_json::to_value(synth.create_sing_frame_volume(&score, &taught, teacher).map_err(failed)?)?);
     phrase.weigh(&mut volume);
+    phrase.project(&mut volume);
     query["f0"] = json!(f0);
     query["volume"] = json!(volume);
     call.progress(0.4, "")?;

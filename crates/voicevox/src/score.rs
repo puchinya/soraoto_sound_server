@@ -9,6 +9,7 @@ pub const BEFORE: usize = 47;
 /// Silence after the last note, for its end.
 pub const AFTER: usize = 24;
 const PITCH: i128 = 1;
+const VOICE_VOLUME: u32 = 5;
 
 /// Values over time, from the start of the phrase.
 pub struct Lane {
@@ -210,6 +211,14 @@ impl Phrase {
             *v = (mean + level + (self.note(i).velocity - 0.8) * 2.3 * amount).exp();
         }
     }
+    /// Applies voice volume (`voice_volume`, dB) to the frame volume before synthesis, matching VOICEVOX's `volumeRangeAdjustment`.
+    pub fn project(&self, volume: &mut [f64]) {
+        let Some((_, lane)) = self.lanes.iter().find(|l| l.0 == VOICE_VOLUME) else { return };
+        for (i, v) in volume.iter_mut().enumerate() {
+            let db = lane.between(Self::seconds(i));
+            *v = (*v * 10f64.powf(db / 20.0)).max(0.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,5 +279,21 @@ mod tests {
         p.bend(&mut f0, -17.0);
         let pitch = 12.0 * (f0[60] / 440.0).log2() + 69.0;
         assert!((pitch - 48.25).abs() < 1e-9, "{pitch}");
+    }
+    #[test]
+    fn voice_volume_scales_query_volume_in_db() {
+        let mut p = phrase(vec![note(0.0, 1.0, 60.0, None)]).unwrap();
+        // 1 Hz lane: 0 dB at t=0s, +6 dB at t=1s, -6 dB at t=2s.
+        p.lanes = vec![(VOICE_VOLUME, Lane { hz: 1.0, values: vec![0.0, 6.0, -6.0] })];
+        // Frame indices: BEFORE (t=0s), BEFORE+94 (~t=1s), BEFORE+188 (~t=2s), plus silence frame.
+        let mut vol = vec![0.5; BEFORE + 200];
+        vol[0] = 0.0;
+        p.project(&mut vol);
+        assert_eq!(vol[0], 0.0);
+        assert!((vol[BEFORE] - 0.5).abs() < 1e-6);
+        let at_1s = 0.5 * 10f64.powf(6.0 / 20.0);
+        assert!((vol[BEFORE + 94] - at_1s).abs() < 0.01, "{} vs {at_1s}", vol[BEFORE + 94]);
+        let at_2s = 0.5 * 10f64.powf(-6.0 / 20.0);
+        assert!((vol[BEFORE + 188] - at_2s).abs() < 0.01, "{} vs {at_2s}", vol[BEFORE + 188]);
     }
 }
