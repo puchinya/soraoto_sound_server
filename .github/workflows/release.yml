@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build, sign, notarize, and upload (e.g. v0.2.1)"
+        description: "Release tag to build, sign, notarize, and upload (e.g. v0.2.2)"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
         type: string
 
 permissions:

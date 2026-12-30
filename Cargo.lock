@@ -200,7 +200,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "au"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "block2",
  "objc2",
@@ -2394,7 +2394,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "protocol",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-host-common"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "plugin",
  "protocol",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "flate2",
 ]
@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "soraoto-vst3"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libloading 0.8.9",
  "objc2",
@@ -3788,7 +3788,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tone"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "plugin",
  "protocol",
@@ -3826,7 +3826,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tray"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "elwindui",
@@ -4052,7 +4052,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicevox"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "plugin",
  "protocol",
