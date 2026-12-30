@@ -20,6 +20,7 @@ use plugin_host_common::{
         vstpreset_matches_class_id,
     },
     notes::{NoteExpressions, NoteSetup, NoteSupport, PerNote},
+    tempo::{SongClock, TimelineNeed},
     render_offline,
     state::state_hash,
     timeline::{MovedControllers, send_setup},
@@ -49,7 +50,8 @@ use vst3::{
             IConnectionPointTrait, IEditController, IEditControllerTrait, IEventList,
             IMidiMapping, IMidiMappingTrait, INoteExpressionController,
             INoteExpressionControllerTrait, INoteExpressionPhysicalUIMapping,
-            INoteExpressionPhysicalUIMappingTrait, IParameterChanges, IUnitInfo, IUnitInfoTrait,
+            INoteExpressionPhysicalUIMappingTrait, IParameterChanges, IProcessContextRequirements,
+            IProcessContextRequirementsTrait, IProcessContextRequirements_, IUnitInfo, IUnitInfoTrait,
             MediaTypes_, NoteExpressionTypeIDs_, NoteExpressionTypeInfo, NoteExpressionValueEvent, NoteOffEvent, NoteOnEvent, ParameterInfo, ParameterInfo_::ParameterFlags_, PhysicalUIMap, PhysicalUIMapList, PhysicalUITypeIDs_,
             ProcessContext, ProcessContext_::StatesAndFlags_, ProcessData, ProcessModes_,
             ProcessSetup, ProgramListInfo, RestartFlags_, SpeakerArr, SymbolicSampleSizes_,
@@ -93,6 +95,7 @@ pub struct Vst3Details {
     pub preset_sources: BTreeMap<i32, PresetSource>,
     pub program_change_param: Option<(u32, i32)>,
     pub midi_params: MidiParamIds,
+    pub timeline: TimelineNeed,
 }
 
 impl Default for Vst3Details {
@@ -107,6 +110,7 @@ impl Default for Vst3Details {
             preset_sources: BTreeMap::new(),
             program_change_param: None,
             midi_params,
+            timeline: TimelineNeed::Position,
         }
     }
 }
@@ -278,6 +282,20 @@ fn map_vst3_unit(raw: &str) -> &'static str {
     }
 }
 
+/// What a plugin needs of the song, from the flags of `IProcessContextRequirements`. No flag at all is what the SDK says for a
+/// plugin that never set them, and some of those follow the tempo.
+fn timeline_need(flags: u32) -> TimelineNeed {
+    use IProcessContextRequirements_::Flags_::*;
+    let any = |of: &[u32]| of.iter().any(|f| flags & f != 0);
+    if flags == 0 || any(&[kNeedProjectTimeMusic as u32, kNeedBarPositionMusic as u32, kNeedCycleMusic as u32, kNeedSamplesToNextClock as u32]) {
+        TimelineNeed::Position
+    } else if any(&[kNeedTempo as u32, kNeedTimeSignature as u32]) {
+        TimelineNeed::Tempo
+    } else {
+        TimelineNeed::None
+    }
+}
+
 /// Instantiates a short-lived VST3 component/controller to extract units, parameters, factory & OS presets.
 pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
     let Ok(mut core) = LoadedCore::open(Path::new(&info.bundle_path), &info.id) else {
@@ -288,6 +306,7 @@ pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
     } else {
         (Vec::new(), Vec::new(), Vec::new(), None)
     };
+    let timeline = core.processor.cast::<IProcessContextRequirements>().map_or(TimelineNeed::Position, |of| timeline_need(unsafe { of.getProcessContextRequirements() }));
     core.shutdown();
 
     let midi_params = append_midi_params(&mut units, &mut params, true);
@@ -305,6 +324,7 @@ pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
         preset_sources,
         program_change_param,
         midi_params,
+        timeline,
     }
 }
 
@@ -571,6 +591,7 @@ pub struct Vst3Instance {
     /// What the plugin had right after its last restore.
     restored_digest: Option<[u8; 32]>,
     sample_cursor: u64,
+    clock: Arc<SongClock>,
     active_notes: HashMap<u64, u8>,
     moved: MovedControllers,
     support: NoteSupport,
@@ -685,6 +706,7 @@ impl Vst3Instance {
             last_state_hash: None,
             restored_digest: None,
             sample_cursor: 0,
+            clock: Arc::new(SongClock::plain(rate)),
             active_notes: HashMap::new(),
             moved: MovedControllers::default(),
             support: NoteSupport { params: Some((midi_params.per_note, midi_params.bend_range)), mpe: false, expressions },
@@ -902,7 +924,7 @@ impl Vst3Instance {
             main_channels: self.main_channels,
             num_audio_outputs: self.num_audio_outputs,
             extra_output_channels: self.extra_output_channels.clone(),
-            plays,
+            clock: plays.then(|| self.clock.clone()),
             processes: self.processes.clone(),
             handler_events: self.handler_events.clone(),
             input_events: self.input_events.clone(),
@@ -1267,8 +1289,8 @@ struct Blocks {
     main_channels: usize,
     num_audio_outputs: usize,
     extra_output_channels: Vec<usize>,
-    /// The song runs. In a window it stands still, so that nothing plays before the user plays it.
-    plays: bool,
+    /// Where the song runs. In a window it stands still, so that nothing plays before the user plays it.
+    clock: Option<Arc<SongClock>>,
     processes: Arc<Mutex<()>>,
     handler_events: Arc<Mutex<HandlerEvents>>,
     input_events: ComWrapper<EventList>,
@@ -1333,20 +1355,22 @@ impl Blocks {
         }
 
         let mut ctx: ProcessContext = unsafe { std::mem::zeroed() };
-        let song = if self.plays { StatesAndFlags_::kPlaying } else { 0 };
+        let song = if self.clock.is_some() { StatesAndFlags_::kPlaying } else { 0 };
+        let now = self.clock.as_ref().map_or_else(|| SongClock::plain(self.sample_rate).at(0), |c| c.at(sample_time));
         ctx.state = (song
             | StatesAndFlags_::kTempoValid
             | StatesAndFlags_::kTimeSigValid
             | StatesAndFlags_::kProjectTimeMusicValid
+            | StatesAndFlags_::kBarPositionValid
             | StatesAndFlags_::kContTimeValid) as u32;
         ctx.sampleRate = self.sample_rate;
-        let song_time = if self.plays { sample_time } else { 0 };
-        ctx.projectTimeSamples = song_time as i64;
+        ctx.projectTimeSamples = now.sample;
         ctx.continousTimeSamples = sample_time as i64;
-        ctx.tempo = 120.0;
-        ctx.timeSigNumerator = 4;
-        ctx.timeSigDenominator = 4;
-        ctx.projectTimeMusic = (song_time as f64 / self.sample_rate) * (120.0 / 60.0);
+        ctx.tempo = now.bpm;
+        ctx.timeSigNumerator = now.numerator as i32;
+        ctx.timeSigDenominator = now.denominator as i32;
+        ctx.projectTimeMusic = now.beat;
+        ctx.barPositionMusic = now.bar_beat;
 
         let mut data = ProcessData {
             processMode: self.process_mode,
@@ -1651,6 +1675,7 @@ impl Instrument for Vst3Instance {
             }
         }
         plan.prune_default_lanes(&self.params_by_id, &mut self.overridden_params);
+        self.clock = Arc::new(plan.clock.clone());
 
         self.begin_phrase(plan.setup)?;
         let mut sound = render_offline(self, &plan, call)?;
@@ -1732,6 +1757,21 @@ mod tests {
     use crate::scanner::{default_search_dirs, discover_bundles, probe_bundle_in_process};
     use protocol::sound::Samples;
     use vst3::Steinberg::Vst::{IParamValueQueueTrait, IParameterChangesTrait};
+
+    #[test]
+    fn a_plugin_gets_no_more_of_the_song_than_it_needs() {
+        use IProcessContextRequirements_::Flags_::*;
+        for (flags, need) in [
+            (0, TimelineNeed::Position),
+            (kNeedContinousTimeSamples | kNeedTransportState, TimelineNeed::None),
+            (kNeedTempo, TimelineNeed::Tempo),
+            (kNeedTimeSignature | kNeedTransportState, TimelineNeed::Tempo),
+            (kNeedTempo | kNeedProjectTimeMusic, TimelineNeed::Position),
+            (kNeedBarPositionMusic, TimelineNeed::Position),
+        ] {
+            assert_eq!(timeline_need(flags as u32), need, "{flags}");
+        }
+    }
 
     #[test]
     fn maps_vst3_unit_strings() {

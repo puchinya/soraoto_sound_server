@@ -42,6 +42,7 @@ pub const kAudioUnitProperty_TailTime: AudioUnitPropertyID = 20;
 pub const kAudioUnitProperty_SupportsMPE: AudioUnitPropertyID = 58;
 pub const kAudioUnitProperty_FactoryPresets: AudioUnitPropertyID = 24;
 pub const kAudioUnitProperty_CocoaUI: AudioUnitPropertyID = 31;
+pub const kAudioUnitProperty_HostCallbacks: AudioUnitPropertyID = 27;
 pub const kAudioUnitProperty_ParameterClumpName: AudioUnitPropertyID = 35;
 pub const kAudioUnitProperty_PresentPreset: AudioUnitPropertyID = 36;
 pub const kAudioUnitProperty_OfflineRender: AudioUnitPropertyID = 37;
@@ -159,6 +160,16 @@ pub struct AudioUnitParameterNameInfo {
     pub in_id: AudioUnitParameterID,
     pub in_desired_length: i32,
     pub out_name: CFStringRef,
+}
+
+/// What a unit asks the host while it renders. Any place for an answer may be null.
+#[repr(C)]
+pub struct HostCallbackInfo {
+    pub host_user_data: *mut c_void,
+    pub beat_and_tempo: Option<unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64) -> OSStatus>,
+    pub musical_time_location: Option<unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mut u32, *mut f64) -> OSStatus>,
+    pub transport_state: Option<unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus>,
+    pub transport_state2: Option<unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus>,
 }
 
 #[repr(C)]

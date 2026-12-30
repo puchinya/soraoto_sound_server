@@ -3,6 +3,7 @@ use crate::{
     audio::{encode_sound, sanitize},
     descriptor::ParamSpec,
     notes::{NoteExpressions, NoteSetup, NoteSupport, PerNote, mpe_channels},
+    tempo::SongClock,
 };
 use plugin::{Answer, Call, Sound, invalid};
 use protocol::Value;
@@ -14,7 +15,7 @@ pub const BLOCK_SIZE: usize = 512;
 pub const MAX_LATENCY_SECONDS: f64 = 10.0;
 /// Upper bound on rendered tail after phrase end (30 seconds).
 pub const MAX_TAIL_SECONDS: f64 = 30.0;
-/// Default tail ceiling when a plugin reports 0 tail time (allows natural release decay while silence detection stops early).
+/// Least tail ceiling, whatever a plugin reports (allows natural release decay while silence detection stops early).
 pub const DEFAULT_TAIL_SECONDS: f64 = 4.0;
 /// Consecutive quiet duration after phrase end that terminates tail rendering early. Longer than the usual gap between
 /// two echoes of a delay, such as a dotted half note at 120 BPM.
@@ -79,6 +80,7 @@ pub struct RenderPlan {
     pub events: Vec<TimelineEvent>,
     pub state: Option<Value>,
     pub setup: NoteSetup,
+    pub clock: SongClock,
 }
 
 impl RenderPlan {
@@ -199,7 +201,7 @@ impl RenderPlan {
             other => Some(other.clone()),
         };
 
-        Ok(Self { sample_rate: rate, length: length_raw, events, state, setup })
+        Ok(Self { sample_rate: rate, length: length_raw, events, state, setup, clock: SongClock::parse(request, rate) })
     }
 
     /// Returns whether this render plan contains at least one note-on event.
@@ -514,6 +516,11 @@ pub fn send_setup<H: OfflineHost>(host: &mut H, before: &NoteSetup, setup: &Note
     host.render_block(&mut [0.0; BLOCK_SIZE], &mut [0.0; BLOCK_SIZE], 0)
 }
 
+/// Samples after a phrase in which its sound may go on. Some plugins report one sample and go on for seconds.
+fn longest_tail(reported: usize, rate: f64) -> usize {
+    reported.clamp((DEFAULT_TAIL_SECONDS * rate).round() as usize, (MAX_TAIL_SECONDS * rate).round() as usize)
+}
+
 /// Finds where the sound after a phrase ends.
 struct Tail {
     phrase_end: usize,
@@ -550,12 +557,7 @@ impl Tail {
 pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Call) -> Answer<Sound> {
     let rate = host.sample_rate();
     let latency = host.latency_samples().min((MAX_LATENCY_SECONDS * rate).round() as usize);
-    let reported_tail = host.tail_samples();
-    let max_tail = if reported_tail == 0 {
-        (DEFAULT_TAIL_SECONDS * rate).round() as usize
-    } else {
-        reported_tail.min((MAX_TAIL_SECONDS * rate).round() as usize)
-    };
+    let max_tail = longest_tail(host.tail_samples(), rate);
 
     let phrase_end = plan.length.saturating_add(latency);
     let total_limit = phrase_end.saturating_add(max_tail);
@@ -823,6 +825,11 @@ mod tests {
         // Other keys, and notes one after the other, stay as they are.
         assert_eq!(keys(vec![note(0, 100, 60.0, &[]), note(50, 200, 61.0, &[])]), [(0, 60, true), (50, 61, true), (100, 60, false), (200, 61, false)]);
         assert_eq!(keys(vec![note(0, 100, 60.0, &[]), note(100, 200, 60.0, &[])]), [(0, 60, true), (100, 60, false), (100, 60, true), (200, 60, false)]);
+    }
+
+    #[test]
+    fn a_plugin_that_reports_a_short_tail_still_rings_out() {
+        assert_eq!([0, 1, 5000, usize::MAX].map(|n| longest_tail(n, 1000.0)), [4000, 4000, 5000, 30_000]);
     }
 
     #[test]

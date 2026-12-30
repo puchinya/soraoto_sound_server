@@ -1,4 +1,5 @@
 //! `PluginDescriptorV1` and stored-ZIP archive builder shared by AU and VST3 hosts.
+use crate::tempo::TimelineNeed;
 use crate::state::{MOST_STATE_BYTES, MOST_STATES, STATE_SLOT};
 use protocol::{Value, map};
 use std::collections::HashSet;
@@ -274,6 +275,7 @@ pub fn build_full_descriptor(
     units: &[UnitSpec],
     params: &[ParamSpec],
     presets: &[PresetSpec],
+    timeline: TimelineNeed,
 ) -> Value {
     let mut unit_values: Vec<Value> = Vec::with_capacity(units.len() + 1);
     if !units.iter().any(|u| u.id == 0) {
@@ -384,6 +386,7 @@ pub fn build_full_descriptor(
             "parameters" => render_param_ids,
             "control_hz" => 50u32,
             "timeout_ms" => 30000u32,
+            "timeline" => timeline.as_str(),
             "repeatable" => false,
         },
         "state_targets" => vec![Value::from("song")],
@@ -437,7 +440,7 @@ pub fn build_full_descriptor(
 
 /// Convenience wrapper for callers that have no extracted units/parameters/presets yet.
 pub fn build_descriptor(meta: &PluginMeta, parameters: Vec<Value>) -> Value {
-    let mut base = build_full_descriptor(meta, &[], &[], &[]);
+    let mut base = build_full_descriptor(meta, &[], &[], &[], TimelineNeed::Position);
     if !parameters.is_empty()
         && let Value::Map(entries) = &mut base
     {
@@ -586,6 +589,7 @@ mod tests {
         assert!(matches!(desc.get("third_party"), Value::List(_)));
         assert_eq!(desc.get("file_slots").list()[0].get("id").text(), Some("states"));
         assert_eq!(desc.get("canvases").list()[0].get("id").text(), Some("status"));
+        assert_eq!(desc.get("renderer").get("timeline").text(), Some("position"));
 
         let zip = build_minimal_archive(&meta);
         assert!(zip.starts_with(b"PK\x03\x04"));
