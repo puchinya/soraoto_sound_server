@@ -114,8 +114,8 @@
    "type": "float",
    "unit": "semitone",
    "default": 0.0,
-   "min": -24.0,
-   "max": 24.0,
+   "min": -28.0,
+   "max": 28.0,
    "enum_values": null,
    "scale": {
     "kind": "linear"
@@ -134,7 +134,7 @@
    "list": false,
    "function": null,
    "display_precision": null,
-   "description": "歌い方の手本が歌う高さを、この半音だけずらす。声の得意な高さに合わせる。歌の高さは変わらない。"
+   "description": "手本が歌う高さを半音単位でずらし、声の得意な高さに合わせる(歌の高さは変わらない)。小さいほど低い音域に合う(例: 1オクターブ低い音域で-12、低い男声で-15〜-22前後、ソングの基準は0)。"
   },
   {
    "id": 2,
@@ -363,7 +363,7 @@
   {
    "id": "voices",
    "name": "歌う声の一覧",
-   "description": "歌える声。valueはスタイルID。",
+   "description": "歌える声。valueはスタイルID。descriptionにハミングとソングの違いが入る。",
    "parameters": [
     {
      "name": "models",
@@ -376,7 +376,7 @@
   {
    "id": "teachers",
    "name": "歌い方の手本の一覧",
-   "description": "歌い方の手本。valueはスタイルID。",
+   "description": "歌い方の手本。valueはスタイルID。音域の基準が分かるものはdescriptionに入る。",
    "parameters": [
     {
      "name": "models",

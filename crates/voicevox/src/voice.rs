@@ -25,6 +25,23 @@ pub struct Style {
     pub sings: bool,
     pub teaches: bool,
 }
+impl Style {
+    /// What the `voices` command tells about this voice (spec §70.2).
+    pub fn voice_description(&self) -> Option<&'static str> {
+        match (self.sings, self.teaches) {
+            (true, true) => Some("ソング(歌声らしい声)。音域の基準は key_range: 0"),
+            (true, false) => Some("ハミング(喋り声に近い声)"),
+            _ => None,
+        }
+    }
+    /// What the `teachers` command tells about this teacher (spec §70.2). Unknown ones are omitted.
+    pub fn teacher_description(&self) -> Option<&'static str> {
+        match (self.sings, self.teaches) {
+            (true, true) => Some("ソングの手本。音域の基準は key_range: 0"),
+            _ => None,
+        }
+    }
+}
 type Styles = HashMap<PathBuf, (u64, Vec<Style>)>;
 static KNOWN: Mutex<Option<Styles>> = Mutex::new(None);
 
