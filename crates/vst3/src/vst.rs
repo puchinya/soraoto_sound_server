@@ -14,9 +14,10 @@ use plugin_host_common::{
     audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
     presets::{
-        MAX_PRESET_FILE_BYTES, MidiProgramParamIds, PresetSource, append_midi_program_params,
-        merge_presets, midi_bank_from_plain, midi_program_from_plain, parse_vstpreset,
-        scan_preset_files_in_dirs, vst3_preset_search_dirs, vstpreset_matches_class_id,
+        MAX_PRESET_FILE_BYTES, MIDI_UNIT_ID, MidiProgramParamIds, PresetSource,
+        append_midi_program_params, merge_presets, midi_bank_from_plain, midi_program_from_plain,
+        parse_vstpreset, scan_preset_files_in_dirs, vst3_preset_search_dirs,
+        vstpreset_matches_class_id,
     },
     render_offline,
     state::state_hash,
@@ -46,8 +47,8 @@ use vst3::{
             IMidiMapping, IMidiMappingTrait, IParameterChanges, IUnitInfo, IUnitInfoTrait,
             MediaTypes_, NoteOffEvent, NoteOnEvent, ParameterInfo, ParameterInfo_::ParameterFlags_,
             ProcessContext, ProcessContext_::StatesAndFlags_, ProcessData, ProcessModes_,
-            ProcessSetup, ProgramListInfo, SpeakerArr, SymbolicSampleSizes_, UnitInfo,
-            kInfiniteTail, kNoProgramListId,
+            ProcessSetup, ProgramListInfo, RestartFlags_, SpeakerArr, SymbolicSampleSizes_,
+            UnitInfo, kInfiniteTail, kNoProgramListId,
         },
         kResultOk, tresult,
     },
@@ -1003,6 +1004,122 @@ impl Vst3Instance {
         }
         self.send_midi_program(0);
     }
+
+    fn open_native_editor(&mut self) -> Answer {
+        if !self.local {
+            return Err(Failure::new(
+                status::UNSUPPORTED,
+                "native plugin editor is only available on local connections",
+            ));
+        }
+        let Some(ctrl) = self.core_ref().controller.clone() else {
+            return Err(Failure::new(
+                status::UNSUPPORTED,
+                "VST3 plugin does not expose an IEditController",
+            ));
+        };
+        editor::open_editor_window(self.instance_key, ctrl, &self.title)
+            .map_err(|e| Failure::new(status::INTERNAL, e))?;
+        self.sound_window();
+        let digest = self.current_state_digest();
+        let mut ui = self.ui.lock().unwrap();
+        ui.editor_open = true;
+        ui.last_synced_hash = digest;
+        Ok(())
+    }
+
+    /// Processes deferred `IComponentHandler::restartComponent` flags and
+    /// `IComponentHandler2::requestOpenEditor` requests safely outside plugin callbacks.
+    /// Returns `true` if any restart flag was processed.
+    fn sync_handler_restart(&mut self) -> bool {
+        let (flags, open_requested) = {
+            let mut ev = self.handler_events.lock().unwrap();
+            let flags = std::mem::replace(&mut ev.restart_flags, 0);
+            let open_requested = std::mem::replace(&mut ev.request_open_editor, false);
+            (flags, open_requested)
+        };
+
+        if open_requested && self.local && !editor::is_window_open(self.instance_key) {
+            let _ = self.open_native_editor();
+        }
+
+        if flags == 0 {
+            return false;
+        }
+
+        let needs_reconfigure = (flags
+            & (RestartFlags_::kReloadComponent | RestartFlags_::kIoChanged) as i32)
+            != 0;
+        let latency_changed = (flags & RestartFlags_::kLatencyChanged as i32) != 0;
+        let param_values_changed = (flags & RestartFlags_::kParamValuesChanged as i32) != 0;
+        let param_meta_changed = (flags
+            & (RestartFlags_::kParamTitlesChanged | RestartFlags_::kParamIDMappingChanged) as i32)
+            != 0;
+        let midi_cc_changed = (flags & RestartFlags_::kMidiCCAssignmentChanged as i32) != 0;
+
+        if needs_reconfigure {
+            let had_window_sound = self.window_sound.as_ref().is_some_and(|s| s.plays());
+            let _ = self.configure_audio(self.sample_rate);
+            if had_window_sound && editor::is_window_open(self.instance_key) {
+                self.sound_window();
+            }
+            self.midi_cc_cache.clear();
+            self.overridden_params.clear();
+            self.warmed_up = false;
+            self.last_state_hash = None;
+        } else if latency_changed && self.active {
+            // Re-cycle activation on the main thread so the processor finalizes its new latency
+            // before subsequent `getLatencySamples()` queries.
+            let _one = self.processes.lock().unwrap();
+            let was_processing = self.processing;
+            let core_addr = self.core_ref() as *const LoadedCore as usize;
+            editor::run_on_main(move || {
+                let core = unsafe { &*(core_addr as *const LoadedCore) };
+                if was_processing {
+                    unsafe { let _ = core.processor.setProcessing(0); }
+                }
+                unsafe {
+                    let _ = core.component.setActive(0);
+                    let _ = core.component.setActive(1);
+                }
+                if was_processing {
+                    unsafe { let _ = core.processor.setProcessing(1); }
+                }
+            });
+        }
+
+        if midi_cc_changed {
+            self.midi_cc_cache.clear();
+        }
+
+        if param_meta_changed {
+            let core_addr = self.core_ref() as *const LoadedCore as usize;
+            let refreshed = editor::run_on_main(move || {
+                let core = unsafe { &*(core_addr as *const LoadedCore) };
+                core.controller.as_ref().map(|ctrl| {
+                    let (_, params, _, program_change_param) = extract_details_from_controller(ctrl);
+                    (params, program_change_param)
+                })
+            });
+            if let Some((params, program_change_param)) = refreshed {
+                self.params_by_id.retain(|_, spec| spec.unit_id == MIDI_UNIT_ID);
+                for p in params {
+                    self.params_by_id.insert(p.id, p);
+                }
+                self.program_change_param = program_change_param;
+            }
+        }
+
+        if param_values_changed {
+            // Per VST3 spec, do not push stale host values back into the plugin; invalidate host
+            // parameter/state caches so the next sync/render pulls the plugin's new state.
+            self.overridden_params.clear();
+            self.warmed_up = false;
+            self.last_state_hash = None;
+        }
+
+        true
+    }
 }
 
 /// What the processor needs to make sound, so that another thread can do it as well.
@@ -1246,28 +1363,7 @@ impl Instrument for Vst3Instance {
 
     fn command(&mut self, id: &str, arguments: &[Value], _call: &Call) -> Answer {
         match id {
-            "open_editor" => {
-                if !self.local {
-                    return Err(Failure::new(
-                        status::UNSUPPORTED,
-                        "native plugin editor is only available on local connections",
-                    ));
-                }
-                let Some(ctrl) = self.core_ref().controller.clone() else {
-                    return Err(Failure::new(
-                        status::UNSUPPORTED,
-                        "VST3 plugin does not expose an IEditController",
-                    ));
-                };
-                editor::open_editor_window(self.instance_key, ctrl, &self.title)
-                    .map_err(|e| Failure::new(status::INTERNAL, e))?;
-                self.sound_window();
-                let digest = self.current_state_digest();
-                let mut ui = self.ui.lock().unwrap();
-                ui.editor_open = true;
-                ui.last_synced_hash = digest;
-                Ok(())
-            }
+            "open_editor" => self.open_native_editor(),
             "audition" => {
                 let pitch = arguments
                     .first()
@@ -1329,34 +1425,41 @@ impl Instrument for Vst3Instance {
         if !self.local {
             return Ok(());
         }
+        let restarted = self.sync_handler_restart();
         let open = editor::is_window_open(self.instance_key);
-        let handler_dirty = {
+        let (handler_dirty, in_group_edit) = {
             let mut ev = self.handler_events.lock().unwrap();
-            let d = ev.dirty;
-            ev.dirty = false;
-            d
+            let in_group = ev.group_edit_depth > 0;
+            if in_group {
+                (false, true)
+            } else {
+                let d = ev.dirty;
+                ev.dirty = false;
+                (d, false)
+            }
         };
+        let sync_needed = handler_dirty || restarted;
         // The sound of the window brings them by itself.
-        if handler_dirty && !self.window_sound.as_ref().is_some_and(|s| s.plays()) {
+        if sync_needed && !self.window_sound.as_ref().is_some_and(|s| s.plays()) {
             // Pump one silent sample so processor receives queued native GUI parameter edits before hashing state.
             let mut l = [0.0f32; 1];
             let mut r = [0.0f32; 1];
             let _ = self.render_block(&mut l, &mut r, self.sample_cursor);
         }
 
-        let current_hash = if open || handler_dirty {
+        let current_hash = if !in_group_edit && (open || sync_needed) {
             self.current_state_digest()
         } else {
             None
         };
         let mut ui = self.ui.lock().unwrap();
         ui.editor_open = open;
-        if handler_dirty {
+        if sync_needed {
             ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
             if current_hash.is_some() {
                 ui.last_synced_hash = current_hash;
             }
-        } else if open && let Some(hash) = current_hash {
+        } else if open && !in_group_edit && let Some(hash) = current_hash {
             if ui.last_synced_hash.is_some_and(|prev| prev != hash) {
                 ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
             }
@@ -1399,6 +1502,7 @@ impl Instrument for Vst3Instance {
     }
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
+        self.sync_handler_restart();
         let mut plan = RenderPlan::parse(request)?;
         if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
             self.configure_audio(plan.sample_rate)?;

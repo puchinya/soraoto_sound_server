@@ -9,13 +9,13 @@ use std::{
 use vst3::{
     Class, ComWrapper, Interface,
     Steinberg::{
-        FIDString, FUnknown, IBStream, IBStreamTrait, IBStream_::IStreamSeekMode_, TUID,
+        FIDString, FUnknown, IBStream, IBStreamTrait, IBStream_::IStreamSeekMode_, TBool, TUID,
         Vst::{
             Event, IAttributeList, IAttributeListTrait, IAttributeList_::AttrID, IComponentHandler,
-            IComponentHandlerTrait, IEventList, IEventListTrait, IHostApplication,
-            IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue,
-            IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, ParamID, ParamValue,
-            String128, TChar,
+            IComponentHandler2, IComponentHandler2Trait, IComponentHandlerTrait, IEventList,
+            IEventListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait,
+            IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
+            ParamID, ParamValue, String128, TChar,
         },
         int32, int64, kInvalidArgument, kNotImplemented, kResultFalse, kResultOk, tresult, uint32,
     },
@@ -638,13 +638,16 @@ impl IParameterChangesTrait for ParameterChanges {
 }
 
 // ---------------------------------------------------------------------------
-// IComponentHandler (bidirectional sync between native IPlugView and host)
+// IComponentHandler / IComponentHandler2 (bidirectional sync with native IPlugView)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
 pub struct HandlerEvents {
     pub dirty: bool,
     pub pending_params: Vec<(u32, f64)>,
+    pub restart_flags: i32,
+    pub request_open_editor: bool,
+    pub group_edit_depth: u32,
 }
 
 pub struct ComponentHandler {
@@ -658,7 +661,7 @@ impl ComponentHandler {
 }
 
 impl Class for ComponentHandler {
-    type Interfaces = (IComponentHandler,);
+    type Interfaces = (IComponentHandler, IComponentHandler2);
 }
 
 impl IComponentHandlerTrait for ComponentHandler {
@@ -678,8 +681,37 @@ impl IComponentHandlerTrait for ComponentHandler {
         kResultOk
     }
 
-    unsafe fn restartComponent(&self, _flags: int32) -> tresult {
-        self.events.lock().unwrap().dirty = true;
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        let mut ev = self.events.lock().unwrap();
+        ev.dirty = true;
+        ev.restart_flags |= flags;
+        kResultOk
+    }
+}
+
+impl IComponentHandler2Trait for ComponentHandler {
+    unsafe fn setDirty(&self, state: TBool) -> tresult {
+        if state != 0 {
+            self.events.lock().unwrap().dirty = true;
+        }
+        kResultOk
+    }
+
+    unsafe fn requestOpenEditor(&self, _name: FIDString) -> tresult {
+        self.events.lock().unwrap().request_open_editor = true;
+        kResultOk
+    }
+
+    unsafe fn startGroupEdit(&self) -> tresult {
+        let mut ev = self.events.lock().unwrap();
+        ev.group_edit_depth = ev.group_edit_depth.saturating_add(1);
+        kResultOk
+    }
+
+    unsafe fn finishGroupEdit(&self) -> tresult {
+        let mut ev = self.events.lock().unwrap();
+        ev.group_edit_depth = ev.group_edit_depth.saturating_sub(1);
+        ev.dirty = true;
         kResultOk
     }
 }
@@ -775,5 +807,46 @@ mod tests {
         let mut out_int = 0i64;
         assert_eq!(unsafe { attrs.getInt(c"k".as_ptr(), &mut out_int) }, kResultOk);
         assert_eq!(out_int, 1234);
+    }
+
+    #[test]
+    fn component_handler_supports_handler1_and_handler2_callbacks() {
+        use vst3::Steinberg::Vst::RestartFlags_;
+
+        let events = Arc::new(Mutex::new(HandlerEvents::default()));
+        let wrapper = ComWrapper::new(ComponentHandler::new(Arc::clone(&events)));
+
+        let h1 = wrapper.to_com_ptr::<IComponentHandler>().expect("IComponentHandler");
+        let h2 = h1.cast::<IComponentHandler2>().expect("QueryInterface IComponentHandler2");
+
+        // Group edit tracks nesting depth and marks dirty on finish.
+        assert_eq!(unsafe { h2.startGroupEdit() }, kResultOk);
+        assert_eq!(events.lock().unwrap().group_edit_depth, 1);
+        assert_eq!(unsafe { h1.performEdit(42, 1.5) }, kResultOk);
+        assert_eq!(unsafe { h2.finishGroupEdit() }, kResultOk);
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.group_edit_depth, 0);
+            assert!(ev.dirty);
+            assert_eq!(ev.pending_params, vec![(42, 1.0)]);
+        }
+
+        // setDirty(0) does not force dirty; setDirty(1) marks dirty.
+        events.lock().unwrap().dirty = false;
+        assert_eq!(unsafe { h2.setDirty(0) }, kResultOk);
+        assert!(!events.lock().unwrap().dirty);
+        assert_eq!(unsafe { h2.setDirty(1) }, kResultOk);
+        assert!(events.lock().unwrap().dirty);
+
+        // restartComponent accumulates flags via bitwise OR.
+        assert_eq!(unsafe { h1.restartComponent(RestartFlags_::kParamValuesChanged as i32) }, kResultOk);
+        assert_eq!(unsafe { h1.restartComponent(RestartFlags_::kLatencyChanged as i32) }, kResultOk);
+        let expected_flags =
+            (RestartFlags_::kParamValuesChanged | RestartFlags_::kLatencyChanged) as i32;
+        assert_eq!(events.lock().unwrap().restart_flags, expected_flags);
+
+        // requestOpenEditor sets the request flag.
+        assert_eq!(unsafe { h2.requestOpenEditor(c"editor".as_ptr()) }, kResultOk);
+        assert!(events.lock().unwrap().request_open_editor);
     }
 }
