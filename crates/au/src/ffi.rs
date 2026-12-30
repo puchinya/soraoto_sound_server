@@ -39,6 +39,7 @@ pub const kAudioUnitProperty_Latency: AudioUnitPropertyID = 12;
 pub const kAudioUnitProperty_MaximumFramesPerSlice: AudioUnitPropertyID = 14;
 pub const kAudioUnitProperty_ParameterValueStrings: AudioUnitPropertyID = 16;
 pub const kAudioUnitProperty_TailTime: AudioUnitPropertyID = 20;
+pub const kAudioUnitProperty_SupportsMPE: AudioUnitPropertyID = 58;
 pub const kAudioUnitProperty_FactoryPresets: AudioUnitPropertyID = 24;
 pub const kAudioUnitProperty_CocoaUI: AudioUnitPropertyID = 31;
 pub const kAudioUnitProperty_ParameterClumpName: AudioUnitPropertyID = 35;
