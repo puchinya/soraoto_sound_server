@@ -12,7 +12,7 @@ use plugin_host_common::{
     },
     render_offline,
     state::state_hash,
-    timeline::semitones_to_midi_pitch_bend,
+    timeline::{MovedControllers, semitones_to_midi_pitch_bend},
     ui::StatusLine,
 };
 use protocol::{Failure, Value, map, status};
@@ -559,6 +559,7 @@ pub struct AuInstance {
     last_state_hash: Option<[u8; 32]>,
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
+    moved: MovedControllers,
     ui: Mutex<UiState>,
     /// Where the sound of the native window goes, and what makes it.
     listener: Option<window::Listener>,
@@ -638,6 +639,7 @@ impl AuInstance {
             last_state_hash: None,
             sample_cursor: 0,
             active_notes: HashMap::new(),
+            moved: MovedControllers::default(),
             ui: Mutex::new(UiState {
                 status: StatusLine::new(begin.local),
                 last_synced_hash: None,
@@ -865,6 +867,11 @@ impl AuInstance {
             let _ = AudioUnitReset(self.unit, kAudioUnitScope_Global, 0);
         }
         self.active_notes.clear();
+        for event in self.moved.take_resets() {
+            self.handle_event(&event, 0);
+        }
+        // The resets themselves moved nothing.
+        self.moved = MovedControllers::default();
         self.send_midi_program(0);
     }
 
@@ -969,6 +976,7 @@ impl OfflineHost for AuInstance {
     }
 
     fn handle_event(&mut self, event: &TimelineEvent, frame_offset: u32) {
+        self.moved.follow(event);
         match *event {
             TimelineEvent::NoteOn { channel, key, velocity, .. } => {
                 let vel = (velocity * 127.0).round().clamp(1.0, 127.0) as u32;
@@ -1406,6 +1414,89 @@ mod tests {
         inst.set_class_info_plist(&bytes).expect("set_class_info_plist from .aupreset");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn dls_music_device_plays_a_whole_note_in_tune_after_a_bent_one() {
+        let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        let cfg = map! { "sample_rate" => 48000.0, "role" => "processor" };
+        let begin = Begin {
+            config: &cfg,
+            sample_rate: 48000.0,
+            editor: false,
+            local: true,
+            window: None,
+            home: std::env::temp_dir().join(format!("soraoto_au_bend_test_{}", std::process::id())),
+        };
+        let mut inst = AuInstance::new(&info, HashMap::new(), BTreeMap::new(), details.midi_params, &begin).expect("instantiate DLSMusicDevice");
+        // The sound of a note of pitch 64 from 24000 on, after another.
+        let mut second = |first: f64| -> Vec<f32> {
+            let note = |start: u32, end: u32, pitch: f64| map! { "start" => start, "end" => end, "pitch" => pitch, "velocity" => 0.8 };
+            let plan = RenderPlan::parse(&map! {
+                "sample_rate" => 48000.0,
+                "length" => 48128u32,
+                "notes" => vec![note(0, 12000, first), note(24000, 48000, 64.0)],
+            })
+            .unwrap();
+            inst.reset_voices();
+            let (mut left, mut right) = (vec![0.0f32; 48128], vec![0.0f32; 48128]);
+            for start in (0..48128).step_by(512) {
+                for ev in plan.events.iter().filter(|e| (start..start + 512).contains(&e.sample())) {
+                    inst.handle_event(ev, (ev.sample() - start) as u32);
+                }
+                inst.render_block(&mut left[start..start + 512], &mut right[start..start + 512], start as u64).expect("AudioUnitRender");
+            }
+            left[32000..].to_vec()
+        };
+        let (plain, after_bend) = (cents_from(&second(60.0), 329.63), cents_from(&second(60.4), 329.63));
+        assert!((plain - after_bend).abs() < 5.0, "{plain} and {after_bend} cents");
+        let _ = std::fs::remove_dir_all(&begin.home);
+    }
+
+    /// How far the pitch of a sound at 48 kHz lies from `hz`, from the lag where it is most like itself.
+    fn cents_from(sound: &[f32], hz: f64) -> f64 {
+        let lag = 48000.0 / hz;
+        let like = |cents: i32| -> f64 {
+            // Eight periods, so that a few cents show.
+            let shift = 8.0 * lag / 2f64.powf(cents as f64 / 1200.0);
+            let (whole, part) = (shift as usize, shift.fract() as f32);
+            (0..sound.len() - whole - 1).map(|i| (sound[i] * (sound[i + whole] * (1.0 - part) + sound[i + whole + 1] * part)) as f64).sum::<f64>()
+                / (sound.len() - whole - 1) as f64
+        };
+        (-70..=70).max_by(|&a, &b| like(a).total_cmp(&like(b))).unwrap() as f64
+    }
+
+    #[test]
+    fn dls_music_device_plays_at_full_level_after_a_soft_expression() {
+        let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        let cfg = map! { "sample_rate" => 48000.0, "role" => "processor" };
+        let begin = Begin {
+            config: &cfg,
+            sample_rate: 48000.0,
+            editor: false,
+            local: true,
+            window: None,
+            home: std::env::temp_dir().join(format!("soraoto_au_expression_test_{}", std::process::id())),
+        };
+        let mut inst = AuInstance::new(&info, HashMap::new(), BTreeMap::new(), details.midi_params, &begin).expect("instantiate DLSMusicDevice");
+        let mut peak = |cc11: Option<u8>| -> f32 {
+            inst.reset_voices();
+            if let Some(value) = cc11 {
+                inst.handle_event(&TimelineEvent::ControlChange { sample: 0, channel: 0, cc: 11, value }, 0);
+            }
+            inst.handle_event(&TimelineEvent::NoteOn { sample: 0, note_id: 1, channel: 0, key: 60, pitch: 60.0, velocity: 0.9 }, 0);
+            let (mut left, mut right) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+            for start in (0..8192).step_by(512) {
+                inst.render_block(&mut left[start..start + 512], &mut right[start..start + 512], start as u64).expect("AudioUnitRender");
+            }
+            left.iter().fold(0.0, |a, s| a.max(s.abs()))
+        };
+        let (usual, soft, next) = (peak(None), peak(Some(30)), peak(None));
+        assert!(soft < usual * 0.5, "{soft} of {usual}");
+        assert!((next / usual - 1.0).abs() < 0.1, "{next} instead of {usual}");
+        let _ = std::fs::remove_dir_all(&begin.home);
     }
 
     #[test]
