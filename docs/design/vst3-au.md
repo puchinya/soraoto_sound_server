@@ -303,6 +303,12 @@ sequenceDiagram
   - `soraoto-au` / `soraoto-vst3` は、メインスレッドで `NSApplication`（`ActivationPolicy::Accessory` 相当で Dock 非表示）のランループを回し、パイプ読取・`RENDER`・制御コマンドはワーカースレッドで処理する。
   - ネイティブウィンドウを開いたときのみ `NSApplication::activateIgnoringOtherApps` で前面表示し、ウィンドウを閉じたら非表示に戻す。
   - Web Player の接続切断や `DESTROY` が来たら、その `instance_id` に紐づくネイティブウィンドウを確実に閉じる。
+- **ウィンドウで鳴った音**（仕様§71.8）:
+  - 利用者がウィンドウの鍵盤などで鳴らした音は、頼まれなくても、イベント`SOUND`で`editor`を作ったWebSocketの回線へ送る。送るのは音のある区画だけとする。
+  - 音は、ウィンドウが開いている間だけ動く専用のスレッド（`crates/plugin/src/window.rs`）が、10 msの区画で、実際の時間に合わせて作る。ワーカースレッドともメインスレッドとも別なので、ステートの読み取りやパラメータの変更で音が途切れない。
+  - 別のスレッドが100 msごとにウィンドウを確かめ、閉じていれば音を止める。プラグインを破棄する前には、2つのスレッドが終わるのを待つ。
+  - VST3の`process`は、2つのスレッドから同時に呼ばない。曲の再生は止まっていると伝えるので、ホストに同期するシーケンサーが勝手に鳴り出さない。
+  - 送るのを待つ音が0.5秒を超えたら、古いものから捨てる（`crates/protocol/src/flow.rs`）。
 - **Windows (Phase 2)**:
   - メインスレッドで Win32 メッセージループを回し、`HWND` ウィンドウへ `IPlugView::attached(hwnd, kPlatformTypeHWND)` をアタッチ（Per-Monitor DPI v2 対応 + `IPlugFrame::resizeView` 対応）。
 

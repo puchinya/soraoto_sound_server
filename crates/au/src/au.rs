@@ -1,6 +1,6 @@
 //! macOS Audio Unit (AU) scanning, parameter/preset extraction, ClassInfo state sync, and offline rendering.
 use crate::{editor, ffi::*};
-use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event, unsupported};
+use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event, unsupported, window};
 use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
     audio::sound_is_silent,
@@ -567,10 +567,15 @@ pub struct AuInstance {
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
     ui: Mutex<UiState>,
+    /// Where the sound of the native window goes, and what makes it.
+    listener: Option<window::Listener>,
+    window_sound: Option<window::WindowSound>,
 }
 
 impl Drop for AuInstance {
     fn drop(&mut self) {
+        // Its thread must not touch the AudioUnit any more.
+        self.window_sound = None;
         let instance_key = self.instance_key;
         let unit_addr = self.unit as usize;
         let initialized = self.initialized;
@@ -645,6 +650,8 @@ impl AuInstance {
                 last_synced_hash: None,
                 pending_actions: Vec::new(),
             }),
+            listener: begin.window.clone(),
+            window_sound: None,
         };
         inst.configure_audio(rate)?;
         Ok(inst)
@@ -653,7 +660,9 @@ impl AuInstance {
     fn configure_audio(&mut self, rate: f64) -> Answer<()> {
         let unit_addr = self.unit as usize;
         let was_initialized = self.initialized;
-        let offline = !self.realtime as u32;
+        // The sound of a window is made in real time.
+        let offline = (!self.realtime && self.listener.is_none()) as u32;
+        self.window_sound = None;
         self.initialized = false;
         editor::run_on_main(move || -> Answer<()> {
             let unit = unit_addr as AudioUnit;
@@ -894,6 +903,24 @@ impl AuInstance {
         }
     }
 
+    /// Makes what the user plays in the native window heard, until it closes.
+    fn sound_window(&mut self) {
+        if self.window_sound.as_ref().is_some_and(|s| s.plays()) {
+            return;
+        }
+        let Some(to) = self.listener.clone() else { return };
+        let (key, unit) = (self.instance_key, self.unit as usize);
+        // Joins the threads of the window before.
+        self.window_sound = None;
+        self.window_sound = Some(window::WindowSound::start(
+            to,
+            self.sample_rate,
+            move || editor::is_window_open(key),
+            // `AudioUnitRender` runs beside the main thread in every host, and `Drop` ends this thread before the unit.
+            move |left, right, at| render_unit(unit as AudioUnit, left, right, at).is_ok(),
+        ));
+    }
+
     fn apply_normalized_parameter(&mut self, id: u32, normalized: f64) {
         let native = self
             .params_by_id
@@ -901,6 +928,33 @@ impl AuInstance {
             .map_or(normalized, |spec| spec.denormalize(normalized));
         self.apply_plain_parameter(id, native);
     }
+}
+
+/// Makes the next samples of a unit. Only one thread at a time does this for it.
+fn render_unit(unit: AudioUnit, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+    let frames = left.len().min(right.len()) as u32;
+    if frames == 0 {
+        return Ok(());
+    }
+    let byte_size = frames * (size_of::<f32>() as u32);
+    let mut flags: AudioUnitRenderActionFlags = 0;
+    let ts = AudioTimeStamp {
+        sample_time: sample_time as f64,
+        flags: kAudioTimeStampSampleTimeValid,
+        ..Default::default()
+    };
+    let mut abl = AudioBufferList2 {
+        number_buffers: 2,
+        buffers: [
+            AudioBuffer { number_channels: 1, data_byte_size: byte_size, data: left.as_mut_ptr() as *mut c_void },
+            AudioBuffer { number_channels: 1, data_byte_size: byte_size, data: right.as_mut_ptr() as *mut c_void },
+        ],
+    };
+    let st = unsafe { AudioUnitRender(unit, &mut flags, &ts, 0, frames, &mut abl) };
+    if st != 0 {
+        return Err(os_err("AudioUnitRender", st));
+    }
+    Ok(())
 }
 
 impl OfflineHost for AuInstance {
@@ -947,29 +1001,7 @@ impl OfflineHost for AuInstance {
     }
 
     fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
-        let frames = left.len().min(right.len()) as u32;
-        if frames == 0 {
-            return Ok(());
-        }
-        let byte_size = frames * (size_of::<f32>() as u32);
-        let mut flags: AudioUnitRenderActionFlags = 0;
-        let ts = AudioTimeStamp {
-            sample_time: sample_time as f64,
-            flags: kAudioTimeStampSampleTimeValid,
-            ..Default::default()
-        };
-        let mut abl = AudioBufferList2 {
-            number_buffers: 2,
-            buffers: [
-                AudioBuffer { number_channels: 1, data_byte_size: byte_size, data: left.as_mut_ptr() as *mut c_void },
-                AudioBuffer { number_channels: 1, data_byte_size: byte_size, data: right.as_mut_ptr() as *mut c_void },
-            ],
-        };
-        let st = unsafe { AudioUnitRender(self.unit, &mut flags, &ts, 0, frames, &mut abl) };
-        if st != 0 {
-            return Err(os_err("AudioUnitRender", st));
-        }
-        Ok(())
+        render_unit(self.unit, left, right, sample_time)
     }
 }
 
@@ -1037,6 +1069,7 @@ impl Instrument for AuInstance {
                 }
                 editor::open_editor_window(self.instance_key, self.unit, &self.title)
                     .map_err(|e| Failure::new(status::INTERNAL, e))?;
+                self.sound_window();
                 let hash = self.current_plist_hash();
                 let mut ui = self.ui.lock().unwrap();
                 ui.editor_open = true;
@@ -1293,6 +1326,7 @@ mod tests {
             sample_rate: 48000.0,
             editor: false,
             local: true,
+            window: None,
             home: std::env::temp_dir().join(format!("soraoto_au_test_{}", std::process::id())),
         };
         let mut inst = AuInstance::new(
@@ -1357,6 +1391,7 @@ mod tests {
             sample_rate: 48000.0,
             editor: false,
             local: true,
+            window: None,
             home: home.clone(),
         };
         let mut inst = AuInstance::new(&info, params_by_id, preset_sources, details.midi_params, &begin)
@@ -1404,5 +1439,42 @@ mod tests {
         inst.set_class_info_plist(&bytes).expect("set_class_info_plist from .aupreset");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn dls_music_device_is_heard_from_its_window_while_a_screen_asks() {
+        let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        let heard: std::sync::Arc<Mutex<Vec<protocol::Message>>> = Default::default();
+        let own = heard.clone();
+        let cfg = map! { "sample_rate" => 48000.0, "role" => "editor" };
+        let begin = Begin {
+            config: &cfg,
+            sample_rate: 48000.0,
+            editor: true,
+            local: true,
+            window: Some(window::Listener::new(5, move |m| own.lock().unwrap().push(m.clone()))),
+            home: std::env::temp_dir().join(format!("soraoto_au_window_test_{}", std::process::id())),
+        };
+        let mut inst = AuInstance::new(&info, HashMap::new(), BTreeMap::new(), details.midi_params, &begin).expect("instantiate DLSMusicDevice");
+        // Without the main loop of the program there is no window, so its sound ends at once.
+        inst.sound_window();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!inst.window_sound.as_ref().unwrap().plays());
+        heard.lock().unwrap().clear();
+
+        let unit = inst.unit as usize;
+        inst.window_sound = Some(window::WindowSound::start(inst.listener.clone().unwrap(), 48000.0, || true, move |l, r, at| render_unit(unit as AudioUnit, l, r, at).is_ok()));
+        inst.midi(0x90, 60, 110, 0);
+        for _ in 0..10 {
+            assert!(inst.current_plist_hash().is_some());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        inst.midi(0x80, 60, 0, 0);
+        drop(inst);
+        let all = heard.lock().unwrap();
+        let peak = all.iter().flat_map(|m| m.body[24..].chunks_exact(4)).map(|b| f32::from_le_bytes(b.try_into().unwrap()).abs()).fold(0f32, f32::max);
+        assert!(all.len() > 15 && peak > 0.001, "{} blocks, peak {peak}", all.len());
+        assert!(all.iter().all(|m| m.instance == 5));
     }
 }

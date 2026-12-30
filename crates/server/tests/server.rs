@@ -248,6 +248,45 @@ async fn instruments_answer_side_by_side_and_can_be_cancelled() {
 }
 
 #[tokio::test]
+async fn the_sound_of_a_window_comes_by_itself() {
+    let s = start("window");
+    let (mut a, key) = s.open().await;
+    let mut b = s.socket(SITE).await.unwrap();
+    let hello = b.send(HELLO, 0, map! { "version" => 1u32, "key" => key.as_str() }.encode()).await;
+    b.answer(hello).await.unwrap();
+    let (e, other) = (a.create("editor").await, a.create("editor").await);
+    let window = map! { "id" => "window", "arguments" => Vec::<Value>::new() };
+    a.control(e, 42, window.clone()).await.unwrap();
+    // The calls to the editor are answered meanwhile, and the line waits for nothing else.
+    let began = std::time::Instant::now();
+    let mut slowest = Duration::ZERO;
+    while began.elapsed() < Duration::from_millis(3300) {
+        let asked = std::time::Instant::now();
+        a.control(e, 43, map! { "events" => Vec::<Value>::new() }).await.unwrap();
+        slowest = slowest.max(asked.elapsed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    let sounds = |s: &mut Site| s.events.extract_if(.., |m| m.function == event::SOUND).collect::<Vec<_>>();
+    let all = sounds(&mut a);
+    assert!(all.iter().all(|m| m.instance == e && m.call == 0 && protocol::window::seconds(&m.body) == Some(0.01)));
+    // Only what can be heard comes, in its order, and nothing after the window has closed.
+    let at: Vec<u64> = all.iter().map(|m| u64::from_le_bytes(m.body[..8].try_into().unwrap())).collect();
+    assert_eq!(at, (0..100).chain(200..250).map(|i| i * 480).collect::<Vec<_>>());
+
+    // It ends with the instance as well, and no other line hears it.
+    a.control(other, 42, window).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.ask(DESTROY, map! { "instance" => other }).await.unwrap();
+    assert!(!sounds(&mut a).is_empty());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.ask(PING, Value::Null).await.unwrap();
+    assert!(sounds(&mut a).is_empty());
+    b.ask(PING, Value::Null).await.unwrap();
+    assert!(sounds(&mut b).is_empty());
+}
+
+#[tokio::test]
 async fn a_program_that_ends_harms_nobody() {
     let s = start("ends");
     let (mut a, _) = s.open().await;

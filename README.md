@@ -96,6 +96,8 @@ CLI版だけの引数:
 
 4. 「歌い方」で声を選び、音符に歌詞を付けて再生する。
 
+VST3とAudio Unitの音源は、Web Playerの音源の画面から、このコンピューターに音源のウィンドウを開ける。そこで鳴らした音は、Web Playerから聞こえる。
+
 ChromeとFirefoxで使える。Safariは、httpsのサイトからPCの中への接続を止める。
 
 ## 他のデバイスから使う
@@ -159,7 +161,7 @@ Web Playerの「音源サーバー」の設定でも、場所の確認と、許�
 | `crates/protocol` | メッセージ、CBOR、圧縮、音の形 |
 | `crates/server` | WebSocket、WebRTC、許可、ダウンロード、音の圧縮とメモリ、音源のプロセスの管理、CLI版 |
 | `crates/tray` | elwinduiを使ったタスクトレイ常駐版（`SoraotoSoundServer`） |
-| `crates/plugin` | 音源のプログラムを書くための部品 |
+| `crates/plugin` | 音源のプログラムを書くための部品。ウィンドウの音もここで作る |
 | `crates/plugin-host-common` | 外部プラグイン（VST3 / AU）共通のオフラインレンダリング、ステート管理、動的 `.soraotoui` 生成 |
 | `crates/au` | macOS Audio Unit (AU) スキャナ・ホスト（`soraoto-au`） |
 | `crates/vst3` | macOS / Windows VST3 スキャナ・ホスト（`soraoto-vst3`） |

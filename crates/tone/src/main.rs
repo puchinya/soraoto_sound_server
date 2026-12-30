@@ -1,9 +1,9 @@
 //! The instrument of the tests. `process` is Example Tone of soraotoDSL, so its sound can be compared. `render` is a
 //! simple voice, and some words let the tests see what a faulty program does.
-use plugin::{Answer, Begin, Call, Instrument, Samples, SlotFile, Sound, block::Event, invalid};
+use plugin::{Answer, Begin, Call, Instrument, Samples, SlotFile, Sound, block::Event, invalid, unsupported, window};
 use protocol::{Value, map};
 use soraoto_dsp::{math, simd::F32x4};
-use std::{borrow::Cow, f64::consts::TAU, io::Write, thread::sleep, time::Duration};
+use std::{borrow::Cow, f64::consts::TAU, io::Write, thread::sleep, time::{Duration, Instant}};
 
 #[derive(Copy, Clone)]
 struct Voice {
@@ -23,6 +23,8 @@ struct Tone {
     voices: [Voice; 16],
     file: Option<SlotFile>,
     local: bool,
+    listener: Option<window::Listener>,
+    window: Option<window::WindowSound>,
     result: Value,
     changed: bool,
 }
@@ -36,6 +38,8 @@ fn make_tone(b: &Begin) -> Answer<Box<dyn Instrument>> {
         voices: [IDLE; 16],
         file: None,
         local: b.local,
+        listener: b.window.clone(),
+        window: None,
         result: Value::Null,
         changed: false,
     }))
@@ -205,6 +209,19 @@ impl Instrument for Tone {
             "choose" => {
                 self.file = Some(SlotFile::read(arguments[0].list().first().ok_or_else(|| invalid("no voice"))?)?);
                 self.changed = true;
+            }
+            "window" => {
+                let Some(to) = self.listener.clone() else { return unsupported("a window") };
+                let (rate, began) = (self.rate as f64, Instant::now());
+                self.window = None;
+                self.window = Some(window::WindowSound::start(to, rate, move || began.elapsed() < Duration::from_secs(3), move |left, right, at| {
+                    let sample = |i: usize| (at + i as u64) as f64 / rate;
+                    for i in (0..left.len()).filter(|i| sample(*i) < 1.0 || (2.0..2.5).contains(&sample(*i))) {
+                        left[i] = 0.2 * (TAU * 440.0 * sample(i)).sin() as f32;
+                        right[i] = left[i];
+                    }
+                    true
+                }));
             }
             "credit" => self.result = "TEST: Good".into(),
             _ => {
