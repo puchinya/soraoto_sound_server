@@ -195,8 +195,8 @@ impl Instrument for Voicevox {
         self.chosen = self.named(state)?;
         Ok(())
     }
-    fn state(&self, _: &str) -> Value {
-        self.chosen.as_ref().map_or(map! {}, |c| map! { "model" => c.file.name.as_str(), "style" => c.style, "teacher" => c.teacher })
+    fn state(&self, _: &str) -> Answer<Value> {
+        Ok(self.chosen.as_ref().map_or(map! {}, |c| map! { "model" => c.file.name.as_str(), "style" => c.style, "teacher" => c.teacher }))
     }
     fn set_file(&mut self, file: SlotFile) -> Answer {
         if file.slot != MODELS {

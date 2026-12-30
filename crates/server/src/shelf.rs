@@ -295,6 +295,10 @@ impl Shelf {
         self.index.lock().unwrap().iter().find(|(k, e)| e["sha256"] == sha256 && !k.starts_with(PRESETS)).map(|(k, _)| self.folder.join(k))
     }
     pub fn list(&self) -> Value {
+        // An instrument may have written a file by itself.
+        if self.ready.load(Ordering::Acquire) {
+            let _ = self.look();
+        }
         let index = self.index.lock().unwrap();
         // The map itself may keep the order in which files came.
         let mut all: Vec<_> = index.iter().collect();

@@ -15,8 +15,9 @@ pub const MAX_LATENCY_SECONDS: f64 = 10.0;
 pub const MAX_TAIL_SECONDS: f64 = 30.0;
 /// Default tail ceiling when a plugin reports 0 tail time (allows natural release decay while silence detection stops early).
 pub const DEFAULT_TAIL_SECONDS: f64 = 4.0;
-/// Consecutive quiet duration after phrase end that terminates tail rendering early.
-pub const SILENCE_WINDOW_SECONDS: f64 = 0.25;
+/// Consecutive quiet duration after phrase end that terminates tail rendering early. Longer than the usual gap between
+/// two echoes of a delay, such as a dotted half note at 120 BPM.
+pub const SILENCE_WINDOW_SECONDS: f64 = 2.0;
 /// `-96 dBFS` peak threshold (`10^(-96/20)`).
 pub const SILENCE_THRESHOLD: f32 = 1.5848932e-5;
 /// Maximum phrase length accepted in a single render request (30 minutes).
@@ -93,6 +94,7 @@ impl RenderPlan {
 
         let mut events = Vec::new();
         let mut asking = Vec::new();
+        let mut key_notes = Vec::new();
         let mut next_note_id = 1u32;
 
         for note in request.get("notes").list() {
@@ -117,7 +119,6 @@ impl RenderPlan {
             let key = pitch.round().clamp(0.0, 127.0) as u8;
             let note_id = next_note_id;
             next_note_id = next_note_id.wrapping_add(1);
-            let channel = 0u8;
 
             let detune = pitch - (key as f64);
             let end = end.max(start.saturating_add(1));
@@ -126,8 +127,7 @@ impl RenderPlan {
                 points.push((Controller::Bend, start, detune));
             }
 
-            events.push(TimelineEvent::NoteOn { sample: start, note_id, channel, key, pitch, velocity });
-            events.push(TimelineEvent::NoteOff { sample: end, note_id, channel, key });
+            key_notes.push(KeyNote { start, end, note_id, key, pitch, velocity });
 
             for curve in note.get("curves").list() {
                 let expr = curve.get("expression").int().unwrap_or(0);
@@ -152,6 +152,11 @@ impl RenderPlan {
                 }
             }
             asking.push(AskingNote { start, end, points });
+        }
+        for n in one_voice_per_key(key_notes) {
+            let channel = 0u8;
+            events.push(TimelineEvent::NoteOn { sample: n.start, note_id: n.note_id, channel, key: n.key, pitch: n.pitch, velocity: n.velocity });
+            events.push(TimelineEvent::NoteOff { sample: n.end, note_id: n.note_id, channel, key: n.key });
         }
         for controller in Controller::ALL {
             events.extend(channel_values(&asking, controller).into_iter().map(|(sample, value)| controller.event(sample, value)));
@@ -230,6 +235,44 @@ impl RenderPlan {
         });
         *overridden = next_overridden;
     }
+}
+
+/// A note as the keyboard of the plugin sees it.
+#[derive(Clone, Debug, PartialEq)]
+struct KeyNote {
+    start: usize,
+    end: usize,
+    note_id: u32,
+    key: u8,
+    pitch: f64,
+    velocity: f32,
+}
+
+/// Lets at most one note sound on each key, as a note-off ends every note on its key in MIDI.
+///
+/// A note that begins while its key sounds takes the key over, and holds it until the last of them ends. Notes that begin
+/// together become one, with the greatest velocity.
+fn one_voice_per_key(mut notes: Vec<KeyNote>) -> Vec<KeyNote> {
+    notes.sort_by_key(|n| n.start);
+    let mut out: Vec<KeyNote> = Vec::with_capacity(notes.len());
+    // The place in `out` of the latest note of each key.
+    let mut latest: HashMap<u8, usize> = HashMap::new();
+    for mut note in notes {
+        if let Some(before) = latest.get(&note.key).map(|&i| &mut out[i])
+            && note.start < before.end
+        {
+            if note.start == before.start {
+                before.end = before.end.max(note.end);
+                before.velocity = before.velocity.max(note.velocity);
+                continue;
+            }
+            note.end = note.end.max(before.end);
+            before.end = note.start;
+        }
+        latest.insert(note.key, out.len());
+        out.push(note);
+    }
+    out
 }
 
 const CC_PAN: u8 = 10;
@@ -382,6 +425,37 @@ pub trait OfflineHost {
     fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()>;
 }
 
+/// Finds where the sound after a phrase ends.
+struct Tail {
+    phrase_end: usize,
+    window: usize,
+    quiet: usize,
+    /// The sample after the last one that is heard, not before the end of the phrase.
+    end: usize,
+}
+
+impl Tail {
+    fn new(phrase_end: usize, rate: f64) -> Self {
+        Self { phrase_end, window: (SILENCE_WINDOW_SECONDS * rate).round().max(1.0) as usize, quiet: 0, end: phrase_end }
+    }
+
+    fn follow(&mut self, position: usize, peak: f32) {
+        if position < self.phrase_end {
+            return;
+        }
+        if peak < SILENCE_THRESHOLD {
+            self.quiet += 1;
+        } else {
+            self.quiet = 0;
+            self.end = position + 1;
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.quiet >= self.window
+    }
+}
+
 /// Runs block-by-block offline rendering with latency compensation, tail silence trimming,
 /// cancellation checks, progress reporting, and WebRTC-optimized `Sound` encoding.
 pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Call) -> Answer<Sound> {
@@ -393,7 +467,6 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
     } else {
         reported_tail.min((MAX_TAIL_SECONDS * rate).round() as usize)
     };
-    let silence_window = (SILENCE_WINDOW_SECONDS * rate).round().max(1.0) as usize;
 
     let phrase_end = plan.length.saturating_add(latency);
     let total_limit = phrase_end.saturating_add(max_tail);
@@ -405,8 +478,7 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
 
     let mut event_idx = 0usize;
     let mut cursor = 0usize;
-    let mut silent_run = 0usize;
-    let mut last_non_silent_end = phrase_end;
+    let mut tail = Tail::new(phrase_end, rate);
     let mut blocks_done = 0usize;
 
     while cursor < total_limit {
@@ -435,21 +507,13 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
             left_all.push(l);
             right_all.push(r);
 
-            let pos = cursor + i;
-            if pos >= phrase_end {
-                if l.abs() < SILENCE_THRESHOLD && r.abs() < SILENCE_THRESHOLD {
-                    silent_run += 1;
-                } else {
-                    silent_run = 0;
-                    last_non_silent_end = pos + 1;
-                }
-            }
+            tail.follow(cursor + i, l.abs().max(r.abs()));
         }
 
         cursor = block_end;
         blocks_done += 1;
 
-        if cursor >= phrase_end && silent_run >= silence_window {
+        if tail.is_over() {
             break;
         }
 
@@ -461,7 +525,7 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
 
     // Trim leading latency and trailing silence past `plan.length`.
     let start = latency.min(left_all.len());
-    let end = last_non_silent_end.max(phrase_end).min(left_all.len());
+    let end = tail.end.min(left_all.len());
     let out_left = &left_all[start..end];
     let out_right = &right_all[start..end];
 
@@ -598,6 +662,42 @@ mod tests {
         // Without an expression nothing is sent, and one that is asked for is sent even when it is the usual value.
         assert_eq!(controls(vec![note(0, 100, 60.0, &[])]), []);
         assert_eq!(controls(vec![expressive(0, 100, EXPR_TIMBRE, 0.5)]), [(0, 74, 64)]);
+    }
+
+    /// When each key goes down and up, as `(sample, key, down)`.
+    fn keys(notes: Vec<Value>) -> Vec<(usize, u8, bool)> {
+        let plan = RenderPlan::parse(&map! { "sample_rate" => 48000.0, "length" => 48000u32, "notes" => notes }).unwrap();
+        plan.events
+            .iter()
+            .filter_map(|e| match *e {
+                TimelineEvent::NoteOn { sample, key, .. } => Some((sample, key, true)),
+                TimelineEvent::NoteOff { sample, key, .. } => Some((sample, key, false)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_end_of_a_note_does_not_end_another_on_its_key() {
+        // The second takes the key over, also from one that ends after it.
+        assert_eq!(keys(vec![note(0, 100, 60.0, &[]), note(50, 200, 60.0, &[])]), [(0, 60, true), (50, 60, false), (50, 60, true), (200, 60, false)]);
+        assert_eq!(keys(vec![note(50, 100, 60.0, &[]), note(0, 200, 60.0, &[])]), [(0, 60, true), (50, 60, false), (50, 60, true), (200, 60, false)]);
+        // Two that begin together are one.
+        assert_eq!(keys(vec![note(0, 100, 60.0, &[]), note(0, 200, 60.0, &[])]), [(0, 60, true), (200, 60, false)]);
+        // Other keys, and notes one after the other, stay as they are.
+        assert_eq!(keys(vec![note(0, 100, 60.0, &[]), note(50, 200, 61.0, &[])]), [(0, 60, true), (50, 61, true), (100, 60, false), (200, 61, false)]);
+        assert_eq!(keys(vec![note(0, 100, 60.0, &[]), note(100, 200, 60.0, &[])]), [(0, 60, true), (100, 60, false), (100, 60, true), (200, 60, false)]);
+    }
+
+    #[test]
+    fn the_tail_waits_for_an_echo_and_ends_after_it() {
+        let mut tail = Tail::new(100, 1000.0);
+        // An echo 1.5 seconds after the phrase, and then silence.
+        let over = (0..10_000).find(|&at| {
+            tail.follow(at, if at < 100 || (1600..1610).contains(&at) { 0.5 } else { 0.0 });
+            tail.is_over()
+        });
+        assert_eq!((over, tail.end), (Some(3609), 1610));
     }
 
     #[test]

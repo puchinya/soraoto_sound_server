@@ -1,5 +1,5 @@
 //! `PluginDescriptorV1` and stored-ZIP archive builder shared by AU and VST3 hosts.
-use crate::state::STATE_SLOT;
+use crate::state::{MOST_STATE_BYTES, MOST_STATES, STATE_SLOT};
 use protocol::{Value, map};
 use std::collections::HashSet;
 
@@ -31,7 +31,8 @@ pub enum ParamType {
     Float { min: f64, max: f64, default: f64, log: bool },
     Int { min: i64, max: i64, default: i64 },
     Bool { default: bool },
-    Enum { values: Vec<String>, default: String },
+    /// The first value has the number `first` in the plugin. Everywhere else they count from 0.
+    Enum { values: Vec<String>, default: String, first: i64 },
 }
 
 /// One parameter exposed by an external AU / VST3 plugin.
@@ -115,13 +116,35 @@ impl ParamSpec {
         }
     }
 
+    /// The number that the plugin itself has for a plain value.
+    pub fn native(&self, plain: f64) -> f64 {
+        match &self.kind {
+            ParamType::Enum { values, first, .. } => plain.round().clamp(0.0, values.len().saturating_sub(1) as f64) + *first as f64,
+            _ => plain,
+        }
+    }
+
+    /// Like `normalize`, but with the scale of the plugin, which may be neither linear nor logarithmic.
+    ///
+    /// None when its scale does not fit to the range of this parameter, or when its two directions do not agree.
+    pub fn normalize_with(&self, plain: f64, to_plain: impl Fn(f64) -> f64, to_normalized: impl Fn(f64) -> f64) -> Option<f64> {
+        let ParamType::Float { min, max, .. } = self.kind else { return None };
+        let near = |a: f64, b: f64| (a - b).abs() <= (max - min) * 1e-3;
+        if !near(to_plain(0.0), min) || !near(to_plain(1.0), max) {
+            return None;
+        }
+        let plain = plain.clamp(min, max);
+        let normalized = to_normalized(plain);
+        ((0.0..=1.0).contains(&normalized) && near(to_plain(normalized), plain)).then_some(normalized)
+    }
+
     /// Returns this parameter's default value in native/plain numeric units (matching `phrasesOf` in `soraoto_dsl`).
     pub fn default_plain(&self) -> f64 {
         match &self.kind {
             ParamType::Float { default, .. } => *default,
             ParamType::Int { default, .. } => *default as f64,
             ParamType::Bool { default } => if *default { 1.0 } else { 0.0 },
-            ParamType::Enum { values, default } => values.iter().position(|v| v == default).unwrap_or(0) as f64,
+            ParamType::Enum { values, default, .. } => values.iter().position(|v| v == default).unwrap_or(0) as f64,
         }
     }
 
@@ -154,7 +177,7 @@ impl ParamSpec {
                 "linear",
                 false,
             ),
-            ParamType::Enum { values, default } => (
+            ParamType::Enum { values, default, .. } => (
                 "enum",
                 Value::from(default.as_str()),
                 Value::Null,
@@ -371,8 +394,8 @@ pub fn build_full_descriptor(
                 "required" => false,
                 "writable" => true,
                 "extensions" => vec![Value::from("bin")],
-                "max_bytes" => 64u64 << 20,
-                "max_count" => 1024u64,
+                "max_bytes" => MOST_STATE_BYTES,
+                "max_count" => MOST_STATES,
             },
         ],
         "commands" => vec![
@@ -522,6 +545,30 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec(kind: ParamType) -> ParamSpec {
+        ParamSpec { id: 1, path: "p".into(), name: "P".into(), unit_id: 0, kind, unit: "hz".into(), read_only: false, hidden: false }
+    }
+
+    #[test]
+    fn a_value_follows_the_scale_of_the_plugin() {
+        let cutoff = spec(ParamType::Float { min: 0.0, max: 1000.0, default: 0.0, log: false });
+        // A plugin with a square scale: 250 is in the middle.
+        let found = cutoff.normalize_with(250.0, |n| n * n * 1000.0, |p| (p / 1000.0).sqrt()).unwrap();
+        assert!((found - 0.5).abs() < 1e-9);
+        // Another range, and directions that do not agree.
+        assert_eq!(cutoff.normalize_with(250.0, |n| n, |p| p), None);
+        assert_eq!(cutoff.normalize_with(250.0, |n| n * 1000.0, |_| 0.9), None);
+        assert_eq!(cutoff.normalize_with(250.0, |n| n * 1000.0, |_| f64::NAN), None);
+    }
+
+    #[test]
+    fn a_choice_has_the_number_of_the_plugin() {
+        let mode = spec(ParamType::Enum { values: vec!["A".into(), "B".into()], default: "A".into(), first: 1 });
+        assert_eq!((mode.native(0.0), mode.native(1.0), mode.native(9.0)), (1.0, 2.0, 2.0));
+        assert_eq!((mode.default_plain(), mode.denormalize(1.0)), (0.0, 1.0));
+        assert_eq!(spec(ParamType::Bool { default: false }).native(1.0), 1.0);
+    }
 
     #[test]
     fn builds_valid_stored_zip_and_descriptor() {

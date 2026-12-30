@@ -424,7 +424,8 @@ impl Line {
             CREATE => {
                 let p = program()?;
                 if !p.is_detailed() {
-                    let _ = p.refresh_details().await;
+                    // Its process would do the same again, and end or hang in the same way.
+                    p.refresh_details().await?;
                 }
                 let place = p.create().await?;
                 self.begin(p, place);

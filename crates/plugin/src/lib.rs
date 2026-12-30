@@ -10,7 +10,7 @@ use std::{
     fs::File,
     io::{self, BufReader, Write},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool, atomic::Ordering, mpsc},
     thread,
 };
 
@@ -87,8 +87,8 @@ pub trait Instrument {
     fn set_state(&mut self, target: &str, state: &Value) -> Answer {
         unsupported("a state")
     }
-    fn state(&self, target: &str) -> Value {
-        map! {}
+    fn state(&self, target: &str) -> Answer<Value> {
+        Ok(map! {})
     }
     fn set_file(&mut self, file: SlotFile) -> Answer {
         unsupported("a file")
@@ -166,6 +166,13 @@ impl Out {
         }
     }
 }
+/// The standard output for the program alone. What a library or a plugin prints goes to the errors from now on, so this
+/// comes before any of them is loaded. Every call gives the same output.
+pub fn own_stdout() -> File {
+    static OWN: OnceLock<File> = OnceLock::new();
+    OWN.get_or_init(pipe_out).try_clone().expect("stdout")
+}
+
 /// Keeps the pipe for the messages. What a library prints goes to the errors instead.
 #[cfg(unix)]
 fn pipe_out() -> File {
@@ -216,10 +223,10 @@ pub fn main(program: Program) {
     let home = PathBuf::from(std::env::var_os("SORAOTO_HOME").unwrap_or_default());
     if std::env::args().skip(1).any(|a| a == "--describe") {
         let v = map! { "descriptor" => program.descriptor.to_vec(), "archive" => program.archive.to_vec() };
-        io::stdout().write_all(&v.encode()).expect("stdout");
+        own_stdout().write_all(&v.encode()).expect("stdout");
         return;
     }
-    let (out, program) = (Out(Arc::new(Mutex::new(pipe_out()))), Arc::new(program));
+    let (out, program) = (Out(Arc::new(Mutex::new(own_stdout()))), Arc::new(program));
     let mut from = BufReader::new(io::stdin().lock());
     let mut threads: HashMap<u32, mpsc::Sender<(Message, Arc<AtomicBool>)>> = HashMap::new();
     let mut calls: HashMap<u32, Arc<AtomicBool>> = HashMap::new();
@@ -380,7 +387,7 @@ impl Instance {
                     made.set_parameter(id, value);
                 }
             }
-            GET_STATE => return done(map! { "state" => made.state(&target()?) }),
+            GET_STATE => return done(map! { "state" => made.state(&target()?)? }),
             CHECK_STATE => {
                 let found = check(made.as_ref(), &target()?)?;
                 return done(map! { "problems" => found.into_iter().map(|(path, message)| map! { "path" => path, "message" => message }).collect::<Vec<_>>() });
