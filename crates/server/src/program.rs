@@ -33,6 +33,15 @@ const MOST_ENDS: u32 = 2;
 /// Default idle spin-down timeout for dynamic plugin child processes (VST3 / AU).
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// A plugin may wait for its user while it is loaded, such as with a window for its license, and nobody sees that here.
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs a program to its end, but not longer than `limit`.
+async fn output_within(cmd: &mut Command, limit: Duration) -> io::Result<std::process::Output> {
+    let late = |_| io::Error::new(io::ErrorKind::TimedOut, format!("--describe did not end within {} seconds", limit.as_secs()));
+    tokio::time::timeout(limit, cmd.kill_on_drop(true).output()).await.map_err(late)?
+}
+
 type Progress = Box<dyn Fn(Value) + Send + Sync>;
 type Heard = Box<dyn Fn(Message) + Send + Sync>;
 type OnDetailed = Box<dyn Fn(&str, &[u8], &str) + Send + Sync>;
@@ -126,7 +135,7 @@ impl Program {
         cmd.arg("--describe").stdin(Stdio::null()).stderr(Stdio::inherit());
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
-        let out = cmd.output().await.map_err(|e| fail(e.to_string()))?;
+        let out = output_within(&mut cmd, DESCRIBE_TIMEOUT).await.map_err(|e| fail(e.to_string()))?;
         let v = Value::decode(&out.stdout).map_err(|_| fail("it does not say what it is".into()))?;
         let bytes = |key: &str| v.get(key).bytes().map(<[u8]>::to_vec).ok_or_else(|| fail(format!("it has no {key}")));
         let (descriptor_bytes, archive) = (bytes("descriptor")?, bytes("archive")?);
@@ -227,7 +236,7 @@ impl Program {
             .stderr(Stdio::inherit());
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
-        let out = cmd.output().await.map_err(|e| Failure::new(status::INTERNAL, format!("{}: {e}", self.path.display())))?;
+        let out = output_within(&mut cmd, DESCRIBE_TIMEOUT).await.map_err(|e| Failure::new(status::INTERNAL, format!("{}: {e}", self.path.display())))?;
         if !out.status.success() {
             return Err(Failure::new(status::INTERNAL, format!("{}: --describe exited with {}", self.path.display(), out.status)));
         }
@@ -482,4 +491,16 @@ pub fn with_paths(v: &Value, shelf: &Shelf) -> Answer<Value> {
         Value::List(l) => Value::List(l.iter().map(|v| with_paths(v, shelf)).collect::<Answer<_>>()?),
         v => v.clone(),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_program_that_never_says_what_it_is_ends() {
+        let mut cmd = Command::new("sleep");
+        let e = output_within(cmd.arg("30"), Duration::from_millis(100)).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
 }

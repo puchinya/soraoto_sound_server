@@ -190,11 +190,11 @@ impl Instrument for Tone {
         }
         Ok(())
     }
-    fn state(&self, target: &str) -> Value {
+    fn state(&self, target: &str) -> Answer<Value> {
         if target == "user" {
-            return map! { "local" => self.local };
+            return Ok(map! { "local" => self.local });
         }
-        self.file.as_ref().map_or(map! {}, |f| map! { "voice" => f.name.as_str() })
+        Ok(self.file.as_ref().map_or(map! {}, |f| map! { "voice" => f.name.as_str() }))
     }
     fn set_file(&mut self, file: SlotFile) -> Answer {
         self.file = Some(file);

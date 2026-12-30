@@ -1,14 +1,18 @@
 //! Song state serialization across the 1 MiB CBOR boundary (spec §70.5 / §70.6).
 use plugin::{Answer, SlotFile, invalid, missing};
-use protocol::{Value, map};
+use protocol::{Failure, Value, map, status};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Inline CBOR threshold (768 KiB), leaving comfortable headroom under the 1 MiB song state limit.
 pub const INLINE_STATE_LIMIT: usize = 768 * 1024;
+/// The limits of the file slot. The descriptor says them too.
+pub const MOST_STATE_BYTES: u64 = 64 << 20;
+pub const MOST_STATES: u64 = 1024;
 /// Writable file slot name used for oversized (> 768 KiB) plugin states.
 pub const STATE_SLOT: &str = "states";
 
@@ -72,11 +76,11 @@ impl StateStore {
 
     /// Encodes raw plugin state bytes into a `song` state `Value`, spilling to `<home>/states/<sha256>.bin`
     /// whenever the payload exceeds `INLINE_STATE_LIMIT`.
-    pub fn encode(&mut self, state_bytes: &[u8], controller_bytes: Option<&[u8]>) -> Value {
+    pub fn encode(&mut self, state_bytes: &[u8], controller_bytes: Option<&[u8]>) -> Answer<Value> {
         let total = state_bytes.len() + controller_bytes.map_or(0, <[u8]>::len);
         if total <= INLINE_STATE_LIMIT {
             self.active_file = None;
-            return match controller_bytes {
+            return Ok(match controller_bytes {
                 Some(ctrl) => map! {
                     "format" => self.format,
                     "state" => state_bytes.to_vec(),
@@ -86,7 +90,7 @@ impl StateStore {
                     "format" => self.format,
                     "state" => state_bytes.to_vec(),
                 },
-            };
+            });
         }
 
         // Pack state (+ optional controller_state) as CBOR inside a content-addressed `.bin` file in `states/`.
@@ -97,22 +101,20 @@ impl StateStore {
         let hash = hex(&Sha256::digest(&blob));
         let name = format!("{hash}.bin");
         let dir = self.home.join(STATE_SLOT);
-        if fs::create_dir_all(&dir).is_ok() {
-            let path = dir.join(&name);
-            if !path.exists() {
-                let _ = fs::write(&path, &blob);
-            }
-            self.active_file = Some(SlotFile {
-                slot: STATE_SLOT.to_string(),
-                name: name.clone(),
-                size: blob.len() as u64,
-                path,
-            });
+        let path = dir.join(&name);
+        if !path.exists() {
+            write_state(&dir, &path, &blob)?;
         }
-        map! {
+        self.active_file = Some(SlotFile {
+            slot: STATE_SLOT.to_string(),
+            name: name.clone(),
+            size: blob.len() as u64,
+            path,
+        });
+        Ok(map! {
             "format" => self.format,
             "state_file" => name,
-        }
+        })
     }
 
     /// Decodes a `song` state `Value` back into `(state_bytes, optional_controller_bytes)`.
@@ -161,6 +163,28 @@ impl StateStore {
     }
 }
 
+/// Writes a new state file as a whole or not at all, within the limits of the slot.
+///
+/// Older files stay, as only the songs know whether they use them, and those are not here.
+fn write_state(dir: &Path, path: &Path, blob: &[u8]) -> Answer<()> {
+    let failed = |e: std::io::Error| Failure::new(status::INTERNAL, format!("the state could not be saved: {e}"));
+    if blob.len() as u64 > MOST_STATE_BYTES {
+        return Err(invalid(format!("the state of the plugin is larger than {} MiB", MOST_STATE_BYTES >> 20)));
+    }
+    fs::create_dir_all(dir).map_err(failed)?;
+    let there = fs::read_dir(dir).map_err(failed)?.flatten().filter(|f| f.path().extension().is_some_and(|e| e == "bin")).count() as u64;
+    if there >= MOST_STATES {
+        return Err(invalid(format!("there are already {MOST_STATES} plugin states: remove those that no song uses")));
+    }
+    // Two instances may save the same state at the same time.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let part = path.with_extension(format!("{}.new", NEXT.fetch_add(1, Ordering::Relaxed)));
+    fs::write(&part, blob).and_then(|_| fs::rename(&part, path)).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        failed(e)
+    })
+}
+
 /// Computes a SHA-256 digest of a CBOR `Value` to detect state changes across `render()` calls.
 pub fn state_hash(state: &Value) -> [u8; 32] {
     Sha256::digest(state.encode()).into()
@@ -187,7 +211,7 @@ mod tests {
     fn inline_state_roundtrips_under_limit() {
         let dir = std::env::temp_dir().join(format!("soraoto_state_inline_{}", std::process::id()));
         let mut store = StateStore::new("au", dir.clone());
-        let encoded = store.encode(b"plist-bytes", None);
+        let encoded = store.encode(b"plist-bytes", None).unwrap();
         assert!(store.check("song", &encoded).is_empty());
         assert!(store.files().is_empty());
         let (state, ctrl) = store.decode(&encoded).unwrap().unwrap();
@@ -202,7 +226,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut store = StateStore::new("vst3", dir.clone());
         let big = vec![0xABu8; INLINE_STATE_LIMIT + 1024];
-        let encoded = store.encode(&big, Some(b"ctrl"));
+        let encoded = store.encode(&big, Some(b"ctrl")).unwrap();
         assert!(store.check("song", &encoded).is_empty());
         assert!(encoded.get("state").bytes().is_none());
         assert!(encoded.get("state_file").text().is_some());
@@ -211,6 +235,27 @@ mod tests {
         let (state, ctrl) = store.decode(&encoded).unwrap().unwrap();
         assert_eq!(state, big);
         assert_eq!(ctrl.as_deref(), Some(&b"ctrl"[..]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_that_does_not_fit_is_no_success() {
+        let dir = std::env::temp_dir().join(format!("soraoto_state_limits_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = StateStore::new("au", dir.clone());
+        assert!(store.encode(&vec![0u8; MOST_STATE_BYTES as usize + 1], None).is_err());
+
+        let slot = dir.join(STATE_SLOT);
+        fs::create_dir_all(&slot).unwrap();
+        let big = vec![1u8; INLINE_STATE_LIMIT + 1];
+        let saved = store.encode(&big, None).unwrap();
+        for i in 1..MOST_STATES {
+            fs::write(slot.join(format!("{i}.bin")), []).unwrap();
+        }
+        assert!(store.encode(&vec![2u8; INLINE_STATE_LIMIT + 1], None).is_err());
+        // The one that is there already is still fine, and nothing was removed or left behind.
+        assert_eq!(store.encode(&big, None).unwrap(), saved);
+        assert_eq!(fs::read_dir(&slot).unwrap().count() as u64, MOST_STATES);
         let _ = fs::remove_dir_all(&dir);
     }
 }

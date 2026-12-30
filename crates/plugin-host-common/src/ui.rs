@@ -475,7 +475,7 @@ mod tests {
                 path: "mode".into(),
                 name: "Mode".into(),
                 unit_id: 2,
-                kind: ParamType::Enum { values: vec!["LP".into(), "HP".into()], default: "LP".into() },
+                kind: ParamType::Enum { values: vec!["LP".into(), "HP".into()], default: "LP".into(), first: 0 },
                 unit: "none".into(),
                 read_only: false,
                 hidden: false,

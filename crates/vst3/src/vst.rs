@@ -58,6 +58,8 @@ use vst3::{
 
 const MAX_FRAMES_PER_BLOCK: i32 = 4096;
 const MAX_INSPECTED_PARAMS: usize = 1024;
+/// A plugin that takes more MIDI controllers than one channel has gives each of them a parameter of its own.
+const CONTROLLERS_PER_CHANNEL: usize = ControllerNumbers_::kCountCtrlNumber as usize;
 /// With the preset files these are as many as the generated screen shows.
 const MAX_PROGRAMS: i32 = 512;
 static NEXT_INSTANCE_KEY: AtomicU64 = AtomicU64::new(1);
@@ -303,6 +305,30 @@ pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
     }
 }
 
+/// The parameters that only stand for a MIDI controller of a channel, from the controllers that each parameter takes.
+///
+/// VST3 has no MIDI controllers, so frameworks such as JUCE add up to 2,080 parameters for them. A plugin that lets a
+/// controller move one of its real parameters has few of these, or moves the same one from every channel.
+fn controller_proxies(assigned: impl IntoIterator<Item = u32>) -> HashSet<u32> {
+    let mut times: HashMap<u32, usize> = HashMap::new();
+    for id in assigned {
+        *times.entry(id).or_default() += 1;
+    }
+    let once: HashSet<u32> = times.into_iter().filter(|&(_, n)| n == 1).map(|(id, _)| id).collect();
+    if once.len() > CONTROLLERS_PER_CHANNEL { once } else { HashSet::new() }
+}
+
+fn assigned_controllers(ctrl: &ComPtr<IEditController>) -> Vec<u32> {
+    let Some(mapping) = ctrl.cast::<IMidiMapping>() else { return Vec::new() };
+    (0..16i16)
+        .flat_map(|channel| (0..CONTROLLERS_PER_CHANNEL as i16).map(move |cc| (channel, cc)))
+        .filter_map(|(channel, cc)| {
+            let mut id = 0u32;
+            (unsafe { mapping.getMidiControllerAssignment(0, channel, cc, &mut id) } == kResultOk).then_some(id)
+        })
+        .collect()
+}
+
 fn extract_details_from_controller(
     ctrl: &ComPtr<IEditController>,
 ) -> (Vec<UnitSpec>, Vec<ParamSpec>, Vec<PresetSpec>, Option<(u32, i32)>) {
@@ -362,17 +388,24 @@ fn extract_details_from_controller(
         }
     }
 
-    let pcount = (unsafe { ctrl.getParameterCount() }.max(0) as usize).min(MAX_INSPECTED_PARAMS);
+    let pcount = unsafe { ctrl.getParameterCount() }.max(0);
+    let proxies = controller_proxies(assigned_controllers(ctrl));
     let mut used_paths = HashSet::new();
-    let mut params = Vec::with_capacity(pcount);
+    let mut params = Vec::new();
     let mut program_change_param = None;
 
     for i in 0..pcount {
+        if params.len() >= MAX_INSPECTED_PARAMS {
+            break;
+        }
         let mut raw = MaybeUninit::<ParameterInfo>::zeroed();
-        if unsafe { ctrl.getParameterInfo(i as i32, raw.as_mut_ptr()) } != kResultOk {
+        if unsafe { ctrl.getParameterInfo(i, raw.as_mut_ptr()) } != kResultOk {
             continue;
         }
         let info = unsafe { raw.assume_init() };
+        if proxies.contains(&info.id) {
+            continue;
+        }
         let flags = info.flags;
         let is_program_change = (flags & ParameterFlags_::kIsProgramChange as i32) != 0;
         if is_program_change && program_change_param.is_none() {
@@ -408,7 +441,7 @@ fn extract_details_from_controller(
                 }
             }
             let def_idx = (def_norm * steps as f64).round().clamp(0.0, steps as f64) as usize;
-            ParamType::Enum { default: values[def_idx].clone(), values }
+            ParamType::Enum { default: values[def_idx].clone(), values, first: 0 }
         } else if info.stepCount > 1 {
             let max_i = info.stepCount as i64;
             let def_i = (def_norm * info.stepCount as f64).round().clamp(0.0, info.stepCount as f64) as i64;
@@ -448,6 +481,10 @@ fn extract_details_from_controller(
         });
     }
 
+    // Without a parameter that changes the program, nothing could load them.
+    if program_change_param.is_none() {
+        presets.clear();
+    }
     (units, params, presets, program_change_param)
 }
 
@@ -468,6 +505,7 @@ pub struct Vst3Instance {
     sample_rate: f64,
     active: bool,
     processing: bool,
+    main_channels: usize,
     num_audio_outputs: usize,
     extra_output_channels: Vec<usize>,
     params_by_id: HashMap<u32, ParamSpec>,
@@ -482,6 +520,8 @@ pub struct Vst3Instance {
     midi_cc_cache: HashMap<(i16, i16), Option<u32>>,
     store: Mutex<StateStore>,
     last_state_hash: Option<[u8; 32]>,
+    /// What the plugin had right after its last restore.
+    restored_digest: Option<[u8; 32]>,
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
     moved: MovedControllers,
@@ -572,6 +612,7 @@ impl Vst3Instance {
             sample_rate: rate,
             active: false,
             processing: false,
+            main_channels: 2,
             num_audio_outputs: 1,
             extra_output_channels: Vec::new(),
             params_by_id,
@@ -586,6 +627,7 @@ impl Vst3Instance {
             midi_cc_cache: HashMap::new(),
             store: Mutex::new(StateStore::new("vst3", begin.home.clone())),
             last_state_hash: None,
+            restored_digest: None,
             sample_cursor: 0,
             active_notes: HashMap::new(),
             moved: MovedControllers::default(),
@@ -617,7 +659,7 @@ impl Vst3Instance {
         self.processing = false;
         self.active = false;
         let core_addr = self.core_ref() as *const LoadedCore as usize;
-        let (num_audio_outputs, extra_output_channels) = editor::run_on_main(move || -> Answer<(usize, Vec<usize>)> {
+        let (main_channels, num_audio_outputs, extra_output_channels) = editor::run_on_main(move || -> Answer<(usize, usize, Vec<usize>)> {
             let core = unsafe { &*(core_addr as *const LoadedCore) };
             if was_processing {
                 unsafe { let _ = core.processor.setProcessing(0); }
@@ -645,6 +687,8 @@ impl Vst3Instance {
             .max(0);
             let num_audio_outputs = out_count.max(1) as usize;
             let mut extra_output_channels = Vec::new();
+            // Not every plugin takes the stereo arrangement.
+            let mut main_channels = 2;
             for i in 0..out_count {
                 let enable = if i == 0 { 1 } else { 0 };
                 unsafe {
@@ -655,7 +699,7 @@ impl Vst3Instance {
                         enable,
                     );
                 }
-                if i > 0 {
+                {
                     let mut binfo = MaybeUninit::<BusInfo>::zeroed();
                     let ch = if unsafe {
                         core.component.getBusInfo(
@@ -670,7 +714,11 @@ impl Vst3Instance {
                     } else {
                         2
                     };
-                    extra_output_channels.push(ch);
+                    if i > 0 {
+                        extra_output_channels.push(ch);
+                    } else if ch > 0 {
+                        main_channels = ch;
+                    }
                 }
             }
 
@@ -727,8 +775,9 @@ impl Vst3Instance {
             if st != kResultOk && st != vst3::Steinberg::kNotImplemented {
                 return Err(vst_err("IAudioProcessor::setProcessing(true)", st));
             }
-            Ok((num_audio_outputs, extra_output_channels))
+            Ok((main_channels, num_audio_outputs, extra_output_channels))
         })?;
+        self.main_channels = main_channels;
         self.num_audio_outputs = num_audio_outputs;
         self.extra_output_channels = extra_output_channels;
         self.active = true;
@@ -792,6 +841,7 @@ impl Vst3Instance {
             processor: self.core_ref().processor.clone(),
             process_mode: self.process_mode(),
             sample_rate: self.sample_rate,
+            main_channels: self.main_channels,
             num_audio_outputs: self.num_audio_outputs,
             extra_output_channels: self.extra_output_channels.clone(),
             plays,
@@ -942,8 +992,16 @@ impl Vst3Instance {
         })?;
         self.overridden_params.clear();
         self.warmed_up = false;
-        self.handler_events.lock().unwrap().dirty = false;
+        // Whoever knows the song state that this was sets its hash.
+        self.last_state_hash = None;
+        {
+            // Many plugins say that their values have changed when the host restores them. That is no news.
+            let mut ev = self.handler_events.lock().unwrap();
+            ev.dirty = false;
+            ev.restart_flags &= !(RestartFlags_::kParamValuesChanged as i32);
+        }
         let digest = self.current_state_digest();
+        self.restored_digest = digest;
         self.ui.lock().unwrap().last_synced_hash = digest;
         Ok(())
     }
@@ -983,10 +1041,17 @@ impl Vst3Instance {
             self.send_midi_program(offset);
             return;
         }
-        let norm = self
-            .params_by_id
-            .get(&id)
-            .map_or_else(|| plain.clamp(0.0, 1.0), |spec| spec.normalize(plain));
+        let norm = match (self.params_by_id.get(&id), &self.core_ref().controller) {
+            (Some(spec), Some(ctrl)) => spec
+                .normalize_with(
+                    plain,
+                    |n| unsafe { ctrl.normalizedParamToPlain(id, n) },
+                    |p| unsafe { ctrl.plainParamToNormalized(id, p) },
+                )
+                .unwrap_or_else(|| spec.normalize(plain)),
+            (Some(spec), None) => spec.normalize(plain),
+            (None, _) => plain.clamp(0.0, 1.0),
+        };
         self.apply_normalized_parameter(id, norm, offset);
     }
 
@@ -1114,7 +1179,8 @@ impl Vst3Instance {
             }
         }
 
-        if param_values_changed {
+        // A plugin may say so for the restore only later, from its own thread.
+        if param_values_changed && (self.restored_digest.is_none() || self.current_state_digest() != self.restored_digest) {
             // Per VST3 spec, do not push stale host values back into the plugin; invalidate host
             // parameter/state caches so the next sync/render pulls the plugin's new state.
             self.overridden_params.clear();
@@ -1131,6 +1197,7 @@ struct Blocks {
     processor: ComPtr<IAudioProcessor>,
     process_mode: i32,
     sample_rate: f64,
+    main_channels: usize,
     num_audio_outputs: usize,
     extra_output_channels: Vec<usize>,
     /// The song runs. In a window it stands still, so that nothing plays before the user plays it.
@@ -1165,7 +1232,13 @@ impl Blocks {
         let _one = self.processes.lock().unwrap();
         self.flush_handler_edits_to_processor();
 
-        let mut main_ptrs: [*mut f32; 2] = [left.as_mut_ptr(), right.as_mut_ptr()];
+        // Of a surround sound only the first two channels are heard.
+        let mut more: Vec<Vec<f32>> = vec![vec![0.0; frames]; self.main_channels.saturating_sub(2)];
+        let mut main_ptrs = vec![left.as_mut_ptr()];
+        if self.main_channels > 1 {
+            main_ptrs.push(right.as_mut_ptr());
+        }
+        main_ptrs.extend(more.iter_mut().map(|c| c.as_mut_ptr()));
         let mut extra_storage: Vec<Vec<Vec<f32>>> = self
             .extra_output_channels
             .iter()
@@ -1178,7 +1251,7 @@ impl Blocks {
 
         let mut output_buses: Vec<AudioBusBuffers> = Vec::with_capacity(self.num_audio_outputs);
         output_buses.push(AudioBusBuffers {
-            numChannels: 2,
+            numChannels: main_ptrs.len() as i32,
             silenceFlags: 0,
             __field0: AudioBusBuffers__type0 { channelBuffers32: main_ptrs.as_mut_ptr() },
         });
@@ -1243,6 +1316,9 @@ impl Blocks {
 
         if st != kResultOk {
             return Err(vst_err("IAudioProcessor::process", st));
+        }
+        if self.main_channels == 1 {
+            right[..frames].copy_from_slice(&left[..frames]);
         }
         Ok(())
     }
@@ -1320,8 +1396,12 @@ impl OfflineHost for Vst3Instance {
 
 impl Instrument for Vst3Instance {
     fn set_parameter(&mut self, id: u32, value: f64) {
-        // `SET_PARAMETER_VALUES` from Web Player editor passes normalized `0.0..=1.0`.
-        self.apply_normalized_parameter(id, value, 0);
+        // `SET_PARAMETER_VALUES` from the Web Player passes `0.0..=1.0` on the scale of the descriptor, which need not be
+        // the one of the plugin.
+        match self.params_by_id.get(&id).map(|spec| spec.denormalize(value)) {
+            Some(plain) => self.apply_plain_parameter(id, plain, 0),
+            None => self.apply_normalized_parameter(id, value, 0),
+        }
         // Nobody edits an instance that plays right now, and its next block brings the value to the processor.
         if self.realtime {
             return;
@@ -1354,9 +1434,9 @@ impl Instrument for Vst3Instance {
         Ok(())
     }
 
-    fn state(&self, target: &str) -> Value {
+    fn state(&self, target: &str) -> Answer<Value> {
         if target != "song" {
-            return map! {};
+            return Ok(map! {});
         }
         let (comp_bytes, ctrl_bytes) = self.capture_raw_state();
         self.store
@@ -1578,7 +1658,7 @@ pub fn make_instance(begin: &Begin) -> Answer<Box<dyn Instrument>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::{default_search_dirs, scan_dirs};
+    use crate::scanner::{default_search_dirs, discover_bundles, probe_bundle_in_process};
     use protocol::sound::Samples;
     use vst3::Steinberg::Vst::{IParamValueQueueTrait, IParameterChangesTrait};
 
@@ -1602,6 +1682,19 @@ mod tests {
         assert!((note_tuning(59.75, 60, false) + 25.0).abs() < 1e-3);
     }
 
+    #[test]
+    fn parameters_that_stand_for_a_controller_are_told_from_real_ones() {
+        // One for each controller of each channel, and a real one that all channels move.
+        let mut assigned: Vec<u32> = (1000..1000 + 16 * 130).collect();
+        assigned.extend([7; 16]);
+        let proxies = controller_proxies(assigned);
+        assert_eq!(proxies.len(), 16 * 130);
+        assert!(!proxies.contains(&7));
+        // A plugin that moves its own parameters from one channel keeps them all.
+        assert!(controller_proxies(0..CONTROLLERS_PER_CHANNEL as u32).is_empty());
+        assert!(controller_proxies([]).is_empty());
+    }
+
     /// The values that wait for a parameter, as `(offset, value)`.
     fn waiting(inst: &Vst3Instance, id: u32) -> Vec<(i32, f64)> {
         let mut out = Vec::new();
@@ -1620,8 +1713,9 @@ mod tests {
 
     #[test]
     fn installed_vst3_instrument_renders_and_roundtrips_state_if_present() {
-        let found = scan_dirs(&default_search_dirs(), None, false);
-        let Some(info) = found.plugins.first() else {
+        // Not `scan_dirs`, as its probes need the program itself, and a test is another one.
+        let bundles = discover_bundles(&default_search_dirs());
+        let Some(info) = &bundles.iter().find_map(|b| probe_bundle_in_process(b).ok()?.into_iter().next()) else {
             // CI runners typically have no commercial VST3 instruments installed.
             return;
         };
@@ -1663,10 +1757,16 @@ mod tests {
         assert_eq!(ui_out.get("next_timer_ms"), &Value::Null);
 
         // State roundtrip (inline or > 768 KiB spillover to states/).
-        let state = inst.state("song");
+        let state = inst.state("song").expect("save VST3 state");
         assert!(inst.check_state("song", &state).is_empty());
         assert_eq!(state.get("format").text(), Some("vst3"));
         inst.set_state("song", &state).expect("restore VST3 state");
+
+        // The plugin may say that its values have changed, but the state is still the same.
+        assert!(inst.last_state_hash.is_some());
+        inst.handler_events.lock().unwrap().restart_flags |= RestartFlags_::kParamValuesChanged as i32;
+        inst.sync_handler_restart();
+        assert_eq!(inst.last_state_hash, Some(state_hash(&state)));
 
         // The bend of a phrase does not reach the next one.
         if let Some(bend) = inst.lookup_midi_cc_param(0, ControllerNumbers_::kPitchBend as i16) {

@@ -214,6 +214,7 @@ pub fn append_midi_program_params(
         kind: ParamType::Enum {
             values,
             default: "plugin_default".into(),
+            first: 0,
         },
         unit: "norm".into(),
         read_only: false,

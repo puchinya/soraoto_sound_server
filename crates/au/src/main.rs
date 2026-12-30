@@ -11,10 +11,12 @@ fn main() {
     use plugin_host_common::descriptor::{build_full_descriptor, build_ui_archive};
     use std::{borrow::Cow, io::Write, thread};
 
+    // Before any plugin is loaded, as it may print.
+    let mut out = plugin::own_stdout();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--scan") {
         let bytes = au::scan_cbor();
-        std::io::stdout().write_all(&bytes).expect("stdout");
+        out.write_all(&bytes).expect("stdout");
         return;
     }
 

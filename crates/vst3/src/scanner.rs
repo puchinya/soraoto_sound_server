@@ -8,9 +8,11 @@ use protocol::{Value, map};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::Read,
     mem::MaybeUninit,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
+    thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use vst3::Steinberg::{
@@ -351,6 +353,38 @@ pub fn encode_probe_cbor(plugins: &[ScannedVst3]) -> Vec<u8> {
     Value::List(list).encode()
 }
 
+/// Runs a program to its end, and reads what it says meanwhile, as it would wait for that with a full pipe.
+fn output_within(mut cmd: Command, limit: Duration) -> Result<Output, String> {
+    fn read(from: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut all = Vec::new();
+            if let Some(mut from) = from {
+                let _ = from.read_to_end(&mut all);
+            }
+            all
+        })
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("failed to spawn probe: {e}"))?;
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
+    let deadline = Instant::now() + limit;
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => break Err(format!("probe timed out after {}s", limit.as_secs())),
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(e) => break Err(format!("probe wait error: {e}")),
+        }
+    };
+    match ended {
+        Ok(status) => Ok(Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() }),
+        Err(reason) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(reason)
+        }
+    }
+}
+
 fn probe_bundle_isolated(bundle_path: &Path, bundle_str: &str, mtime: u64, size: u64) -> Result<Vec<ScannedVst3>, BlacklistRecord> {
     let exe = std::env::current_exe().map_err(|e| BlacklistRecord {
         path: bundle_str.to_string(),
@@ -362,57 +396,14 @@ fn probe_bundle_isolated(bundle_path: &Path, bundle_str: &str, mtime: u64, size:
     let mut cmd = Command::new(exe);
     cmd.arg("--probe")
         .arg(bundle_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
 
-    let mut child = cmd.spawn().map_err(|e| BlacklistRecord {
-        path: bundle_str.to_string(),
-        mtime,
-        size,
-        reason: format!("failed to spawn probe: {e}"),
-    })?;
-
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(BlacklistRecord {
-                        path: bundle_str.to_string(),
-                        mtime,
-                        size,
-                        reason: format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs()),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(BlacklistRecord {
-                    path: bundle_str.to_string(),
-                    mtime,
-                    size,
-                    reason: format!("probe wait error: {e}"),
-                });
-            }
-        }
-    }
-
-    let output = child.wait_with_output().map_err(|e| BlacklistRecord {
-        path: bundle_str.to_string(),
-        mtime,
-        size,
-        reason: format!("probe output read failed: {e}"),
-    })?;
+    let output = output_within(cmd, PROBE_TIMEOUT).map_err(|reason| BlacklistRecord { path: bundle_str.to_string(), mtime, size, reason })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr
@@ -623,6 +614,20 @@ pub fn find_plugin_by_id(id: &str, bundle_hint: Option<&Path>) -> Result<Scanned
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_says_much_or_hangs_ends() {
+        let shell = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        // More than a pipe holds, on both outputs.
+        let said = output_within(shell("head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2"), Duration::from_secs(20)).unwrap();
+        assert_eq!((said.stdout.len(), said.stderr.len()), (300_000, 300_000));
+        assert!(output_within(shell("exec sleep 30"), Duration::from_millis(100)).unwrap_err().contains("timed out"));
+    }
 
     #[test]
     fn parses_valid_moduleinfo_and_filters_non_instruments() {

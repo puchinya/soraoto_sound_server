@@ -486,7 +486,7 @@ pub fn inspect_details(info: &AuInfo) -> AuDetails {
                 let strings = query_value_strings(unit, pid);
                 if !strings.is_empty() {
                     let idx = (default_v.round() as isize - min_v.round() as isize).clamp(0, strings.len() as isize - 1) as usize;
-                    ParamType::Enum { default: strings[idx].clone(), values: strings }
+                    ParamType::Enum { default: strings[idx].clone(), values: strings, first: min_v.round() as i64 }
                 } else {
                     ParamType::Int { min: min_v.round() as i64, max: max_v.round() as i64, default: default_v.round() as i64 }
                 }
@@ -543,6 +543,8 @@ pub struct AuInstance {
     title: String,
     unit: AudioUnit,
     sample_rate: f64,
+    /// One where the plugin has no stereo output.
+    channels: u32,
     initialized: bool,
     local: bool,
     /// It makes sound while somebody plays.
@@ -555,7 +557,7 @@ pub struct AuInstance {
     midi_bank_lsb: u8,
     overridden_params: HashSet<u32>,
     warmed_up: bool,
-    store: StateStore,
+    store: Mutex<StateStore>,
     last_state_hash: Option<[u8; 32]>,
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
@@ -624,6 +626,7 @@ impl AuInstance {
             title: info.to_plugin_meta().window_title(),
             unit,
             sample_rate: rate,
+            channels: 2,
             initialized: false,
             local: begin.local,
             realtime: begin.realtime(),
@@ -635,7 +638,7 @@ impl AuInstance {
             midi_bank_lsb: 0,
             overridden_params: HashSet::new(),
             warmed_up: false,
-            store: StateStore::new("au", begin.home.clone()),
+            store: Mutex::new(StateStore::new("au", begin.home.clone())),
             last_state_hash: None,
             sample_cursor: 0,
             active_notes: HashMap::new(),
@@ -659,7 +662,7 @@ impl AuInstance {
         let offline = (!self.realtime && self.listener.is_none()) as u32;
         self.window_sound = None;
         self.initialized = false;
-        editor::run_on_main(move || -> Answer<()> {
+        let channels = editor::run_on_main(move || -> Answer<u32> {
             let unit = unit_addr as AudioUnit;
             if was_initialized {
                 unsafe { AudioUnitUninitialize(unit) };
@@ -699,38 +702,44 @@ impl AuInstance {
                 )
             };
 
-            let asbd = AudioStreamBasicDescription {
+            let format = |channels: u32| AudioStreamBasicDescription {
                 sample_rate: rate,
                 format_id: kAudioFormatLinearPCM,
                 format_flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
                 bytes_per_packet: size_of::<f32>() as u32,
                 frames_per_packet: 1,
                 bytes_per_frame: size_of::<f32>() as u32,
-                channels_per_frame: 2,
+                channels_per_frame: channels,
                 bits_per_channel: 32,
                 reserved: 0,
             };
-            let st = unsafe {
-                AudioUnitSetProperty(
-                    unit,
-                    kAudioUnitProperty_StreamFormat,
-                    kAudioUnitScope_Output,
-                    0,
-                    &asbd as *const AudioStreamBasicDescription as *const c_void,
-                    size_of::<AudioStreamBasicDescription>() as u32,
-                )
+            // A plugin may refuse a stereo sound only when it is initialized.
+            let begin = |channels: u32| -> Answer<u32> {
+                let asbd = format(channels);
+                let st = unsafe {
+                    AudioUnitSetProperty(
+                        unit,
+                        kAudioUnitProperty_StreamFormat,
+                        kAudioUnitScope_Output,
+                        0,
+                        &asbd as *const AudioStreamBasicDescription as *const c_void,
+                        size_of::<AudioStreamBasicDescription>() as u32,
+                    )
+                };
+                if st != 0 {
+                    return Err(os_err("AudioUnitSetProperty(StreamFormat)", st));
+                }
+                let st = unsafe { AudioUnitInitialize(unit) };
+                if st != 0 {
+                    return Err(os_err("AudioUnitInitialize", st));
+                }
+                Ok(channels)
             };
-            if st != 0 {
-                return Err(os_err("AudioUnitSetProperty(StreamFormat)", st));
-            }
-
-            let st = unsafe { AudioUnitInitialize(unit) };
-            if st != 0 {
-                return Err(os_err("AudioUnitInitialize", st));
-            }
-            Ok(())
+            // The first reason says more, as most plugins are stereo.
+            begin(2).or_else(|e| begin(1).map_err(|_| e))
         })?;
         self.sample_rate = rate;
+        self.channels = channels;
         self.initialized = true;
         Ok(())
     }
@@ -898,6 +907,7 @@ impl AuInstance {
             self.send_midi_program(offset);
             return;
         }
+        let plain = self.params_by_id.get(&id).map_or(plain, |spec| spec.native(plain));
         unsafe {
             let _ = AudioUnitSetParameter(self.unit, id, kAudioUnitScope_Global, 0, plain as f32, offset);
         }
@@ -909,7 +919,7 @@ impl AuInstance {
             return;
         }
         let Some(to) = self.listener.clone() else { return };
-        let (key, unit) = (self.instance_key, self.unit as usize);
+        let (key, unit, channels) = (self.instance_key, self.unit as usize, self.channels);
         // Joins the threads of the window before.
         self.window_sound = None;
         self.window_sound = Some(window::WindowSound::start(
@@ -917,7 +927,7 @@ impl AuInstance {
             self.sample_rate,
             move || editor::is_window_open(key),
             // `AudioUnitRender` runs beside the main thread in every host, and `Drop` ends this thread before the unit.
-            move |left, right, at| render_unit(unit as AudioUnit, left, right, at).is_ok(),
+            move |left, right, at| render_unit(unit as AudioUnit, channels, left, right, at).is_ok(),
         ));
     }
 
@@ -931,7 +941,7 @@ impl AuInstance {
 }
 
 /// Makes the next samples of a unit. Only one thread at a time does this for it.
-fn render_unit(unit: AudioUnit, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+fn render_unit(unit: AudioUnit, channels: u32, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
     let frames = left.len().min(right.len()) as u32;
     if frames == 0 {
         return Ok(());
@@ -944,7 +954,7 @@ fn render_unit(unit: AudioUnit, left: &mut [f32], right: &mut [f32], sample_time
         ..Default::default()
     };
     let mut abl = AudioBufferList2 {
-        number_buffers: 2,
+        number_buffers: channels,
         buffers: [
             AudioBuffer { number_channels: 1, data_byte_size: byte_size, data: left.as_mut_ptr() as *mut c_void },
             AudioBuffer { number_channels: 1, data_byte_size: byte_size, data: right.as_mut_ptr() as *mut c_void },
@@ -953,6 +963,9 @@ fn render_unit(unit: AudioUnit, left: &mut [f32], right: &mut [f32], sample_time
     let st = unsafe { AudioUnitRender(unit, &mut flags, &ts, 0, frames, &mut abl) };
     if st != 0 {
         return Err(os_err("AudioUnitRender", st));
+    }
+    if channels == 1 {
+        right[..frames as usize].copy_from_slice(&left[..frames as usize]);
     }
     Ok(())
 }
@@ -1002,7 +1015,7 @@ impl OfflineHost for AuInstance {
     }
 
     fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
-        render_unit(self.unit, left, right, sample_time)
+        render_unit(self.unit, self.channels, left, right, sample_time)
     }
 }
 
@@ -1022,14 +1035,15 @@ impl Instrument for AuInstance {
     }
 
     fn check_state(&self, target: &str, state: &Value) -> Vec<(String, String)> {
-        self.store.check(target, state)
+        self.store.lock().unwrap().check(target, state)
     }
 
     fn set_state(&mut self, target: &str, state: &Value) -> Answer {
         if target != "song" {
             return unsupported("this state target");
         }
-        if let Some((bytes, _)) = self.store.decode(state)? {
+        let decoded = self.store.lock().unwrap().decode(state)?;
+        if let Some((bytes, _)) = decoded {
             self.set_class_info_plist(&bytes)?;
             self.overridden_params.clear();
             self.warmed_up = false;
@@ -1040,23 +1054,20 @@ impl Instrument for AuInstance {
         Ok(())
     }
 
-    fn state(&self, target: &str) -> Value {
+    fn state(&self, target: &str) -> Answer<Value> {
         if target != "song" {
-            return map! {};
+            return Ok(map! {});
         }
-        let Ok(bytes) = self.get_class_info_plist() else {
-            return map! {};
-        };
-        let mut store = self.store.clone();
-        store.encode(&bytes, None)
+        let bytes = self.get_class_info_plist()?;
+        self.store.lock().unwrap().encode(&bytes, None)
     }
 
     fn set_file(&mut self, file: SlotFile) -> Answer {
-        self.store.set_file(file)
+        self.store.lock().unwrap().set_file(file)
     }
 
     fn files(&self) -> Vec<SlotFile> {
-        self.store.files()
+        self.store.lock().unwrap().files()
     }
 
     fn command(&mut self, id: &str, arguments: &[Value], _call: &Call) -> Answer {
@@ -1314,7 +1325,7 @@ mod tests {
         .expect("instantiate DLSMusicDevice");
 
         // ClassInfo state roundtrip.
-        let state = inst.state("song");
+        let state = inst.state("song").expect("save AU state");
         assert!(inst.check_state("song", &state).is_empty());
         assert!(state.get("state").bytes().is_some_and(|b| !b.is_empty()));
         inst.set_state("song", &state).expect("restore ClassInfo state");
@@ -1408,7 +1419,7 @@ mod tests {
         assert!(max_diff > 0.01, "expected GM Program Change to alter timbre, max_diff={max_diff}");
 
         // Verify loading `.aupreset` via `load_preset` succeeds and schedules `state_changed`.
-        let dummy_state = inst.state("song");
+        let dummy_state = inst.state("song").expect("save AU state");
         assert!(dummy_state.get("state").bytes().is_some());
         let bytes = std::fs::read(&preset_path).unwrap();
         inst.set_class_info_plist(&bytes).expect("set_class_info_plist from .aupreset");
@@ -1522,7 +1533,7 @@ mod tests {
         heard.lock().unwrap().clear();
 
         let unit = inst.unit as usize;
-        inst.window_sound = Some(window::WindowSound::start(inst.listener.clone().unwrap(), 48000.0, || true, move |l, r, at| render_unit(unit as AudioUnit, l, r, at).is_ok()));
+        inst.window_sound = Some(window::WindowSound::start(inst.listener.clone().unwrap(), 48000.0, || true, move |l, r, at| render_unit(unit as AudioUnit, 2, l, r, at).is_ok()));
         inst.midi(0x90, 60, 110, 0);
         for _ in 0..10 {
             assert!(inst.current_plist_hash().is_some());
