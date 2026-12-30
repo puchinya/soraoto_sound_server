@@ -43,8 +43,8 @@ const PIECE: usize = 1 << 20;
 const ALIVE: Duration = Duration::from_secs(15);
 const DEAD: Duration = Duration::from_secs(45);
 const WAITS: Duration = Duration::from_secs(300);
-/// How the sound is kept (spec §71.5). Bumped when host rendering semantics change so stale silent renders are not reused.
-const FORM: &[u8] = b"source-v2";
+/// How the sound is kept (spec §71.5). Bumped when host rendering semantics or wire format change so stale renders are not reused.
+const FORM: &[u8] = b"source-v3";
 const CONFIGURE: i32 = 2;
 const SET_FILE: i32 = 41;
 const RUN_COMMAND: i32 = 42;
@@ -674,8 +674,7 @@ fn encoded_sound_is_silent(bytes: &[u8]) -> bool {
     if filter != 0 {
         return false;
     }
-    let gains = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
-    let Some(start) = HEAD.checked_add(gains.saturating_mul(4)) else {
+    let Some(start) = protocol::sound::samples_offset(bytes) else {
         return true;
     };
     let Some(samples) = bytes.get(start..) else {
@@ -715,4 +714,19 @@ fn write(shelf: &Shelf, path: &str, offset: u64, size: u64, data: &[u8]) -> Answ
     let sha256 = crate::shelf::hash_file(&part)?;
     shelf.put(path, &part, sha256, None)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::sound::{Samples, Sound};
+
+    #[test]
+    fn silence_check_skips_phonemes_payload() {
+        let ph = vec![map! { "note" => 0u32, "index" => 0u32, "phoneme" => "a", "start" => 0i32, "end" => 100i32, "base_start" => 0i32, "base_end" => 100i32 }];
+        let silent = Sound { lead: 0, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![0; 64])]), gain_hz: 0.0, gain: Vec::new(), phonemes: Some(ph.clone()) }.encode();
+        assert!(encoded_sound_is_silent(&silent));
+        let loud = Sound { lead: 0, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![0, 1000, -1000, 0])]), gain_hz: 0.0, gain: Vec::new(), phonemes: Some(ph) }.encode();
+        assert!(!encoded_sound_is_silent(&loud));
+    }
 }

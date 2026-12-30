@@ -272,6 +272,6 @@ impl Instrument for Tone {
         } else {
             Samples::F32(vec![out.into()])
         };
-        Ok(Sound { lead: 0, rate: own, samples, gain_hz: 10.0, gain: if small { vec![-6.0, 0.0, -12.0] } else { Vec::new() } })
+        Ok(Sound { lead: 0, rate: own, samples, gain_hz: 10.0, gain: if small { vec![-6.0, 0.0, -12.0] } else { Vec::new() }, phonemes: None })
     }
 }

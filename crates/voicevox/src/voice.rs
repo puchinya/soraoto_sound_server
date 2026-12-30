@@ -89,6 +89,8 @@ pub struct Made {
     /// As the engine gives it.
     pub audio: Arc<Vec<i16>>,
     pub rate: f64,
+    /// Phoneme timings in request sample_rate samples (spec §31.16).
+    pub phonemes: Vec<Value>,
 }
 static MADE: Mutex<Vec<(Vec<u8>, Made)>> = Mutex::new(Vec::new());
 
@@ -133,6 +135,14 @@ pub fn sing(home: &Path, model: &Path, singer: u32, teacher: u32, phrase: &Phras
     let shift = phrase.lane(1, 0.0, 0.0);
     let score: Score = serde_json::from_value(phrase.score(shift))?;
     let mut query = serde_json::to_value(synth.create_sing_frame_audio_query(&score, teacher).map_err(failed)?)?;
+    let (phonemes_changed, phonemes) = match query.get_mut("phonemes").and_then(Json::as_array_mut) {
+        Some(list) => phrase.place_phonemes(list),
+        None => (false, Vec::new()),
+    };
+    if phonemes_changed {
+        let adjusted: FrameAudioQuery = serde_json::from_value(query.clone())?;
+        query["f0"] = serde_json::to_value(synth.create_sing_frame_f0(&score, &adjusted, teacher).map_err(failed)?)?;
+    }
     call.progress(0.3, "")?;
     // The loudness follows the pitch that will be sung, seen from the teacher.
     let mut f0 = numbers(&query["f0"]);
@@ -148,7 +158,8 @@ pub fn sing(home: &Path, model: &Path, singer: u32, teacher: u32, phrase: &Phras
     call.progress(0.4, "")?;
     let query: FrameAudioQuery = serde_json::from_value(query)?;
     let wav = synth.frame_synthesis(&query, singer).perform().map_err(failed)?;
-    let made = read(&wav).ok_or_else(|| failed("the engine gave no sound"))?;
+    let mut made = read(&wav).ok_or_else(|| failed("the engine gave no sound"))?;
+    made.phonemes = phonemes;
     let mut all = MADE.lock().unwrap();
     if all.len() >= KEPT {
         all.remove(0);
@@ -170,7 +181,7 @@ fn read(wav: &[u8]) -> Option<Made> {
             b"data" => {
                 let (channels, rate) = form.filter(|f| f.0 > 0)?;
                 let audio = wav.get(at + 8..(at + 8 + size).min(wav.len()))?.chunks_exact(2 * channels).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-                return Some(Made { audio: Arc::new(audio), rate: rate as f64 });
+                return Some(Made { audio: Arc::new(audio), rate: rate as f64, phonemes: Vec::new() });
             }
             _ => {}
         }
