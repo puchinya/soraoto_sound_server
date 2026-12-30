@@ -21,6 +21,7 @@ use plugin_host_common::{
     },
     render_offline,
     state::state_hash,
+    ui::StatusLine,
 };
 use protocol::{Failure, Value, map, status};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,8 @@ use vst3::{
 
 const MAX_FRAMES_PER_BLOCK: i32 = 4096;
 const MAX_INSPECTED_PARAMS: usize = 1024;
+/// With the preset files these are as many as the generated screen shows.
+const MAX_PROGRAMS: i32 = 512;
 static NEXT_INSTANCE_KEY: AtomicU64 = AtomicU64::new(1);
 
 /// Transfers non-`Send` VST3 COM wrappers/pointers synchronously across `editor::run_on_main`.
@@ -71,14 +74,6 @@ impl ScannedVst3 {
             vendor: self.vendor.clone(),
             version: self.version.clone(),
             format: "vst3",
-        }
-    }
-
-    pub fn window_title(&self) -> String {
-        if self.vendor.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{}: {}", self.vendor, self.name)
         }
     }
 }
@@ -353,7 +348,7 @@ fn extract_details_from_controller(
         }
 
         if let Some((list_id, prog_count)) = chosen_list {
-            for idx in 0..prog_count.min(256) {
+            for idx in 0..prog_count.min(MAX_PROGRAMS) {
                 let mut name_buf = [0u16; 128];
                 let name = if unsafe { uinfo_if.getProgramName(list_id, idx, &mut name_buf) } == kResultOk {
                     let s = string128_to_string(&name_buf);
@@ -456,7 +451,7 @@ fn extract_details_from_controller(
 }
 
 struct UiState {
-    editor_open: bool,
+    status: StatusLine,
     last_synced_hash: Option<[u8; 32]>,
     pending_actions: Vec<Value>,
 }
@@ -569,7 +564,7 @@ impl Vst3Instance {
         let mut inst = Self {
             instance_key: NEXT_INSTANCE_KEY.fetch_add(1, Ordering::Relaxed),
             plugin_tuid_hex: info.id.strip_prefix("vst.").unwrap_or("").to_ascii_lowercase(),
-            title: info.window_title(),
+            title: info.to_plugin_meta().window_title(),
             local: begin.local,
             realtime: begin.realtime(),
             sample_rate: rate,
@@ -592,7 +587,7 @@ impl Vst3Instance {
             sample_cursor: 0,
             active_notes: HashMap::new(),
             ui: Mutex::new(UiState {
-                editor_open: false,
+                status: StatusLine::new(begin.local),
                 last_synced_hash: None,
                 pending_actions: Vec::new(),
             }),
@@ -1023,7 +1018,7 @@ impl Vst3Instance {
         self.sound_window();
         let digest = self.current_state_digest();
         let mut ui = self.ui.lock().unwrap();
-        ui.editor_open = true;
+        ui.status.editor_open = true;
         ui.last_synced_hash = digest;
         Ok(())
     }
@@ -1421,7 +1416,8 @@ impl Instrument for Vst3Instance {
         }
     }
 
-    fn ui_events(&mut self, _events: &[Value]) -> Answer {
+    fn ui_events(&mut self, events: &[Value]) -> Answer {
+        self.ui.lock().unwrap().status.follow(events);
         if !self.local {
             return Ok(());
         }
@@ -1453,7 +1449,7 @@ impl Instrument for Vst3Instance {
             None
         };
         let mut ui = self.ui.lock().unwrap();
-        ui.editor_open = open;
+        ui.status.editor_open = open;
         if sync_needed {
             ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
             if current_hash.is_some() {
@@ -1471,34 +1467,7 @@ impl Instrument for Vst3Instance {
     fn ui_output(&self) -> Value {
         let mut ui = self.ui.lock().unwrap();
         let actions = std::mem::take(&mut ui.pending_actions);
-        let label = if !self.local {
-            "遠隔接続中: プリセット・パラメータから編集できます（ネイティブ画面はローカル専用）"
-        } else if ui.editor_open {
-            "ネイティブ画面を開いています（音色の変更を自動同期中）"
-        } else {
-            "ローカル接続: 「プラグイン画面を開く」でネイティブ画面を表示できます"
-        };
-        let next_timer_ms = if !self.local {
-            Value::Null
-        } else if ui.editor_open {
-            Value::from(250u32)
-        } else {
-            Value::from(1000u32)
-        };
-        let drawing = map! {
-            "canvas" => "status",
-            "cursor" => "default",
-            "commands" => vec![
-                Value::List(vec!["fill".into(), 0x26262bffu32.into()]),
-                Value::List(vec!["text".into(), label.into(), 8.0.into(), 18.0.into(), 12.0.into(), 400u32.into(), "left".into()]),
-            ],
-            "regions" => Vec::<Value>::new(),
-        };
-        map! {
-            "actions" => actions,
-            "drawings" => vec![drawing],
-            "next_timer_ms" => next_timer_ms,
-        }
+        ui.status.output(actions)
     }
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {

@@ -13,6 +13,7 @@ use plugin_host_common::{
     render_offline,
     state::state_hash,
     timeline::semitones_to_midi_pitch_bend,
+    ui::StatusLine,
 };
 use protocol::{Failure, Value, map, status};
 use sha2::{Digest, Sha256};
@@ -49,14 +50,6 @@ impl AuInfo {
             vendor: self.vendor.clone(),
             version: self.version.clone(),
             format: "au",
-        }
-    }
-
-    pub fn window_title(&self) -> String {
-        if self.vendor.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{}: {}", self.vendor, self.name)
         }
     }
 }
@@ -539,7 +532,7 @@ fn os_err(what: &str, code: OSStatus) -> Failure {
 }
 
 struct UiState {
-    editor_open: bool,
+    status: StatusLine,
     last_synced_hash: Option<[u8; 32]>,
     pending_actions: Vec<Value>,
 }
@@ -627,7 +620,7 @@ impl AuInstance {
         };
         let mut inst = Self {
             instance_key: NEXT_INSTANCE_KEY.fetch_add(1, Ordering::Relaxed),
-            title: info.window_title(),
+            title: info.to_plugin_meta().window_title(),
             unit,
             sample_rate: rate,
             initialized: false,
@@ -646,7 +639,7 @@ impl AuInstance {
             sample_cursor: 0,
             active_notes: HashMap::new(),
             ui: Mutex::new(UiState {
-                editor_open: false,
+                status: StatusLine::new(begin.local),
                 last_synced_hash: None,
                 pending_actions: Vec::new(),
             }),
@@ -1072,7 +1065,7 @@ impl Instrument for AuInstance {
                 self.sound_window();
                 let hash = self.current_plist_hash();
                 let mut ui = self.ui.lock().unwrap();
-                ui.editor_open = true;
+                ui.status.editor_open = true;
                 ui.last_synced_hash = hash;
                 Ok(())
             }
@@ -1140,14 +1133,15 @@ impl Instrument for AuInstance {
         }
     }
 
-    fn ui_events(&mut self, _events: &[Value]) -> Answer {
+    fn ui_events(&mut self, events: &[Value]) -> Answer {
+        self.ui.lock().unwrap().status.follow(events);
         if !self.local {
             return Ok(());
         }
         let open = editor::is_window_open(self.instance_key);
         let current_hash = if open { self.current_plist_hash() } else { None };
         let mut ui = self.ui.lock().unwrap();
-        ui.editor_open = open;
+        ui.status.editor_open = open;
         if open && let Some(hash) = current_hash {
             if ui.last_synced_hash.is_some_and(|prev| prev != hash) {
                 ui.pending_actions.push(map! { "kind" => "state_changed", "target" => "song" });
@@ -1160,34 +1154,7 @@ impl Instrument for AuInstance {
     fn ui_output(&self) -> Value {
         let mut ui = self.ui.lock().unwrap();
         let actions = std::mem::take(&mut ui.pending_actions);
-        let label = if !self.local {
-            "遠隔接続中: プリセット・パラメータから編集できます（ネイティブ画面はローカル専用）"
-        } else if ui.editor_open {
-            "ネイティブ画面を開いています（音色の変更を自動同期中）"
-        } else {
-            "ローカル接続: 「プラグイン画面を開く」でネイティブ画面を表示できます"
-        };
-        let next_timer_ms = if !self.local {
-            Value::Null
-        } else if ui.editor_open {
-            Value::from(250u32)
-        } else {
-            Value::from(1000u32)
-        };
-        let drawing = map! {
-            "canvas" => "status",
-            "cursor" => "default",
-            "commands" => vec![
-                Value::List(vec!["fill".into(), 0x26262bffu32.into()]),
-                Value::List(vec!["text".into(), label.into(), 8.0.into(), 18.0.into(), 12.0.into(), 400u32.into(), "left".into()]),
-            ],
-            "regions" => Vec::<Value>::new(),
-        };
-        map! {
-            "actions" => actions,
-            "drawings" => vec![drawing],
-            "next_timer_ms" => next_timer_ms,
-        }
+        ui.status.output(actions)
     }
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {

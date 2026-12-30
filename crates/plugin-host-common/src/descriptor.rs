@@ -13,6 +13,18 @@ pub struct PluginMeta {
     pub format: &'static str,
 }
 
+impl PluginMeta {
+    /// The title of its native window, like `Diva (u-he) – VST3`.
+    pub fn window_title(&self) -> String {
+        let format = if self.format == "au" { "Audio Unit" } else { "VST3" };
+        if self.vendor.is_empty() || self.name.contains(&self.vendor) {
+            format!("{} – {format}", self.name)
+        } else {
+            format!("{} ({}) – {format}", self.name, self.vendor)
+        }
+    }
+}
+
 /// Typed range/domain of a plugin parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ParamType {
@@ -533,6 +545,14 @@ mod tests {
         assert!(zip.windows(4).any(|w| w == b"PK\x05\x06"));
         let target = b"ui/main.soraotoui";
         assert!(zip.windows(target.len()).any(|w| w == target));
+    }
+
+    #[test]
+    fn a_window_title_tells_the_plugin_its_vendor_and_its_format() {
+        let meta = |name: &str, vendor: &str, format| PluginMeta { id: "x".into(), name: name.into(), vendor: vendor.into(), version: "1".into(), format };
+        assert_eq!(meta("Diva", "u-he", "vst3").window_title(), "Diva (u-he) – VST3");
+        assert_eq!(meta("Diva", "", "au").window_title(), "Diva – Audio Unit");
+        assert_eq!(meta("Acme Synth", "Acme", "au").window_title(), "Acme Synth – Audio Unit");
     }
 
     #[test]
