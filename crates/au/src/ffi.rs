@@ -44,6 +44,7 @@ pub const kAudioUnitProperty_CocoaUI: AudioUnitPropertyID = 31;
 pub const kAudioUnitProperty_ParameterClumpName: AudioUnitPropertyID = 35;
 pub const kAudioUnitProperty_PresentPreset: AudioUnitPropertyID = 36;
 pub const kAudioUnitProperty_OfflineRender: AudioUnitPropertyID = 37;
+pub const kAudioUnitProperty_RequestViewController: AudioUnitPropertyID = 56;
 
 pub const kAudioUnitParameterUnit_Generic: u32 = 0;
 pub const kAudioUnitParameterUnit_Indexed: u32 = 1;
