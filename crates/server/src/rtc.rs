@@ -77,10 +77,30 @@ pub struct Made {
 fn credentials() -> (String, String) {
     (random(8), random(16))
 }
+fn parse_ip(addr: &str) -> Option<IpAddr> {
+    addr.split('%').next()?.parse().ok()
+}
+fn is_local_name(addr: &str) -> bool {
+    let b = addr.trim_end_matches('.').as_bytes();
+    b.len() > 6 && b[b.len() - 6..].eq_ignore_ascii_case(b".local")
+}
 /// The address and the kind of a candidate.
 fn place(candidate: &str) -> Option<(SocketAddr, &str)> {
     let w: Vec<&str> = candidate.trim_start_matches("a=").split_whitespace().collect();
-    Some((SocketAddr::new(w.get(4)?.parse().ok()?, w.get(5)?.parse().ok()?), w.get(7)?))
+    Some((SocketAddr::new(parse_ip(w.get(4)?)?, w.get(5)?.parse().ok()?), w.get(7)?))
+}
+fn classify(own_addr: &str, own_typ: RTCIceCandidateType, other_addr: &str, other_port: u16, other_typ: RTCIceCandidateType, relays: &HashSet<SocketAddr>) -> Option<Route> {
+    if own_typ == RTCIceCandidateType::Relay || other_typ == RTCIceCandidateType::Relay {
+        return Some(Route::Relay);
+    }
+    if is_local_name(other_addr) || is_local_name(own_addr) {
+        return Some(Route::Lan);
+    }
+    let (a, b) = (parse_ip(own_addr)?, parse_ip(other_addr)?);
+    if relays.contains(&SocketAddr::new(b, other_port)) {
+        return Some(Route::Relay);
+    }
+    Some(if near(a, b) { Route::Lan } else { Route::Direct })
 }
 /// Whether two computers are in one network.
 fn near(own: IpAddr, other: IpAddr) -> bool {
@@ -161,13 +181,8 @@ impl Rtc {
         // The statistics leave out the address of a browser that does not tell it.
         let pair = self.pc.sctp().await?.transport().ice_transport().get_selected_candidate_pair().await.ok()??;
         let (own, other) = (pair.local(), pair.remote());
-        // The name that a browser gives in place of its address. Only computers in one network find it (multicast DNS).
-        if other.address.ends_with(".local") {
-            return Some(Route::Lan);
-        }
-        let (a, b): (IpAddr, IpAddr) = (own.address.parse().ok()?, other.address.parse().ok()?);
-        let relayed = other.typ == RTCIceCandidateType::Relay || self.relays.lock().unwrap().contains(&SocketAddr::new(b, other.port));
-        Some(if relayed { Route::Relay } else if near(a, b) { Route::Lan } else { Route::Direct })
+        let relays = self.relays.lock().unwrap();
+        classify(&own.address, own.typ, &other.address, other.port, other.typ, &relays)
     }
     pub async fn close(&self) {
         let _ = self.pc.close().await;
@@ -216,5 +231,17 @@ mod tests {
         let near = |a: &str, b: &str| near(a.parse().unwrap(), b.parse().unwrap());
         assert!(near("192.168.1.2", "192.168.1.9") && near("240f::1:2:3:4", "240f::9:9:9:9") && near("fe80::1", "fe80::2"));
         assert!(!near("192.168.1.2", "104.30.1.2") && !near("240f:1::1", "240f:2::1") && !near("192.168.1.2", "240f::1"));
+    }
+    #[test]
+    fn route_classification_handles_mdns_ipv6_zone_and_relays() {
+        let empty = HashSet::new();
+        assert_eq!(classify("192.168.1.2", RTCIceCandidateType::Host, "abc.local", 50000, RTCIceCandidateType::Host, &empty), Some(Route::Lan));
+        assert_eq!(classify("192.168.1.2", RTCIceCandidateType::Host, "ABC.LOCAL.", 50000, RTCIceCandidateType::Host, &empty), Some(Route::Lan));
+        assert_eq!(classify("fe80::1%en0", RTCIceCandidateType::Host, "fe80::2%en0", 50000, RTCIceCandidateType::Host, &empty), Some(Route::Lan));
+        assert_eq!(classify("192.168.1.2", RTCIceCandidateType::Host, "104.30.1.2", 50000, RTCIceCandidateType::Srflx, &empty), Some(Route::Direct));
+        assert_eq!(classify("192.168.1.2", RTCIceCandidateType::Relay, "104.30.1.2", 50000, RTCIceCandidateType::Host, &empty), Some(Route::Relay));
+        assert_eq!(classify("192.168.1.2", RTCIceCandidateType::Host, "104.30.1.2", 50000, RTCIceCandidateType::Relay, &empty), Some(Route::Relay));
+        let relays: HashSet<SocketAddr> = ["104.30.1.2:50000".parse().unwrap()].into_iter().collect();
+        assert_eq!(classify("192.168.1.2", RTCIceCandidateType::Host, "104.30.1.2", 50000, RTCIceCandidateType::Prflx, &relays), Some(Route::Relay));
     }
 }

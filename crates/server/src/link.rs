@@ -16,7 +16,7 @@ use std::{
     io,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -154,11 +154,38 @@ pub struct Link {
     asks: mpsc::UnboundedSender<Ask>,
     asked: Mutex<Option<mpsc::UnboundedReceiver<Ask>>>,
     next: AtomicU64,
+    /// Active device lines that have yet to write their closing traffic record.
+    serving: AtomicUsize,
+    drained: Notify,
 }
 impl Link {
     pub fn new(devices: Devices, traffic: Traffic, broker: String, site: String) -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
-        Self { devices, traffic, place: Mutex::new((broker, site)), state: Mutex::default(), changed: Notify::new(), asks, asked: Mutex::new(Some(asked)), next: AtomicU64::new(1) }
+        Self {
+            devices,
+            traffic,
+            place: Mutex::new((broker, site)),
+            state: Mutex::default(),
+            changed: Notify::new(),
+            asks,
+            asked: Mutex::new(Some(asked)),
+            next: AtomicU64::new(1),
+            serving: AtomicUsize::new(0),
+            drained: Notify::new(),
+        }
+    }
+    /// Waits for active device lines to flush their closing traffic records on shutdown.
+    pub async fn wait_drained(&self, limit: Duration) {
+        let _ = timeout(limit, async {
+            loop {
+                let notified = self.drained.notified();
+                if self.serving.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
     }
     /// Uses another broker and site from now on. The devices that are here stay.
     pub fn go(&self, app: &App, broker: String, site: String) {
@@ -737,6 +764,16 @@ async fn serve(app: &Arc<App>, phone: &Arc<Phone>, channel: rtc::Channel) {
     if !app.link.enter(app, phone) {
         return;
     }
+    struct ServingGuard(Arc<App>);
+    impl Drop for ServingGuard {
+        fn drop(&mut self) {
+            if self.0.link.serving.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.0.link.drained.notify_waiters();
+            }
+        }
+    }
+    app.link.serving.fetch_add(1, Ordering::AcqRel);
+    let serving = ServingGuard(app.clone());
     if !phone.is_new() {
         let _ = app.link.devices.uses(&phone.id, &phone.name);
     }
@@ -752,6 +789,7 @@ async fn serve(app: &Arc<App>, phone: &Arc<Phone>, channel: rtc::Channel) {
     meter.record.end = Some(end.to_string());
     let _ = app.link.traffic.put(meter.record);
     app.tell(News::Link);
+    drop(serving);
     let _ = channel.close().await;
 }
 /// Knows how much went on which way.
@@ -769,6 +807,7 @@ impl Meter {
             self.look(phone).await;
             if i % 30 == 1 {
                 let _ = app.link.traffic.put(self.record.clone());
+                app.tell(News::Link);
             }
         }
         unreachable!()
