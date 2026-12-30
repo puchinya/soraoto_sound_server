@@ -8,7 +8,7 @@ use crate::{
     module::Vst3Module,
     scanner::ScannedVst3,
 };
-use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event as BlockEvent, unsupported};
+use plugin::{Answer, Begin, Call, Instrument, SlotFile, Sound, block::Event as BlockEvent, unsupported, window};
 use plugin_host_common::{
     OfflineHost, RenderPlan, StateStore, TimelineEvent,
     audio::sound_is_silent,
@@ -488,6 +488,11 @@ pub struct Vst3Instance {
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
     ui: Mutex<UiState>,
+    /// Where the sound of the native window goes, and what makes it.
+    listener: Option<window::Listener>,
+    window_sound: Option<window::WindowSound>,
+    /// Whoever calls the processor holds this.
+    processes: Arc<Mutex<()>>,
     handler_events: Arc<Mutex<HandlerEvents>>,
     input_events: ComWrapper<EventList>,
     output_events: ComWrapper<EventList>,
@@ -499,6 +504,8 @@ pub struct Vst3Instance {
 
 impl Drop for Vst3Instance {
     fn drop(&mut self) {
+        // Its thread must not touch the processor any more.
+        self.window_sound = None;
         let instance_key = self.instance_key;
         let processing = self.processing;
         let active = self.active;
@@ -588,6 +595,9 @@ impl Vst3Instance {
                 last_synced_hash: None,
                 pending_actions: Vec::new(),
             }),
+            listener: begin.window.clone(),
+            window_sound: None,
+            processes: Arc::default(),
             handler_events,
             input_events: ComWrapper::new(EventList::new()),
             output_events: ComWrapper::new(EventList::new()),
@@ -601,6 +611,7 @@ impl Vst3Instance {
     }
 
     fn configure_audio(&mut self, rate: f64) -> Answer<()> {
+        self.window_sound = None;
         let was_processing = self.processing;
         let was_active = self.active;
         let process_mode = self.process_mode();
@@ -728,7 +739,8 @@ impl Vst3Instance {
     }
 
     fn process_mode(&self) -> i32 {
-        (if self.realtime { ProcessModes_::kRealtime } else { ProcessModes_::kOffline }) as i32
+        // The sound of a window is made in real time.
+        (if self.realtime || self.listener.is_some() { ProcessModes_::kRealtime } else { ProcessModes_::kOffline }) as i32
     }
 
     fn capture_raw_state(&self) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -776,14 +788,49 @@ impl Vst3Instance {
         Some(hasher.finalize().into())
     }
 
-    fn flush_handler_edits_to_processor(&self) {
-        let pending = {
-            let mut ev = self.handler_events.lock().unwrap();
-            std::mem::take(&mut ev.pending_params)
-        };
-        for (id, value) in pending {
-            self.input_params.add_point(id, 0, value);
+    fn blocks(&self, plays: bool) -> Blocks {
+        Blocks {
+            processor: self.core_ref().processor.clone(),
+            process_mode: self.process_mode(),
+            sample_rate: self.sample_rate,
+            num_audio_outputs: self.num_audio_outputs,
+            extra_output_channels: self.extra_output_channels.clone(),
+            plays,
+            processes: self.processes.clone(),
+            handler_events: self.handler_events.clone(),
+            input_events: self.input_events.clone(),
+            output_events: self.output_events.clone(),
+            input_params: self.input_params.clone(),
+            output_params: self.output_params.clone(),
         }
+    }
+
+    /// Makes what the user plays in the native window heard, until it closes.
+    fn sound_window(&mut self) {
+        if self.window_sound.as_ref().is_some_and(|s| s.plays()) {
+            return;
+        }
+        let Some(to) = self.listener.clone() else { return };
+        // Joins the threads of the window before.
+        self.window_sound = None;
+        let key = self.instance_key;
+        // It has lists of its own, as those of the instance are filled while nobody holds `processes`.
+        let blocks = SyncSend(Blocks {
+            input_events: ComWrapper::new(EventList::new()),
+            output_events: ComWrapper::new(EventList::new()),
+            input_params: ComWrapper::new(ParameterChanges::new()),
+            output_params: ComWrapper::new(ParameterChanges::new()),
+            ..self.blocks(false)
+        });
+        self.window_sound = Some(window::WindowSound::start(
+            to,
+            self.sample_rate,
+            move || editor::is_window_open(key),
+            move |left, right, at| {
+                let whole: &SyncSend<Blocks> = &blocks;
+                whole.0.run(left, right, at).is_ok()
+            },
+        ));
     }
 
     fn lookup_midi_cc_param(&mut self, channel: i16, cc: i16) -> Option<u32> {
@@ -948,12 +995,135 @@ impl Vst3Instance {
         self.input_events.clear();
         self.active_notes.clear();
         if self.processing {
+            let _one = self.processes.lock().unwrap();
             unsafe {
                 let _ = self.core_ref().processor.setProcessing(0);
                 let _ = self.core_ref().processor.setProcessing(1);
             }
         }
         self.send_midi_program(0);
+    }
+}
+
+/// What the processor needs to make sound, so that another thread can do it as well.
+struct Blocks {
+    processor: ComPtr<IAudioProcessor>,
+    process_mode: i32,
+    sample_rate: f64,
+    num_audio_outputs: usize,
+    extra_output_channels: Vec<usize>,
+    /// The song runs. In a window it stands still, so that nothing plays before the user plays it.
+    plays: bool,
+    processes: Arc<Mutex<()>>,
+    handler_events: Arc<Mutex<HandlerEvents>>,
+    input_events: ComWrapper<EventList>,
+    output_events: ComWrapper<EventList>,
+    input_params: ComWrapper<ParameterChanges>,
+    output_params: ComWrapper<ParameterChanges>,
+}
+
+impl Blocks {
+    fn flush_handler_edits_to_processor(&self) {
+        let pending = {
+            let mut ev = self.handler_events.lock().unwrap();
+            std::mem::take(&mut ev.pending_params)
+        };
+        for (id, value) in pending {
+            self.input_params.add_point(id, 0, value);
+        }
+    }
+
+    fn run(&self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+        let frames = left.len().min(right.len());
+        if frames == 0 {
+            return Ok(());
+        }
+        left[..frames].fill(0.0);
+        right[..frames].fill(0.0);
+
+        let _one = self.processes.lock().unwrap();
+        self.flush_handler_edits_to_processor();
+
+        let mut main_ptrs: [*mut f32; 2] = [left.as_mut_ptr(), right.as_mut_ptr()];
+        let mut extra_storage: Vec<Vec<Vec<f32>>> = self
+            .extra_output_channels
+            .iter()
+            .map(|&ch| (0..ch).map(|_| vec![0.0f32; frames]).collect())
+            .collect();
+        let mut extra_ptr_vecs: Vec<Vec<*mut f32>> = extra_storage
+            .iter_mut()
+            .map(|bus| bus.iter_mut().map(|c| c.as_mut_ptr()).collect())
+            .collect();
+
+        let mut output_buses: Vec<AudioBusBuffers> = Vec::with_capacity(self.num_audio_outputs);
+        output_buses.push(AudioBusBuffers {
+            numChannels: 2,
+            silenceFlags: 0,
+            __field0: AudioBusBuffers__type0 { channelBuffers32: main_ptrs.as_mut_ptr() },
+        });
+        for ptrs in &mut extra_ptr_vecs {
+            output_buses.push(AudioBusBuffers {
+                numChannels: ptrs.len() as i32,
+                silenceFlags: 0,
+                __field0: AudioBusBuffers__type0 {
+                    channelBuffers32: if ptrs.is_empty() { ptr::null_mut() } else { ptrs.as_mut_ptr() },
+                },
+            });
+        }
+
+        let mut ctx: ProcessContext = unsafe { std::mem::zeroed() };
+        let song = if self.plays { StatesAndFlags_::kPlaying } else { 0 };
+        ctx.state = (song
+            | StatesAndFlags_::kTempoValid
+            | StatesAndFlags_::kTimeSigValid
+            | StatesAndFlags_::kProjectTimeMusicValid
+            | StatesAndFlags_::kContTimeValid) as u32;
+        ctx.sampleRate = self.sample_rate;
+        let song_time = if self.plays { sample_time } else { 0 };
+        ctx.projectTimeSamples = song_time as i64;
+        ctx.continousTimeSamples = sample_time as i64;
+        ctx.tempo = 120.0;
+        ctx.timeSigNumerator = 4;
+        ctx.timeSigDenominator = 4;
+        ctx.projectTimeMusic = (song_time as f64 / self.sample_rate) * (120.0 / 60.0);
+
+        let mut data = ProcessData {
+            processMode: self.process_mode,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+            numSamples: frames as i32,
+            numInputs: 0,
+            numOutputs: output_buses.len() as i32,
+            inputs: ptr::null_mut(),
+            outputs: output_buses.as_mut_ptr(),
+            inputParameterChanges: self
+                .input_params
+                .as_com_ref::<IParameterChanges>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            outputParameterChanges: self
+                .output_params
+                .as_com_ref::<IParameterChanges>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            inputEvents: self
+                .input_events
+                .as_com_ref::<IEventList>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            outputEvents: self
+                .output_events
+                .as_com_ref::<IEventList>()
+                .map_or(ptr::null_mut(), |r| r.as_ptr()),
+            processContext: &mut ctx,
+        };
+
+        let st = unsafe { self.processor.process(&mut data) };
+        self.input_events.clear();
+        self.output_events.clear();
+        self.input_params.clear();
+        self.output_params.clear();
+
+        if st != kResultOk {
+            return Err(vst_err("IAudioProcessor::process", st));
+        }
+        Ok(())
     }
 }
 
@@ -1014,93 +1184,8 @@ impl OfflineHost for Vst3Instance {
     }
 
     fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
-        let frames = left.len().min(right.len());
-        if frames == 0 {
-            return Ok(());
-        }
-        left[..frames].fill(0.0);
-        right[..frames].fill(0.0);
-
-        self.flush_handler_edits_to_processor();
-
-        let mut main_ptrs: [*mut f32; 2] = [left.as_mut_ptr(), right.as_mut_ptr()];
-        let mut extra_storage: Vec<Vec<Vec<f32>>> = self
-            .extra_output_channels
-            .iter()
-            .map(|&ch| (0..ch).map(|_| vec![0.0f32; frames]).collect())
-            .collect();
-        let mut extra_ptr_vecs: Vec<Vec<*mut f32>> = extra_storage
-            .iter_mut()
-            .map(|bus| bus.iter_mut().map(|c| c.as_mut_ptr()).collect())
-            .collect();
-
-        let mut output_buses: Vec<AudioBusBuffers> = Vec::with_capacity(self.num_audio_outputs);
-        output_buses.push(AudioBusBuffers {
-            numChannels: 2,
-            silenceFlags: 0,
-            __field0: AudioBusBuffers__type0 { channelBuffers32: main_ptrs.as_mut_ptr() },
-        });
-        for ptrs in &mut extra_ptr_vecs {
-            output_buses.push(AudioBusBuffers {
-                numChannels: ptrs.len() as i32,
-                silenceFlags: 0,
-                __field0: AudioBusBuffers__type0 {
-                    channelBuffers32: if ptrs.is_empty() { ptr::null_mut() } else { ptrs.as_mut_ptr() },
-                },
-            });
-        }
-
-        let mut ctx: ProcessContext = unsafe { std::mem::zeroed() };
-        ctx.state = (StatesAndFlags_::kPlaying
-            | StatesAndFlags_::kTempoValid
-            | StatesAndFlags_::kTimeSigValid
-            | StatesAndFlags_::kProjectTimeMusicValid
-            | StatesAndFlags_::kContTimeValid) as u32;
-        ctx.sampleRate = self.sample_rate;
-        ctx.projectTimeSamples = sample_time as i64;
-        ctx.continousTimeSamples = sample_time as i64;
-        ctx.tempo = 120.0;
-        ctx.timeSigNumerator = 4;
-        ctx.timeSigDenominator = 4;
-        ctx.projectTimeMusic = (sample_time as f64 / self.sample_rate) * (120.0 / 60.0);
-
-        let mut data = ProcessData {
-            processMode: self.process_mode(),
-            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
-            numSamples: frames as i32,
-            numInputs: 0,
-            numOutputs: output_buses.len() as i32,
-            inputs: ptr::null_mut(),
-            outputs: output_buses.as_mut_ptr(),
-            inputParameterChanges: self
-                .input_params
-                .as_com_ref::<IParameterChanges>()
-                .map_or(ptr::null_mut(), |r| r.as_ptr()),
-            outputParameterChanges: self
-                .output_params
-                .as_com_ref::<IParameterChanges>()
-                .map_or(ptr::null_mut(), |r| r.as_ptr()),
-            inputEvents: self
-                .input_events
-                .as_com_ref::<IEventList>()
-                .map_or(ptr::null_mut(), |r| r.as_ptr()),
-            outputEvents: self
-                .output_events
-                .as_com_ref::<IEventList>()
-                .map_or(ptr::null_mut(), |r| r.as_ptr()),
-            processContext: &mut ctx,
-        };
-
-        let st = unsafe { self.core_ref().processor.process(&mut data) };
-        self.input_events.clear();
-        self.output_events.clear();
-        self.input_params.clear();
-        self.output_params.clear();
-
-        if st != kResultOk {
-            return Err(vst_err("IAudioProcessor::process", st));
-        }
-        Ok(())
+        // Nobody plays an editor, and its song stands still as in its window.
+        self.blocks(self.listener.is_none()).run(left, right, sample_time)
     }
 }
 
@@ -1176,6 +1261,7 @@ impl Instrument for Vst3Instance {
                 };
                 editor::open_editor_window(self.instance_key, ctrl, &self.title)
                     .map_err(|e| Failure::new(status::INTERNAL, e))?;
+                self.sound_window();
                 let digest = self.current_state_digest();
                 let mut ui = self.ui.lock().unwrap();
                 ui.editor_open = true;
@@ -1250,7 +1336,8 @@ impl Instrument for Vst3Instance {
             ev.dirty = false;
             d
         };
-        if handler_dirty {
+        // The sound of the window brings them by itself.
+        if handler_dirty && !self.window_sound.as_ref().is_some_and(|s| s.plays()) {
             // Pump one silent sample so processor receives queued native GUI parameter edits before hashing state.
             let mut l = [0.0f32; 1];
             let mut r = [0.0f32; 1];
@@ -1441,6 +1528,7 @@ mod tests {
             sample_rate: 48000.0,
             editor: false,
             local: false,
+            window: None,
             home: std::env::temp_dir().join(format!("soraoto_vst3_test_{}", std::process::id())),
         };
         let params_by_id: HashMap<u32, ParamSpec> = details.params.iter().map(|p| (p.id, p.clone())).collect();
@@ -1485,6 +1573,25 @@ mod tests {
         }
         let sound = plugin_host_common::encode_sound(48000.0, &left, &right);
         assert!(matches!(sound.samples, Samples::S24(_) | Samples::F32(_)));
+
+        // The sound of a window comes from a thread of its own, while the state is read as by a screen.
+        let heard: Arc<Mutex<usize>> = Arc::default();
+        let blocks = SyncSend(inst.blocks(false));
+        blocks.0.input_events.clear();
+        inst.push_note_on(0, 60, 0.0, 0.9, 2, 0);
+        let own = heard.clone();
+        let window = window::WindowSound::start(window::Listener::new(1, move |m| *own.lock().unwrap() += m.body.len()), 48000.0, || true, move |l, r, at| {
+            let whole: &SyncSend<Blocks> = &blocks;
+            whole.0.run(l, r, at).expect("IAudioProcessor::process");
+            true
+        });
+        for _ in 0..10 {
+            assert!(inst.current_state_digest().is_some());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(window);
+        // A player of samples may have none here, so silence is no fault.
+        eprintln!("{}: {} bytes heard", info.name, heard.lock().unwrap());
         let _ = std::fs::remove_dir_all(&begin.home);
     }
 }

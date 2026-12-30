@@ -413,6 +413,10 @@ async fn a_device_pairs_sings_comes_again_and_goes() {
     let call = a.send(protocol::instance::CONTROL, ed, get_user).await;
     let user_state = Value::decode(&a.answer(call).await.unwrap()).unwrap();
     assert!(!user_state.get("state").get("local").bool());
+    // A window opens only for a site on the computer itself (spec §71.8).
+    let window = [&42i32.to_le_bytes()[..], &map! { "id" => "window", "arguments" => Vec::<Value>::new() }.encode()].concat();
+    let call = a.send(protocol::instance::CONTROL, ed, window).await;
+    assert_eq!(a.answer(call).await.unwrap_err().0, status::UNSUPPORTED);
     a.ask(DESTROY, map! { "instance" => ed }).await.unwrap();
 
     // On macOS, a remote WebRTC client can use AU custom GUI (audition/parameters) while `open_editor` is refused and idle polling stays off.

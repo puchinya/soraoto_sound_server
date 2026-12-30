@@ -374,6 +374,14 @@
    "parameters": [],
    "result": "none",
    "timeout_ms": 5000
+  },
+  {
+   "id": "window",
+   "name": "Open a window",
+   "description": "Makes the sound of a window that is not there: one second, and half a second after a pause of one second.",
+   "parameters": [],
+   "result": "none",
+   "timeout_ms": 1000
   }
  ],
  "canvases": [

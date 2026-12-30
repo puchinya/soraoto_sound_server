@@ -1,5 +1,5 @@
 //! Contents in parts: those of one instance never hold up the others (spec §71.3).
-use crate::{Kind, LAST, Message, PACKED, PART, WINDOW};
+use crate::{Kind, LAST, Message, PACKED, PART, WINDOW, event, window};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// What waits to go out.
@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub struct Outbox {
     /// Without a content, or with a short one that is a notice. They go first.
     small: VecDeque<Message>,
+    /// The sound of windows. It is worth nothing when it is late, so the oldest is left out.
+    sounds: VecDeque<Message>,
     /// The messages of each instance, how much of the first one has gone, and in whose turn they are.
     large: HashMap<u32, (VecDeque<Message>, usize)>,
     turns: VecDeque<u32>,
@@ -21,6 +23,16 @@ fn part_of(m: &Message) -> u16 {
 }
 impl Outbox {
     pub fn push(&mut self, m: Message) {
+        if m.kind == Kind::Event && m.function == event::SOUND {
+            let instance = m.instance;
+            self.sounds.push_back(m);
+            let waits = |s: &Message| if s.instance == instance { window::seconds(&s.body).unwrap_or(0.0) } else { 0.0 };
+            let mut all: f64 = self.sounds.iter().map(waits).sum();
+            while all > window::WAITS + 1e-6 && let Some(first) = self.sounds.iter().position(|s| s.instance == instance) {
+                all -= self.sounds.remove(first).as_ref().map_or(0.0, waits);
+            }
+            return;
+        }
         // Calls stay in their order, even those without a content.
         if !matches!(m.kind, Kind::Call | Kind::Return) || (m.kind == Kind::Return && m.body.is_empty()) {
             self.small.push_back(m);
@@ -37,6 +49,7 @@ impl Outbox {
     }
     /// The instance is gone, and nobody waits for its messages.
     pub fn forget(&mut self, instance: u32) {
+        self.sounds.retain(|m| m.instance != instance);
         self.large.remove(&instance);
         self.credit.remove(&instance);
         self.turns.retain(|i| *i != instance);
@@ -50,11 +63,11 @@ impl Outbox {
         !self.live.is_empty()
     }
     pub fn is_empty(&self) -> bool {
-        self.small.is_empty() && self.turns.is_empty()
+        self.small.is_empty() && self.sounds.is_empty() && self.turns.is_empty()
     }
     /// The next message, or none before there is more credit.
     pub fn pop(&mut self) -> Option<Message> {
-        if let Some(m) = self.small.pop_front() {
+        if let Some(m) = self.small.pop_front().or_else(|| self.sounds.pop_front()) {
             return Some(m);
         }
         let ready = |i: &u32| self.credit.get(i) != Some(&0);
@@ -169,6 +182,22 @@ mod tests {
         out.push(answer(3, 3, 10));
         assert!(!out.is_live() && !out.is_empty());
         assert_eq!(order(&mut out, 2), [1, 3]);
+    }
+    #[test]
+    fn sound_of_a_window_that_waits_too_long_is_left_out() {
+        let mut out = Outbox::default();
+        let block = |instance: u32, i: u64| window::message(instance, i * 480, 48000.0, &[&[0.5; 480]]).unwrap();
+        out.push(answer(1, 1, 100));
+        out.push(block(3, 0));
+        (0..80).for_each(|i| out.push(block(2, i)));
+        out.push(answer(1, 2, 0));
+        assert_eq!(out.pop().unwrap().kind, Kind::Return);
+        // That of another window stays.
+        assert_eq!(out.pop(), Some(block(3, 0)));
+        assert_eq!(out.pop(), Some(block(2, 30)));
+        out.forget(2);
+        assert_eq!(out.pop().map(|m| (m.kind, m.call)), Some((Kind::Return, 1)));
+        assert!(out.is_empty());
     }
     #[test]
     fn contents_come_back_whole_and_wait_for_credit() {

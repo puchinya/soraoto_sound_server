@@ -1,6 +1,7 @@
 //! The program of an instrument: it speaks the messages of the server over its standard input and output, and has one
 //! thread for each instance, so that a screen answers while another instance sings.
 pub mod block;
+pub mod window;
 pub use protocol::sound::{Samples, Sound};
 use protocol::{Failure, Kind, Message, Value, event, instance, map, pipe, status};
 use std::{
@@ -125,6 +126,8 @@ pub struct Begin<'a> {
     pub editor: bool,
     /// True when the client is connected directly over local WebSocket, false over remote WebRTC.
     pub local: bool,
+    /// Where the sound of a window goes that an editor opens. None where it cannot open one.
+    pub window: Option<window::Listener>,
     /// The folder with the places of the user, `<slot>/<name>`.
     pub home: PathBuf,
 }
@@ -330,11 +333,14 @@ impl Instance {
         match op {
             GET_DESCRIPTOR => return Ok(self.program.descriptor.to_vec()),
             CONFIGURE => {
+                let (editor, local) = (request.get("role").text() == Some("editor"), request.get("local") != &Value::Bool(false));
+                let out = call.out.clone();
                 let begin = Begin {
                     config: request,
                     sample_rate: request.get("sample_rate").number().ok_or_else(|| invalid("no sample rate"))?,
-                    editor: request.get("role").text() == Some("editor"),
-                    local: request.get("local") != &Value::Bool(false),
+                    editor,
+                    local,
+                    window: (editor && local).then(|| window::Listener { instance: call.instance, send: Arc::new(move |m| out.send(m)) }),
                     home: self.home.clone(),
                 };
                 self.editor = begin.editor;

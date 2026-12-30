@@ -526,6 +526,11 @@ impl Line {
 
     fn begin(self: &Arc<Self>, program: Arc<Program>, place: Place) {
         let (calls, mut next) = mpsc::unbounded_channel::<(Message, Arc<Job>)>();
+        // A window opens only for a site on this computer (spec §71.8).
+        if self.peer.phone.is_none() {
+            let out = self.out.clone();
+            program.window(place, move |m| out.send(m));
+        }
         self.instances.lock().unwrap().insert(place.instance, Instance { program: program.clone(), place, calls });
         let line = Arc::downgrade(self);
         tokio::spawn(async move {

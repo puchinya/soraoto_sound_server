@@ -3,7 +3,7 @@ use crate::{
     catalog::{self, PluginFormat},
     shelf::{Answer, Shelf, hex, invalid},
 };
-use protocol::{Failure, Kind, Message, Value, event, pipe, server, status};
+use protocol::{Failure, Kind, Message, Value, event, pipe, server, status, window};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -34,6 +34,7 @@ const MOST_ENDS: u32 = 2;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Progress = Box<dyn Fn(Value) + Send + Sync>;
+type Heard = Box<dyn Fn(Message) + Send + Sync>;
 type OnDetailed = Box<dyn Fn(&str, &[u8], &str) + Send + Sync>;
 
 struct Wait {
@@ -103,6 +104,8 @@ pub struct Program {
     meta: Mutex<Meta>,
     refresh_lock: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    /// Who hears the windows, by the instance.
+    windows: Mutex<HashMap<u32, Heard>>,
     /// Tells that the state or metadata is another one.
     told: Box<dyn Fn() + Send + Sync>,
     /// Called when lazy `--describe` resolves a detailed descriptor and archive hash.
@@ -146,6 +149,7 @@ impl Program {
             meta: Mutex::new(Meta { descriptor, descriptor_bytes, archive, archive_sha256, detailed: true, archive_loaded: true }),
             refresh_lock: tokio::sync::Mutex::new(()),
             state: Mutex::default(),
+            windows: Mutex::default(),
             told: Box::new(told),
             on_detailed: None,
         })
@@ -180,6 +184,7 @@ impl Program {
             }),
             refresh_lock: tokio::sync::Mutex::new(()),
             state: Mutex::default(),
+            windows: Mutex::default(),
             told: Box::new(told),
             on_detailed: Some(Box::new(on_detailed)),
         })
@@ -351,6 +356,13 @@ impl Program {
                         break;
                     }
                     let Some(m) = Message::decode(&bytes) else { break };
+                    if m.kind == Kind::Event && m.function == event::SOUND {
+                        // What has another form would break the line.
+                        if window::seconds(&m.body).is_some() && let Some(heard) = own.windows.lock().unwrap().get(&m.instance) {
+                            heard(m);
+                        }
+                        continue;
+                    }
                     let mut all = waiting.lock().unwrap();
                     let Some(all) = all.as_mut() else { break };
                     match m.kind {
@@ -436,7 +448,12 @@ impl Program {
     pub fn cancel(&self, place: Place, call: u32) {
         let _ = self.send(place, Message { kind: Kind::Cancel, ..Message::call(0, place.instance, call, Vec::new()) }, None);
     }
+    /// Hears the sound of the window of an instance, until it is destroyed.
+    pub fn window(&self, place: Place, heard: impl Fn(Message) + Send + Sync + 'static) {
+        self.windows.lock().unwrap().insert(place.instance, Box::new(heard));
+    }
     pub fn destroy(self: &Arc<Self>, place: Place) {
+        self.windows.lock().unwrap().remove(&place.instance);
         let _ = self.send(place, Message::call(server::DESTROY, place.instance, number(), Vec::new()), None);
         let mut s = self.state.lock().unwrap();
         if let Some(r) = s.running.as_mut().filter(|r| r.turn == place.turn) {

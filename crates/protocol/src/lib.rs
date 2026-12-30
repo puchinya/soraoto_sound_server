@@ -3,6 +3,7 @@ pub mod cbor;
 pub mod flow;
 pub mod pack;
 pub mod sound;
+pub mod window;
 pub use cbor::Value;
 
 /// The version of the messages.
@@ -79,6 +80,8 @@ pub mod event {
     pub const PLUGINS: u16 = 3;
     /// The user has to allow this site, with the number that they see.
     pub const WAITING: u16 = 4;
+    /// Sound of the window of an instance, whose content is not CBOR but that of `window`.
+    pub const SOUND: u16 = 5;
 }
 /// Status codes of spec §23.3.
 pub mod status {

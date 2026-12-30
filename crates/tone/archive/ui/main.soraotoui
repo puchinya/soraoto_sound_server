@@ -10,5 +10,6 @@ ui Tone {
     when not empty(voices) { button { label: "Choose"  run: choose(voices) } }
     button { label: "Slow"  run: slow() }
     progress slow
+    button { label: "Window"  run: window() }
   }
 }
