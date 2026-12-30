@@ -224,7 +224,37 @@
    "list": false,
    "function": null,
    "display_precision": null,
-   "description": "歌の音量。"
+   "description": "合成後の歌の出力音量。発声の強さや声のかすれを変えるには「声量」を使用する。"
+  },
+  {
+   "id": 5,
+   "path": "voice_volume",
+   "name": "声量",
+   "unit_id": 0,
+   "type": "float",
+   "unit": "db",
+   "default": 0.0,
+   "min": -20.0,
+   "max": 20.0,
+   "enum_values": null,
+   "scale": {
+    "kind": "linear"
+   },
+   "interpolation": "step",
+   "automation": "sample_accurate",
+   "modulation": {
+    "kind": "none"
+   },
+   "read_only": false,
+   "hidden": false,
+   "meter": false,
+   "bypass": false,
+   "program_selector": false,
+   "wrap_around": false,
+   "list": false,
+   "function": null,
+   "display_precision": null,
+   "description": "合成前の発声の強さ。声がかすれるときは5〜10程度に上げると発声が強くなる。出力の大きさだけを変える「音量」とは別。"
   }
  ],
  "controllers": [],
@@ -248,7 +278,8 @@
    1,
    2,
    3,
-   4
+   4,
+   5
   ],
   "control_hz": 50,
   "timeout_ms": 120000,
