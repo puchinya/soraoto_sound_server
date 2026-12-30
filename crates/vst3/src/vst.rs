@@ -14,14 +14,15 @@ use plugin_host_common::{
     audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
     presets::{
-        MAX_PRESET_FILE_BYTES, MIDI_UNIT_ID, MidiProgramParamIds, PresetSource,
-        append_midi_program_params, merge_presets, midi_bank_from_plain, midi_program_from_plain,
+        MAX_PRESET_FILE_BYTES, MIDI_UNIT_ID, MidiParamIds, PresetSource,
+        append_midi_params, merge_presets, midi_bank_from_plain, midi_program_from_plain,
         parse_vstpreset, scan_preset_files_in_dirs, vst3_preset_search_dirs,
         vstpreset_matches_class_id,
     },
+    notes::{NoteExpressions, NoteSetup, NoteSupport, PerNote},
     render_offline,
     state::state_hash,
-    timeline::MovedControllers,
+    timeline::{MovedControllers, send_setup},
     ui::StatusLine,
 };
 use protocol::{Failure, Value, map, status};
@@ -46,8 +47,10 @@ use vst3::{
             Event, Event_::EventTypes_, Event__type0, IAudioProcessor, IAudioProcessorTrait,
             IComponent, IComponentHandler, IComponentTrait, IConnectionPoint,
             IConnectionPointTrait, IEditController, IEditControllerTrait, IEventList,
-            IMidiMapping, IMidiMappingTrait, IParameterChanges, IUnitInfo, IUnitInfoTrait,
-            MediaTypes_, NoteOffEvent, NoteOnEvent, ParameterInfo, ParameterInfo_::ParameterFlags_,
+            IMidiMapping, IMidiMappingTrait, INoteExpressionController,
+            INoteExpressionControllerTrait, INoteExpressionPhysicalUIMapping,
+            INoteExpressionPhysicalUIMappingTrait, IParameterChanges, IUnitInfo, IUnitInfoTrait,
+            MediaTypes_, NoteExpressionTypeIDs_, NoteExpressionTypeInfo, NoteExpressionValueEvent, NoteOffEvent, NoteOnEvent, ParameterInfo, ParameterInfo_::ParameterFlags_, PhysicalUIMap, PhysicalUIMapList, PhysicalUITypeIDs_,
             ProcessContext, ProcessContext_::StatesAndFlags_, ProcessData, ProcessModes_,
             ProcessSetup, ProgramListInfo, RestartFlags_, SpeakerArr, SymbolicSampleSizes_,
             UnitInfo, kInfiniteTail, kNoProgramListId,
@@ -89,14 +92,14 @@ pub struct Vst3Details {
     pub presets: Vec<PresetSpec>,
     pub preset_sources: BTreeMap<i32, PresetSource>,
     pub program_change_param: Option<(u32, i32)>,
-    pub midi_params: MidiProgramParamIds,
+    pub midi_params: MidiParamIds,
 }
 
 impl Default for Vst3Details {
     fn default() -> Self {
         let mut units = Vec::new();
         let mut params = Vec::new();
-        let midi_params = append_midi_program_params(&mut units, &mut params);
+        let midi_params = append_midi_params(&mut units, &mut params, true);
         Self {
             units,
             params,
@@ -113,7 +116,7 @@ struct ActivePlugin {
     params_by_id: HashMap<u32, ParamSpec>,
     preset_sources: BTreeMap<i32, PresetSource>,
     program_change_param: Option<(u32, i32)>,
-    midi_params: MidiProgramParamIds,
+    midi_params: MidiParamIds,
 }
 
 static ACTIVE_PLUGIN: OnceLock<ActivePlugin> = OnceLock::new();
@@ -287,7 +290,7 @@ pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
     };
     core.shutdown();
 
-    let midi_params = append_midi_program_params(&mut units, &mut params);
+    let midi_params = append_midi_params(&mut units, &mut params, true);
     let expected_tuid = info.id.strip_prefix("vst.").unwrap_or("");
     let file_presets = scan_preset_files_in_dirs(&vst3_preset_search_dirs(&info.vendor, &info.name), "vstpreset")
         .into_iter()
@@ -316,6 +319,51 @@ fn controller_proxies(assigned: impl IntoIterator<Item = u32>) -> HashSet<u32> {
     }
     let once: HashSet<u32> = times.into_iter().filter(|&(_, n)| n == 1).map(|(id, _)| id).collect();
     if once.len() > CONTROLLERS_PER_CHANNEL { once } else { HashSet::new() }
+}
+
+/// The note expressions of a plugin that can do for one note what a song asks for.
+fn note_expressions(ctrl: &ComPtr<IEditController>) -> NoteExpressions {
+    let Some(of) = ctrl.cast::<INoteExpressionController>() else { return NoteExpressions::default() };
+    let count = unsafe { of.getNoteExpressionCount(0, 0) }.clamp(0, 256);
+    let known: Vec<u32> = (0..count)
+        .filter_map(|i| {
+            let mut info = MaybeUninit::<NoteExpressionTypeInfo>::zeroed();
+            (unsafe { of.getNoteExpressionInfo(0, 0, i, info.as_mut_ptr()) } == kResultOk).then(|| unsafe { info.assume_init() }.typeId)
+        })
+        .collect();
+    let has = |id: u32| known.contains(&id).then_some(id);
+
+    // VST3 has no number for the pressure. A plugin names its own for the ways a finger moves.
+    let invalid = NoteExpressionTypeIDs_::kInvalidTypeID as u32;
+    let mut moves = [PhysicalUITypeIDs_::kPUIPressure, PhysicalUITypeIDs_::kPUIYMovement]
+        .map(|ui| PhysicalUIMap { physicalUITypeID: ui as u32, noteExpressionTypeID: invalid });
+    if let Some(mapping) = ctrl.cast::<INoteExpressionPhysicalUIMapping>() {
+        let mut list = PhysicalUIMapList { count: moves.len() as u32, map: moves.as_mut_ptr() };
+        if unsafe { mapping.getPhysicalUIMapping(0, 0, &mut list) } != kResultOk {
+            moves.iter_mut().for_each(|m| m.noteExpressionTypeID = invalid);
+        }
+    }
+    let [pressure, timbre] = moves.map(|m| has(m.noteExpressionTypeID));
+    NoteExpressions {
+        tuning: has(NoteExpressionTypeIDs_::kTuningTypeID as u32),
+        pressure,
+        timbre: timbre.or(has(NoteExpressionTypeIDs_::kBrightnessTypeID as u32)),
+        expression: has(NoteExpressionTypeIDs_::kExpressionTypeID as u32),
+        pan: has(NoteExpressionTypeIDs_::kPanTypeID as u32),
+    }
+}
+
+fn note_expression_event(note_id: i32, kind: u32, value: f64, offset: i32) -> Event {
+    Event {
+        busIndex: 0,
+        sampleOffset: offset,
+        ppqPosition: 0.0,
+        flags: 0,
+        r#type: EventTypes_::kNoteExpressionValueEvent as u16,
+        __field0: Event__type0 {
+            noteExpressionValue: NoteExpressionValueEvent { typeId: kind, noteId: note_id, value: value.clamp(0.0, 1.0) },
+        },
+    }
 }
 
 fn assigned_controllers(ctrl: &ComPtr<IEditController>) -> Vec<u32> {
@@ -510,7 +558,7 @@ pub struct Vst3Instance {
     extra_output_channels: Vec<usize>,
     params_by_id: HashMap<u32, ParamSpec>,
     preset_sources: BTreeMap<i32, PresetSource>,
-    midi_params: MidiProgramParamIds,
+    midi_params: MidiParamIds,
     midi_program: Option<u8>,
     midi_bank_msb: u8,
     midi_bank_lsb: u8,
@@ -525,6 +573,9 @@ pub struct Vst3Instance {
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
     moved: MovedControllers,
+    support: NoteSupport,
+    /// How the plugin gets the notes now.
+    setup: NoteSetup,
     ui: Mutex<UiState>,
     /// Where the sound of the native window goes, and what makes it.
     listener: Option<window::Listener>,
@@ -579,7 +630,7 @@ impl Vst3Instance {
         params_by_id: HashMap<u32, ParamSpec>,
         preset_sources: BTreeMap<i32, PresetSource>,
         program_change_param: Option<(u32, i32)>,
-        midi_params: MidiProgramParamIds,
+        midi_params: MidiParamIds,
         begin: &Begin,
     ) -> Answer<Self> {
         let bundle_path = info.bundle_path.clone();
@@ -603,6 +654,11 @@ impl Vst3Instance {
             48000.0
         };
 
+        let core_addr = &core as *const LoadedCore as usize;
+        let expressions = editor::run_on_main(move || {
+            let core = unsafe { &*(core_addr as *const LoadedCore) };
+            core.controller.as_ref().map(note_expressions).unwrap_or_default()
+        });
         let mut inst = Self {
             instance_key: NEXT_INSTANCE_KEY.fetch_add(1, Ordering::Relaxed),
             plugin_tuid_hex: info.id.strip_prefix("vst.").unwrap_or("").to_ascii_lowercase(),
@@ -631,6 +687,8 @@ impl Vst3Instance {
             sample_cursor: 0,
             active_notes: HashMap::new(),
             moved: MovedControllers::default(),
+            support: NoteSupport { params: Some((midi_params.per_note, midi_params.bend_range)), mpe: false, expressions },
+            setup: NoteSetup::default(),
             ui: Mutex::new(UiState {
                 status: StatusLine::new(begin.local),
                 last_synced_hash: None,
@@ -941,8 +999,8 @@ impl Vst3Instance {
         self.input_events.push(ev);
     }
 
-    fn is_midi_program_param(&self, id: u32) -> bool {
-        id == self.midi_params.program || id == self.midi_params.bank_msb || id == self.midi_params.bank_lsb
+    fn is_host_param(&self, id: u32) -> bool {
+        id == self.midi_params.program || id == self.midi_params.bank_msb || id == self.midi_params.bank_lsb || self.support.owns(id)
     }
 
     fn send_midi_program(&mut self, offset: i32) {
@@ -1007,7 +1065,7 @@ impl Vst3Instance {
     }
 
     fn apply_normalized_parameter(&mut self, id: u32, normalized: f64, offset: i32) {
-        if self.is_midi_program_param(id) {
+        if self.is_host_param(id) {
             let plain = self
                 .params_by_id
                 .get(&id)
@@ -1023,7 +1081,7 @@ impl Vst3Instance {
     }
 
     fn apply_plain_parameter(&mut self, id: u32, plain: f64, offset: i32) {
-        if !plain.is_finite() {
+        if !plain.is_finite() || self.support.owns(id) {
             return;
         }
         if id == self.midi_params.program {
@@ -1072,6 +1130,15 @@ impl Vst3Instance {
         // The resets themselves moved nothing.
         self.moved = MovedControllers::default();
         self.send_midi_program(0);
+    }
+
+    fn begin_phrase(&mut self, setup: NoteSetup) -> Answer<()> {
+        self.reset_voices();
+        let before = std::mem::replace(&mut self.setup, setup);
+        let sent = send_setup(self, &before, &setup);
+        // The setup is no expression that returns to neutral.
+        self.moved = MovedControllers::default();
+        sent
     }
 
     fn open_native_editor(&mut self) -> Answer {
@@ -1359,7 +1426,8 @@ impl OfflineHost for Vst3Instance {
         let offset = frame_offset as i32;
         match *event {
             TimelineEvent::NoteOn { note_id, channel, key, pitch, velocity, .. } => {
-                let bends = self.lookup_midi_cc_param(channel as i16, ControllerNumbers_::kPitchBend as i16).is_some();
+                // One of them alone, as both would tune a note twice.
+                let bends = self.setup.per_note == PerNote::NoteExpression || self.lookup_midi_cc_param(channel as i16, ControllerNumbers_::kPitchBend as i16).is_some();
                 let cents = note_tuning(pitch, key, bends);
                 self.push_note_on(channel as i16, key as i16, cents, velocity as f32, note_id as i32, offset);
             }
@@ -1368,7 +1436,7 @@ impl OfflineHost for Vst3Instance {
             }
             TimelineEvent::PitchBend { channel, semitones, .. } => {
                 if let Some(pid) = self.lookup_midi_cc_param(channel as i16, ControllerNumbers_::kPitchBend as i16) {
-                    let norm = (0.5 + semitones / 4.0).clamp(0.0, 1.0);
+                    let norm = (0.5 + semitones / (2.0 * self.setup.bend_range)).clamp(0.0, 1.0);
                     self.input_params.add_point(pid, offset, norm);
                 }
             }
@@ -1384,6 +1452,9 @@ impl OfflineHost for Vst3Instance {
             }
             TimelineEvent::Parameter { id, value, .. } => {
                 self.apply_plain_parameter(id, value, offset);
+            }
+            TimelineEvent::NoteExpression { note_id, kind, value, .. } => {
+                self.input_events.push(note_expression_event(note_id as i32, kind, value, offset));
             }
         }
     }
@@ -1569,7 +1640,7 @@ impl Instrument for Vst3Instance {
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
         self.sync_handler_restart();
-        let mut plan = RenderPlan::parse(request)?;
+        let mut plan = RenderPlan::parse(request, &self.support)?;
         if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
             self.configure_audio(plan.sample_rate)?;
         }
@@ -1581,7 +1652,7 @@ impl Instrument for Vst3Instance {
         }
         plan.prune_default_lanes(&self.params_by_id, &mut self.overridden_params);
 
-        self.reset_voices();
+        self.begin_phrase(plan.setup)?;
         let mut sound = render_offline(self, &plan, call)?;
 
         // Sample-based instruments (e.g. Spitfire LABS, Kontakt) may still be loading audio samples
@@ -1591,7 +1662,7 @@ impl Instrument for Vst3Instance {
                 call.wanted()?;
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 call.wanted()?;
-                self.reset_voices();
+                self.begin_phrase(plan.setup)?;
                 sound = render_offline(self, &plan, call)?;
                 if !sound_is_silent(&sound) {
                     break;

@@ -6,13 +6,14 @@ use plugin_host_common::{
     audio::sound_is_silent,
     descriptor::{ParamSpec, ParamType, PluginMeta, PresetSpec, UnitSpec, sanitize_param_path},
     presets::{
-        MAX_PRESET_FILE_BYTES, MidiProgramParamIds, PresetSource, append_midi_program_params,
+        MAX_PRESET_FILE_BYTES, MidiParamIds, PresetSource, append_midi_params,
         au_preset_search_dirs, merge_presets, midi_bank_from_plain, midi_program_from_plain,
         scan_preset_files_in_dirs,
     },
+    notes::{NoteSetup, NoteSupport},
     render_offline,
     state::state_hash,
-    timeline::{MovedControllers, semitones_to_midi_pitch_bend},
+    timeline::{MovedControllers, semitones_to_midi_pitch_bend, send_setup},
     ui::StatusLine,
 };
 use protocol::{Failure, Value, map, status};
@@ -61,14 +62,14 @@ pub struct AuDetails {
     pub params: Vec<ParamSpec>,
     pub presets: Vec<PresetSpec>,
     pub preset_sources: BTreeMap<i32, PresetSource>,
-    pub midi_params: MidiProgramParamIds,
+    pub midi_params: MidiParamIds,
 }
 
 impl Default for AuDetails {
     fn default() -> Self {
         let mut units = Vec::new();
         let mut params = Vec::new();
-        let midi_params = append_midi_program_params(&mut units, &mut params);
+        let midi_params = append_midi_params(&mut units, &mut params, false);
         Self {
             units,
             params,
@@ -83,7 +84,7 @@ struct ActivePlugin {
     info: AuInfo,
     params_by_id: HashMap<u32, ParamSpec>,
     preset_sources: BTreeMap<i32, PresetSource>,
-    midi_params: MidiProgramParamIds,
+    midi_params: MidiParamIds,
 }
 
 static ACTIVE_PLUGIN: OnceLock<ActivePlugin> = OnceLock::new();
@@ -513,7 +514,7 @@ pub fn inspect_details(info: &AuInfo) -> AuDetails {
         .into_iter()
         .map(|(id, name)| UnitSpec { id, parent_id: Some(0), name })
         .collect();
-    let midi_params = append_midi_program_params(&mut units, &mut params);
+    let midi_params = append_midi_params(&mut units, &mut params, false);
     let factory_presets = query_factory_presets(unit);
     let file_presets = scan_preset_files_in_dirs(&au_preset_search_dirs(&info.vendor, &info.name), "aupreset");
     let (presets, preset_sources) = merge_presets(factory_presets, file_presets);
@@ -525,6 +526,15 @@ pub fn inspect_details(info: &AuInfo) -> AuDetails {
         preset_sources,
         midi_params,
     }
+}
+
+/// Whether a unit says that it takes a channel for each note.
+fn supports_mpe(unit: AudioUnit) -> bool {
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    let st = unsafe {
+        AudioUnitGetProperty(unit, kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Global, 0, &mut value as *mut u32 as *mut c_void, &mut size)
+    };
+    st == 0 && value != 0
 }
 
 fn os_err(what: &str, code: OSStatus) -> Failure {
@@ -551,7 +561,7 @@ pub struct AuInstance {
     realtime: bool,
     params_by_id: HashMap<u32, ParamSpec>,
     preset_sources: BTreeMap<i32, PresetSource>,
-    midi_params: MidiProgramParamIds,
+    midi_params: MidiParamIds,
     midi_program: Option<u8>,
     midi_bank_msb: u8,
     midi_bank_lsb: u8,
@@ -562,6 +572,9 @@ pub struct AuInstance {
     sample_cursor: u64,
     active_notes: HashMap<u64, u8>,
     moved: MovedControllers,
+    support: NoteSupport,
+    /// How the plugin gets the notes now.
+    setup: NoteSetup,
     ui: Mutex<UiState>,
     /// Where the sound of the native window goes, and what makes it.
     listener: Option<window::Listener>,
@@ -597,7 +610,7 @@ impl AuInstance {
         info: &AuInfo,
         params_by_id: HashMap<u32, ParamSpec>,
         preset_sources: BTreeMap<i32, PresetSource>,
-        midi_params: MidiProgramParamIds,
+        midi_params: MidiParamIds,
         begin: &Begin,
     ) -> Answer<Self> {
         let desc = info.desc;
@@ -643,6 +656,12 @@ impl AuInstance {
             sample_cursor: 0,
             active_notes: HashMap::new(),
             moved: MovedControllers::default(),
+            support: NoteSupport {
+                params: Some((midi_params.per_note, midi_params.bend_range)),
+                mpe: supports_mpe(unit),
+                ..Default::default()
+            },
+            setup: NoteSetup::default(),
             ui: Mutex::new(UiState {
                 status: StatusLine::new(begin.local),
                 last_synced_hash: None,
@@ -862,16 +881,21 @@ impl AuInstance {
 
     fn send_midi_program(&self, offset: u32) {
         if let Some(program) = self.midi_program {
-            self.midi(0xB0, 0, self.midi_bank_msb as u32, offset);
-            self.midi(0xB0, 32, self.midi_bank_lsb as u32, offset);
-            self.midi(0xC0, program as u32, 0, offset);
+            // MPE hears only the first one. A plugin with a sound for each channel needs them all.
+            for channel in self.setup.channels().map(u32::from) {
+                self.midi(0xB0 | channel, 0, self.midi_bank_msb as u32, offset);
+                self.midi(0xB0 | channel, 32, self.midi_bank_lsb as u32, offset);
+                self.midi(0xC0 | channel, program as u32, 0, offset);
+            }
         }
     }
 
     fn reset_voices(&mut self) {
-        self.midi(0xB0, 120, 0, 0);
-        self.midi(0xB0, 123, 0, 0);
-        self.midi(0xE0, 0, 64, 0);
+        for channel in self.setup.channels().map(u32::from) {
+            self.midi(0xB0 | channel, 120, 0, 0);
+            self.midi(0xB0 | channel, 123, 0, 0);
+            self.midi(0xE0 | channel, 0, 64, 0);
+        }
         unsafe {
             let _ = AudioUnitReset(self.unit, kAudioUnitScope_Global, 0);
         }
@@ -884,12 +908,24 @@ impl AuInstance {
         self.send_midi_program(0);
     }
 
+    fn begin_phrase(&mut self, setup: NoteSetup) -> Answer<()> {
+        self.reset_voices();
+        let before = std::mem::replace(&mut self.setup, setup);
+        if setup.per_note != before.per_note {
+            self.send_midi_program(0);
+        }
+        let sent = send_setup(self, &before, &setup);
+        // The setup is no expression that returns to neutral.
+        self.moved = MovedControllers::default();
+        sent
+    }
+
     fn apply_plain_parameter(&mut self, id: u32, plain: f64) {
         self.apply_plain_parameter_at(id, plain, 0);
     }
 
     fn apply_plain_parameter_at(&mut self, id: u32, plain: f64, offset: u32) {
-        if !plain.is_finite() {
+        if !plain.is_finite() || self.support.owns(id) {
             return;
         }
         if id == self.midi_params.program {
@@ -999,7 +1035,7 @@ impl OfflineHost for AuInstance {
                 self.midi(0x80 | (channel as u32 & 0x0F), key as u32 & 0x7F, 0, frame_offset);
             }
             TimelineEvent::PitchBend { channel, semitones, .. } => {
-                let val = semitones_to_midi_pitch_bend(semitones, 2.0) as u32;
+                let val = semitones_to_midi_pitch_bend(semitones, self.setup.bend_range) as u32;
                 self.midi(0xE0 | (channel as u32 & 0x0F), val & 0x7F, (val >> 7) & 0x7F, frame_offset);
             }
             TimelineEvent::ControlChange { channel, cc, value, .. } => {
@@ -1011,6 +1047,8 @@ impl OfflineHost for AuInstance {
             TimelineEvent::Parameter { id, value, .. } => {
                 self.apply_plain_parameter_at(id, value, frame_offset);
             }
+            // Only VST3 has it.
+            TimelineEvent::NoteExpression { .. } => {}
         }
     }
 
@@ -1177,7 +1215,7 @@ impl Instrument for AuInstance {
     }
 
     fn render(&mut self, request: &Value, call: &Call) -> Answer<Sound> {
-        let mut plan = RenderPlan::parse(request)?;
+        let mut plan = RenderPlan::parse(request, &self.support)?;
         if (plan.sample_rate - self.sample_rate).abs() > 1e-3 {
             self.configure_audio(plan.sample_rate)?;
         }
@@ -1189,7 +1227,7 @@ impl Instrument for AuInstance {
         }
         plan.prune_default_lanes(&self.params_by_id, &mut self.overridden_params);
 
-        self.reset_voices();
+        self.begin_phrase(plan.setup)?;
         let mut sound = render_offline(self, &plan, call)?;
 
         // Sample-based instruments (e.g. Spitfire LABS, Kontakt) may still be loading audio samples
@@ -1199,7 +1237,7 @@ impl Instrument for AuInstance {
                 call.wanted()?;
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 call.wanted()?;
-                self.reset_voices();
+                self.begin_phrase(plan.setup)?;
                 sound = render_offline(self, &plan, call)?;
                 if !sound_is_silent(&sound) {
                     break;
@@ -1448,7 +1486,7 @@ mod tests {
                 "sample_rate" => 48000.0,
                 "length" => 48128u32,
                 "notes" => vec![note(0, 12000, first), note(24000, 48000, 64.0)],
-            })
+            }, &NoteSupport::default())
             .unwrap();
             inst.reset_voices();
             let (mut left, mut right) = (vec![0.0f32; 48128], vec![0.0f32; 48128]);
@@ -1462,6 +1500,57 @@ mod tests {
         };
         let (plain, after_bend) = (cents_from(&second(60.0), 329.63), cents_from(&second(60.4), 329.63));
         assert!((plain - after_bend).abs() < 5.0, "{plain} and {after_bend} cents");
+        let _ = std::fs::remove_dir_all(&begin.home);
+    }
+
+    #[test]
+    fn dls_music_device_bends_as_far_as_the_range_says_and_one_note_alone() {
+        let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        let cfg = map! { "sample_rate" => 48000.0, "role" => "processor" };
+        let begin = Begin {
+            config: &cfg,
+            sample_rate: 48000.0,
+            editor: false,
+            local: true,
+            window: None,
+            home: std::env::temp_dir().join(format!("soraoto_au_range_test_{}", std::process::id())),
+        };
+        let ids = details.midi_params;
+        let mut inst = AuInstance::new(&info, HashMap::new(), BTreeMap::new(), ids, &begin).expect("instantiate DLSMusicDevice");
+        assert!(!inst.support.mpe);
+        // A note that is bent from 60 to 64, with the soft one that sounds beside it.
+        let mut play = |way: f64, range: f64, bent: f64| -> Vec<f32> {
+            let lane = |id: u32, value: f64| map! { "id" => id, "control_hz" => 50.0, "values" => vec![Value::from(value)] };
+            let curve = map! { "expression" => 1u32, "points" => vec![Value::List(vec![0u32.into(), bent.into()])] };
+            let notes = vec![
+                map! { "start" => 0u32, "end" => 48000u32, "pitch" => 60.0, "velocity" => 0.8, "curves" => vec![curve] },
+                map! { "start" => 0u32, "end" => 48000u32, "pitch" => 72.0, "velocity" => 0.01 },
+            ];
+            let request = map! {
+                "sample_rate" => 48000.0,
+                "length" => 48128u32,
+                "notes" => notes,
+                "parameters" => vec![lane(ids.per_note, way), lane(ids.bend_range, range), lane(ids.program, 80.0)],
+            };
+            let plan = RenderPlan::parse(&request, &inst.support).unwrap();
+            inst.begin_phrase(plan.setup).unwrap();
+            let (mut left, mut right) = (vec![0.0f32; 48128], vec![0.0f32; 48128]);
+            for start in (0..48128).step_by(512) {
+                for ev in plan.events.iter().filter(|e| (start..start + 512).contains(&e.sample())) {
+                    inst.handle_event(ev, (ev.sample() - start) as u32);
+                }
+                inst.render_block(&mut left[start..start + 512], &mut right[start..start + 512], start as u64).expect("AudioUnitRender");
+            }
+            left[24000..40000].to_vec()
+        };
+        for (way, range) in [(1.0, 12.0), (2.0, 24.0), (2.0, 0.0)] {
+            let cents = cents_from(&play(way, range, 4.0), 329.63);
+            assert!(cents.abs() < 12.0, "{cents} cents in way {way} with range {range}");
+        }
+        // The usual range is back.
+        let cents = cents_from(&play(1.0, 0.0, 2.0), 293.66);
+        assert!(cents.abs() < 12.0, "{cents} cents");
         let _ = std::fs::remove_dir_all(&begin.home);
     }
 

@@ -1,5 +1,6 @@
 //! OS-standard preset discovery (`.aupreset` / `.vstpreset`), Steinberg `.vstpreset` binary parsing,
 //! and General MIDI (GM) Program Change / Bank Select parameter helpers shared by AU and VST3 hosts.
+use crate::notes::{MOST_BEND, PER_NOTE_VALUES};
 use crate::descriptor::{ParamSpec, ParamType, PresetSpec, UnitSpec, sanitize_param_path};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -155,20 +156,23 @@ pub const GM_PROGRAM_IDENTIFIERS: [&str; 128] = [
     "p128_gunshot",
 ];
 
-/// Parameter IDs allocated for host-managed MIDI Program Change & Bank Select.
+/// Parameter IDs allocated for what the host does with MIDI: Program Change, Bank Select, and the way of the notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MidiProgramParamIds {
+pub struct MidiParamIds {
     pub program: u32,
     pub bank_msb: u32,
     pub bank_lsb: u32,
+    pub per_note: u32,
+    pub bend_range: u32,
 }
 
-/// Allocates collision-free `midi_program`, `midi_bank_msb`, and `midi_bank_lsb` parameters
-/// under a dedicated `"MIDI Program"` unit and appends them to `units` / `params`.
-pub fn append_midi_program_params(
+/// Allocates collision-free `midi_program`, `midi_bank_msb`, `midi_bank_lsb`, `midi_per_note`, and `midi_bend_range`
+/// parameters under a dedicated `"MIDI"` unit and appends them to `units` / `params`.
+pub fn append_midi_params(
     units: &mut Vec<UnitSpec>,
     params: &mut Vec<ParamSpec>,
-) -> MidiProgramParamIds {
+    note_expression: bool,
+) -> MidiParamIds {
     let mut used_ids: HashSet<u32> = params.iter().map(|p| p.id).collect();
     let mut used_paths: HashSet<String> = params.iter().map(|p| p.path.clone()).collect();
     let mut alloc_id = |mut candidate: u32| -> u32 {
@@ -191,12 +195,14 @@ pub fn append_midi_program_params(
     units.push(UnitSpec {
         id: unit_id,
         parent_id: Some(0),
-        name: "MIDI Program".into(),
+        name: "MIDI".into(),
     });
 
     let prog_id = alloc_id(MIDI_PARAM_ID_BASE);
     let bank_msb_id = alloc_id(MIDI_PARAM_ID_BASE + 1);
     let bank_lsb_id = alloc_id(MIDI_PARAM_ID_BASE + 2);
+    let per_note_id = alloc_id(MIDI_PARAM_ID_BASE + 3);
+    let bend_range_id = alloc_id(MIDI_PARAM_ID_BASE + 4);
 
     let mut values = Vec::with_capacity(129);
     values.push("plugin_default".to_string());
@@ -205,6 +211,8 @@ pub fn append_midi_program_params(
     let prog_path = sanitize_param_path("midi_program", prog_id, &mut used_paths);
     let msb_path = sanitize_param_path("midi_bank_msb", bank_msb_id, &mut used_paths);
     let lsb_path = sanitize_param_path("midi_bank_lsb", bank_lsb_id, &mut used_paths);
+    let per_note_path = sanitize_param_path("midi_per_note", per_note_id, &mut used_paths);
+    let bend_range_path = sanitize_param_path("midi_bend_range", bend_range_id, &mut used_paths);
 
     params.push(ParamSpec {
         id: prog_id,
@@ -241,10 +249,34 @@ pub fn append_midi_program_params(
         hidden: false,
     });
 
-    MidiProgramParamIds {
+    let ways = &PER_NOTE_VALUES[..PER_NOTE_VALUES.len() - !note_expression as usize];
+    params.push(ParamSpec {
+        id: per_note_id,
+        path: per_note_path,
+        name: "Per-Note Expression".into(),
+        unit_id,
+        kind: ParamType::Enum { values: ways.iter().map(|s| (*s).to_string()).collect(), default: ways[0].into(), first: 0 },
+        unit: "norm".into(),
+        read_only: false,
+        hidden: false,
+    });
+    params.push(ParamSpec {
+        id: bend_range_id,
+        path: bend_range_path,
+        name: "Pitch Bend Range (0 = Auto)".into(),
+        unit_id,
+        kind: ParamType::Int { min: 0, max: MOST_BEND, default: 0 },
+        unit: "norm".into(),
+        read_only: false,
+        hidden: false,
+    });
+
+    MidiParamIds {
         program: prog_id,
         bank_msb: bank_msb_id,
         bank_lsb: bank_lsb_id,
+        per_note: per_note_id,
+        bend_range: bend_range_id,
     }
 }
 
@@ -662,10 +694,12 @@ mod tests {
 
         let mut units = Vec::new();
         let mut params = Vec::new();
-        let ids = append_midi_program_params(&mut units, &mut params);
+        let ids = append_midi_params(&mut units, &mut params, false);
         assert_eq!(units.len(), 1);
-        assert_eq!(units[0].name, "MIDI Program");
-        assert_eq!(params.len(), 3);
+        assert_eq!(units[0].name, "MIDI");
+        assert_eq!(params.len(), 5);
+        assert_eq!((params[3].id, params[4].id), (ids.per_note, ids.bend_range));
+        assert_eq!((params[3].default_plain(), params[3].denormalize(1.0), params[4].default_plain()), (0.0, 2.0, 0.0));
         assert_eq!(params[0].id, ids.program);
         assert_eq!(params[0].path, "midi_program");
         assert_eq!(params[0].default_plain(), 0.0);
