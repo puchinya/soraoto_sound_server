@@ -286,7 +286,7 @@ impl Instrument for Voicevox {
         }
         let (gain_hz, gain) = phrase.volume(VOLUME, lead / phrase.rate, audio.len() as f64 / made.rate);
         call.progress(1.0, "")?;
-        Ok(Sound { lead: lead as u32, rate: made.rate, samples: Samples::S16(vec![audio]), gain_hz, gain })
+        Ok(Sound { lead: lead as u32, rate: made.rate, samples: Samples::S16(vec![audio]), gain_hz, gain, phonemes: Some(made.phonemes) })
     }
 }
 

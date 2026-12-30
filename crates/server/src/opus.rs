@@ -201,7 +201,7 @@ pub mod tests {
         let length = 30_011;
         let own: Vec<i16> = wave(24000.0, 300.0, length).iter().map(|x| (x * 32768.0) as i16).collect();
         let other: Vec<i16> = own.iter().map(|x| x / 2).collect();
-        let sound = Sound { lead: 7, rate: 24000.0, samples: Samples::S16(vec![Arc::new(own), Arc::new(other)]), gain_hz: 10.0, gain: vec![-3.0, 1.0] };
+        let sound = Sound { lead: 7, rate: 24000.0, samples: Samples::S16(vec![Arc::new(own), Arc::new(other)]), gain_hz: 10.0, gain: vec![-3.0, 1.0], phonemes: None };
         let whole = sound.encode();
         let made = small(&whole, 96_000).unwrap();
         let word = |at: usize| u32::from_le_bytes(made[at..at + 4].try_into().unwrap()) as usize;
@@ -241,5 +241,21 @@ pub mod tests {
         let packets: Vec<Vec<u8>> = own.chunks(PACKET).map(|p| encoder.packet(&p.iter().map(|x| *x as f32).collect::<Vec<_>>()).unwrap()).collect();
         let back: Vec<f64> = decode(packets.iter().map(Vec::as_slice), 1).into_iter().map(f64::from).collect();
         assert!(far(&back[120..], &own[..own.len() - 120]) < 0.05);
+    }
+    #[test]
+    fn small_sound_preserves_phonemes_header() {
+        let length = 4800;
+        let own: Vec<i16> = wave(24000.0, 300.0, length).iter().map(|x| (x * 32768.0) as i16).collect();
+        let ph = vec![protocol::map! { "note" => 0u32, "index" => 0u32, "phoneme" => "k", "start" => -120i32, "end" => 40i32, "base_start" => -100i32, "base_end" => 40i32 }];
+        let whole = Sound { lead: 240, rate: 24000.0, samples: Samples::S16(vec![Arc::new(own)]), gain_hz: 10.0, gain: vec![-2.0], phonemes: Some(ph.clone()) }.encode();
+        let made = small(&whole, 96_000).unwrap();
+        let at = protocol::sound::samples_offset(&made).unwrap();
+        assert_eq!(u16::from_le_bytes([made[14], made[15]]), 1);
+        assert_eq!(made[12], FORM);
+        assert_eq!(made[16..24], 48000f64.to_le_bytes());
+        assert_eq!(&made[32..at], &whole[32..at]);
+        assert_eq!(&made[at..at + 5], b"OggS\0");
+        let ph_bytes = protocol::Value::List(ph).encode();
+        assert_eq!(&made[40..at], ph_bytes.as_slice());
     }
 }

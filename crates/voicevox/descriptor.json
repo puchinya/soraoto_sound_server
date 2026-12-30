@@ -283,7 +283,8 @@
   ],
   "control_hz": 50,
   "timeout_ms": 120000,
-  "repeatable": false
+  "repeatable": false,
+  "phonemes": true
  },
  "state_targets": [
   "song"

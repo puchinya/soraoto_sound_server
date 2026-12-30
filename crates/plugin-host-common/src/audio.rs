@@ -66,7 +66,7 @@ pub fn encode_sound(rate: f64, left: &[f32], right: &[f32]) -> Sound {
         }
     };
 
-    Sound { lead: 0, rate, samples, gain_hz: 0.0, gain: Vec::new() }
+    Sound { lead: 0, rate, samples, gain_hz: 0.0, gain: Vec::new(), phonemes: None }
 }
 
 #[cfg(test)]

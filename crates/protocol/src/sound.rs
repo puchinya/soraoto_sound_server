@@ -1,12 +1,16 @@
 //! Sound as the instrument made it (spec §71.5). The Host brings it to the rate and the volume of the song.
+use crate::Value;
 use std::sync::Arc;
 
 /// Bytes before the volume and the samples.
 const HEAD: usize = 32;
-/// Where the head says how the samples are, how they are arranged, and how many values the volume has.
+/// Where the head says how the samples are, how they are arranged, its flags, and how many values the volume has.
 const FORM: usize = 12;
 const FILTER: usize = 13;
+const FLAGS: usize = 14;
 const GAINS: usize = 28;
+/// Bit 0 of `flags`: CBOR phoneme timings follow `gain[]` (spec §71.5).
+const FLAG_PHONEMES: u16 = 1;
 
 /// The samples of each channel, as their source has them.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +31,8 @@ pub struct Sound {
     /// The volume in dB, with `gain_hz` values in a second from the first sample on. Without any, the sound stays as it is.
     pub gain_hz: f32,
     pub gain: Vec<f32>,
+    /// Optional phoneme timing list (spec §31.16 / §71.5). Present only when `renderer.phonemes` is true.
+    pub phonemes: Option<Vec<Value>>,
 }
 fn size<T>(channels: &[Arc<Vec<T>>]) -> (usize, usize) {
     (channels.len(), channels.first().map_or(0, |c| c.len()))
@@ -41,19 +47,44 @@ impl Sound {
             Samples::S24(c) => (size(c), 2, 3),
             Samples::F32(c) => (size(c), 3, 4),
         };
-        let mut out = Vec::with_capacity(HEAD + self.gain.len() * 4 + channels * length * width);
+        let phonemes = self.phonemes.as_ref().map(|p| Value::List(p.clone()).encode());
+        let flags: u16 = if phonemes.is_some() { FLAG_PHONEMES } else { 0 };
+        let extra = phonemes.as_ref().map_or(0, |b| 4 + b.len());
+        let mut out = Vec::with_capacity(HEAD + self.gain.len() * 4 + extra + channels * length * width);
         [self.lead, channels as u32, length as u32].iter().for_each(|n| out.extend(n.to_le_bytes()));
-        out.extend([form, 0, 0, 0]);
+        out.extend([form, 0]);
+        out.extend(flags.to_le_bytes());
         out.extend(self.rate.to_le_bytes());
         out.extend(if self.gain.is_empty() { 0.0 } else { self.gain_hz }.to_le_bytes());
         out.extend((self.gain.len() as u32).to_le_bytes());
         out.extend(self.gain.iter().flat_map(|g| g.to_le_bytes()));
+        if let Some(p) = phonemes {
+            out.extend((p.len() as u32).to_le_bytes());
+            out.extend(p);
+        }
         match &self.samples {
             Samples::S16(c) => put(&mut out, c, i16::to_le_bytes),
             Samples::S24(c) => put(&mut out, c, |s| [s as u8, (s >> 8) as u8, (s >> 16) as u8]),
             Samples::F32(c) => put(&mut out, c, f32::to_le_bytes),
         }
         out
+    }
+}
+
+/// Byte offset where the sample payload starts in an encoded `Sound` (skipping `gain[]` and optional `phonemes`).
+pub fn samples_offset(sound: &[u8]) -> Option<usize> {
+    if sound.len() < HEAD {
+        return None;
+    }
+    let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let after = HEAD.checked_add(word(GAINS)?.checked_mul(4)?)?;
+    let flags = u16::from_le_bytes([sound[FLAGS], sound[FLAGS + 1]]);
+    if flags & FLAG_PHONEMES != 0 {
+        let size = word(after)?;
+        let at = after.checked_add(4)?.checked_add(size)?;
+        (at <= sound.len()).then_some(at)
+    } else {
+        (after <= sound.len()).then_some(after)
     }
 }
 
@@ -70,7 +101,7 @@ pub struct View<'a> {
 impl<'a> View<'a> {
     pub fn new(sound: &'a [u8]) -> Option<Self> {
         let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
-        let (channels, length, from) = (word(4)?, word(8)?, HEAD.checked_add(word(GAINS)?.checked_mul(4)?)?);
+        let (channels, length, from) = (word(4)?, word(8)?, samples_offset(sound)?);
         let width = match (sound[FORM], sound[FILTER]) {
             (form @ 1..=3, 0) => form as usize + 1,
             _ => return None,
@@ -104,7 +135,7 @@ pub fn with(head: &[u8], length: usize, form: u8, bytes: &[u8]) -> Vec<u8> {
 /// What `filter` was given.
 pub fn unfilter(sound: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
-    let (length, from) = (word(8)?, HEAD.checked_add(word(GAINS)?.checked_mul(4)?)?);
+    let (length, from) = (word(8)?, samples_offset(sound)?);
     let width = match (sound[FORM], sound[FILTER]) {
         (form @ 1..=3, 1) => form as usize + 1,
         _ => return None,
@@ -134,12 +165,11 @@ pub fn unfilter(sound: &[u8]) -> Option<Vec<u8>> {
 /// Arranges the samples of an encoded sound so that they become smaller when they are packed. None when it is no such sound.
 pub fn filter(sound: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
-    let (length, gains) = (word(8)?, word(GAINS)?);
+    let (length, from) = (word(8)?, samples_offset(sound)?);
     let width = match (sound[FORM], sound[FILTER]) {
         (form @ 1..=3, 0) => form as usize + 1,
         _ => return None,
     };
-    let from = HEAD.checked_add(gains.checked_mul(4)?)?;
     let samples = sound.get(from..)?;
     if length == 0 || samples.len() != word(4)?.checked_mul(length)?.checked_mul(width)? {
         return None;
@@ -183,7 +213,24 @@ mod tests {
         out
     }
     fn sound(samples: Samples, gain: Vec<f32>) -> Vec<u8> {
-        Sound { lead: 9, rate: 24000.0, samples, gain_hz: 50.0, gain }.encode()
+        Sound { lead: 9, rate: 24000.0, samples, gain_hz: 50.0, gain, phonemes: None }.encode()
+    }
+    #[test]
+    fn phonemes_header_survives_filter_and_view() {
+        let ph = vec![crate::map! { "note" => 0u32, "index" => 0u32, "phoneme" => "a", "start" => 0i32, "end" => 100i32, "base_start" => 0i32, "base_end" => 100i32 }];
+        let plain = Sound { lead: 12, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![10, 20, -30, 40])]), gain_hz: 50.0, gain: vec![-3.0], phonemes: Some(ph.clone()) }.encode();
+        assert_eq!(u16::from_le_bytes([plain[FLAGS], plain[FLAGS + 1]]), FLAG_PHONEMES);
+        let view = View::new(&plain).unwrap();
+        assert_eq!(view.length, 4);
+        let ph_bytes = Value::List(ph).encode();
+        let after = HEAD + 4;
+        assert_eq!(u32::from_le_bytes(view.head[after..after + 4].try_into().unwrap()) as usize, ph_bytes.len());
+        assert_eq!(&view.head[after + 4..], ph_bytes.as_slice());
+        let arranged = filter(&plain).unwrap();
+        assert_eq!(arranged[FILTER], 1);
+        assert_eq!(&arranged[..FILTER], &plain[..FILTER]);
+        assert_eq!(&arranged[FLAGS..view.head.len()], &plain[FLAGS..view.head.len()]);
+        assert_eq!(unfilter(&arranged).unwrap(), plain);
     }
     #[test]
     fn the_head_says_what_follows() {

@@ -1,6 +1,6 @@
 //! From the notes and words of a phrase to the score of VOICEVOX, and the changes of its query. All times are frames.
 use plugin::{Answer, invalid};
-use protocol::Value;
+use protocol::{Value, map};
 use serde_json::{Value as Json, json};
 
 pub const FRAMES: f64 = 93.75;
@@ -35,6 +35,8 @@ pub struct Note {
     velocity: f64,
     /// Semitones by frame, from the start of the phrase.
     bends: Vec<(usize, f64)>,
+    /// Requested phoneme timing offsets (index in note, offset in request sample_rate samples).
+    phonemes: Vec<(u32, i32)>,
 }
 pub struct Phrase {
     pub rate: f64,
@@ -129,7 +131,17 @@ impl Phrase {
             }
             let bends = n.get("curves").list().iter().filter(|c| c.get("expression").int() == Some(PITCH)).flat_map(|c| c.get("points").list());
             let bends = bends.map(|p| Ok((frame(p.list().first().ok_or_else(wrong)?)?, p.list().get(1).and_then(Value::number).ok_or_else(wrong)?))).collect::<Answer<Vec<_>>>()?;
-            phrase.notes.push(Note { from, to: to.max(from + 1), pitch: n.get("pitch").number().ok_or_else(wrong)?, velocity: n.get("velocity").number().unwrap_or(0.8), bends });
+            let phonemes = n
+                .get("phonemes")
+                .list()
+                .iter()
+                .filter_map(|p| {
+                    let index = u32::try_from(p.get("index").int()?).ok()?;
+                    let offset = i32::try_from(p.get("offset").int()?).ok()?;
+                    Some((index, offset))
+                })
+                .collect();
+            phrase.notes.push(Note { from, to: to.max(from + 1), pitch: n.get("pitch").number().ok_or_else(wrong)?, velocity: n.get("velocity").number().unwrap_or(0.8), bends, phonemes });
             phrase.sounds.push(own);
         }
         if phrase.notes.is_empty() {
@@ -166,20 +178,112 @@ impl Phrase {
     pub fn score(&self, shift: f64) -> Json {
         let rest = |n: usize| json!({ "key": null, "frame_length": n, "lyric": "" });
         let (mut out, mut at) = (vec![rest(BEFORE)], 0);
-        for (n, sounds) in self.notes.iter().zip(&self.sounds) {
+        for (note_idx, (n, sounds)) in self.notes.iter().zip(&self.sounds).enumerate() {
             if n.from > at {
                 out.push(rest(n.from - at));
             }
-            let (key, long) = (self.key(n, shift), n.to - n.from);
+            let (key, long, id) = (self.key(n, shift), n.to - n.from, note_idx.to_string());
             // More sounds than frames cannot be told apart.
             let count = sounds.len().min(long);
             for (i, s) in sounds.iter().take(count).enumerate() {
-                out.push(json!({ "key": key, "frame_length": long * (i + 1) / count - long * i / count, "lyric": s }));
+                out.push(json!({ "id": id, "key": key, "frame_length": long * (i + 1) / count - long * i / count, "lyric": s }));
             }
             at = n.to;
         }
         out.push(rest(AFTER));
         json!({ "notes": out })
+    }
+    fn sample_of(&self, frame: usize) -> i32 {
+        ((frame as f64 - BEFORE as f64) / FRAMES * self.rate).round() as i32
+    }
+    fn offset_frames(&self, note: usize, index: u32) -> i64 {
+        self.notes[note]
+            .phonemes
+            .iter()
+            .rev()
+            .find(|(i, _)| *i == index)
+            .map_or(0, |(_, off)| (*off as f64 / self.rate * FRAMES).round() as i64)
+    }
+    /// Applies requested phoneme offsets (spec §31.16) to VOICEVOX `query.phonemes` while preserving total frames
+    /// and ordering, returning whether any frame length changed and the CBOR phoneme positions in request samples.
+    pub fn place_phonemes(&self, query_phonemes: &mut [Json]) -> (bool, Vec<Value>) {
+        let m = query_phonemes.len();
+        if m == 0 {
+            return (false, Vec::new());
+        }
+        let mut len = Vec::with_capacity(m);
+        let mut note_of = Vec::with_capacity(m);
+        let mut counts = vec![0usize; self.notes.len()];
+        let mut idx_in_note = vec![0usize; m];
+        for (k, p) in query_phonemes.iter().enumerate() {
+            len.push(p["frame_length"].as_u64().unwrap_or(0) as usize);
+            let note = p["note_id"].as_str().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n < self.notes.len());
+            if let Some(n) = note {
+                idx_in_note[k] = counts[n];
+                counts[n] += 1;
+            }
+            note_of.push(note);
+        }
+
+        let mut base_b = Vec::with_capacity(m + 1);
+        base_b.push(0usize);
+        for &l in &len {
+            base_b.push(base_b.last().unwrap() + l);
+        }
+        let min_len: Vec<usize> = len.iter().map(|&l| l.min(1)).collect();
+
+        // Spec §31.16: boundary between adjacent phonemes moves with the following phoneme's start;
+        // an offset at `index == count` moves the end of the note's last phoneme when a rest follows.
+        let mut delta = vec![0i64; m + 1];
+        for j in 1..m {
+            delta[j] = match (note_of[j - 1], note_of[j]) {
+                (_, Some(n)) => self.offset_frames(n, idx_in_note[j] as u32),
+                (Some(n), None) => self.offset_frames(n, counts[n] as u32),
+                (None, None) => 0,
+            };
+        }
+
+        // Apply rightward shifts right-to-left and leftward shifts left-to-right so each moved boundary
+        // uses available room without crossing untouched neighbors or breaking phoneme ordering.
+        let mut b = base_b.clone();
+        for j in (1..m).rev() {
+            if delta[j] > 0 {
+                let hi = (b[j + 1] - min_len[j]) as i64;
+                b[j] = (base_b[j] as i64 + delta[j]).min(hi).max(base_b[j] as i64) as usize;
+            }
+        }
+        for j in 1..m {
+            if delta[j] < 0 {
+                let lo = (b[j - 1] + min_len[j - 1]) as i64;
+                b[j] = (base_b[j] as i64 + delta[j]).max(lo).min(base_b[j] as i64) as usize;
+            }
+        }
+
+        let changed = b != base_b;
+        if changed {
+            for k in 0..m {
+                query_phonemes[k]["frame_length"] = json!(b[k + 1] - b[k]);
+            }
+        }
+
+        let mut out = Vec::new();
+        for k in 0..m {
+            let Some(n) = note_of[k] else { continue };
+            let name = query_phonemes[k]["phoneme"].as_str().unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            out.push(map! {
+                "note" => n as u32,
+                "index" => idx_in_note[k] as u32,
+                "phoneme" => name,
+                "start" => self.sample_of(b[k]),
+                "end" => self.sample_of(b[k + 1]),
+                "base_start" => self.sample_of(base_b[k]),
+                "base_end" => self.sample_of(base_b[k + 1]),
+            });
+        }
+        (changed, out)
     }
     /// The note of a frame. A consonant and the end belong to the note beside them.
     fn note(&self, frame: usize) -> &Note {
@@ -295,5 +399,57 @@ mod tests {
         assert!((vol[BEFORE + 94] - at_1s).abs() < 0.01, "{} vs {at_1s}", vol[BEFORE + 94]);
         let at_2s = 0.5 * 10f64.powf(-6.0 / 20.0);
         assert!((vol[BEFORE + 188] - at_2s).abs() < 0.01, "{} vs {at_2s}", vol[BEFORE + 188]);
+    }
+    #[test]
+    fn phoneme_offsets_move_boundaries_and_preserve_order() {
+        // Two notes separated by a rest: note 0 has [k, o], note 1 has [a].
+        let mut n0 = note(0.0, 0.5, 60.0, Some(("コ", 0, 1)));
+        let Value::Map(m0) = &mut n0 else { unreachable!() };
+        // Move k earlier by 5 frames (~2560 samples @ 48kHz), move end of o later by 3 frames (~1536 samples),
+        // and ignore out-of-range index 9.
+        let five = (5.0 / FRAMES * 48000.0).round() as i32;
+        let three = (3.0 / FRAMES * 48000.0).round() as i32;
+        m0.push(("phonemes".into(), Value::List(vec![
+            map! { "index" => 0u32, "offset" => -five },
+            map! { "index" => 2u32, "offset" => three },
+            map! { "index" => 9u32, "offset" => five },
+        ])));
+        let mut n1 = note(0.7, 1.2, 62.0, Some(("ア", 0, 1)));
+        let Value::Map(m1) = &mut n1 else { unreachable!() };
+        // Extreme negative offset on note 1 start must clamp without colliding with note 0.
+        m1.push(("phonemes".into(), Value::List(vec![map! { "index" => 0u32, "offset" => -480000i32 }])));
+        let p = phrase(vec![n0, n1]).unwrap();
+        let mut q = vec![
+            json!({ "phoneme": "pau", "frame_length": 45, "note_id": null }),
+            json!({ "phoneme": "k", "frame_length": 4, "note_id": "0" }),
+            json!({ "phoneme": "o", "frame_length": 45, "note_id": "0" }),
+            json!({ "phoneme": "pau", "frame_length": 19, "note_id": null }),
+            json!({ "phoneme": "a", "frame_length": 47, "note_id": "1" }),
+            json!({ "phoneme": "pau", "frame_length": 24, "note_id": null }),
+        ];
+        let total_before: u64 = q.iter().map(|x| x["frame_length"].as_u64().unwrap()).sum();
+        let (changed, placed) = p.place_phonemes(&mut q);
+        assert!(changed);
+        let total_after: u64 = q.iter().map(|x| x["frame_length"].as_u64().unwrap()).sum();
+        assert_eq!(total_before, total_after);
+        assert!(q.iter().all(|x| x["frame_length"].as_u64().unwrap() >= 1));
+        // pau(0) shrank by 5 -> 40, k grew by 5 -> 9, o grew by 3 -> 48, mid pau clamped to 1, a absorbed remaining 15 -> 62.
+        assert_eq!(q[0]["frame_length"].as_u64(), Some(40));
+        assert_eq!(q[1]["frame_length"].as_u64(), Some(9));
+        assert_eq!(q[2]["frame_length"].as_u64(), Some(48));
+        assert_eq!(q[3]["frame_length"].as_u64(), Some(1));
+        assert_eq!(q[4]["frame_length"].as_u64(), Some(62));
+        assert_eq!(q[5]["frame_length"].as_u64(), Some(24));
+        assert_eq!(placed.len(), 3);
+        assert_eq!(placed[0].get("phoneme").text(), Some("k"));
+        assert_eq!(placed[0].get("note").int(), Some(0));
+        assert_eq!(placed[0].get("index").int(), Some(0));
+        assert!(placed[0].get("start").int().unwrap() < placed[0].get("base_start").int().unwrap());
+        assert_eq!(placed[1].get("phoneme").text(), Some("o"));
+        assert_eq!(placed[1].get("index").int(), Some(1));
+        assert!(placed[1].get("end").int().unwrap() > placed[1].get("base_end").int().unwrap());
+        assert_eq!(placed[2].get("note").int(), Some(1));
+        assert_eq!(placed[2].get("index").int(), Some(0));
+        assert!(placed[2].get("start").int().unwrap() >= placed[1].get("end").int().unwrap());
     }
 }
