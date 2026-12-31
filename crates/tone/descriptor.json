@@ -81,6 +81,45 @@
      ]
     }
    ]
+  },
+  {
+   "id": 5,
+   "name": "High Out",
+   "unit_id": 0,
+   "direction": "output",
+   "role": "aux",
+   "path": "high",
+   "sample_semantics": "audio",
+   "default_active": false,
+   "required": false,
+   "supported_layouts": [
+    {
+     "kind": "speakers",
+     "channels": [
+      "L",
+      "R"
+     ]
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "name": "High Voice",
+   "unit_id": 0,
+   "direction": "input",
+   "role": "rendered",
+   "sample_semantics": "audio",
+   "default_active": false,
+   "required": false,
+   "supported_layouts": [
+    {
+     "kind": "speakers",
+     "channels": [
+      "L",
+      "R"
+     ]
+    }
+   ]
   }
  ],
  "event_buses": [
@@ -235,6 +274,12 @@
  "max_data_exchange_packets_per_block": 0,
  "renderer": {
   "bus_id": 3,
+  "outputs": [
+   {
+    "bus_id": 5,
+    "rendered_id": 6
+   }
+  ],
   "parameters": [
    4
   ],

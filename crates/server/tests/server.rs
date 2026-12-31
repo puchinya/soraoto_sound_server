@@ -328,6 +328,26 @@ async fn contents_are_packed_where_the_site_wants_it() {
         pack::unpack(&mut m, 1 << 24).unwrap();
         assert!(m.body == sound::filter(&plain).unwrap());
     }
+    // Every output of an instrument is small on its own, and the high note is not in the main one.
+    let note = |pitch: f64| map! { "start" => 0u32, "end" => 48000u32, "pitch" => pitch, "velocity" => 1.0, "lyric" => map! { "reading" => "la" } };
+    let phrase = |outputs: Vec<Value>, notes: Vec<Value>| map! { "sample_rate" => 48000.0, "length" => 48000u32, "outputs" => outputs, "notes" => notes }.encode();
+    let call = a.send(RENDER, x, phrase(vec![5u32.into()], vec![note(60.0), note(72.0)])).await;
+    let plain = a.answer(call).await.unwrap();
+    let (main, others) = sound::split(&plain).unwrap();
+    assert_eq!(others.iter().map(|(bus, _)| *bus).collect::<Vec<_>>(), [5]);
+    let call = a.send(RENDER, x, phrase(Vec::new(), vec![note(60.0)])).await;
+    assert!(a.answer(call).await.unwrap() == *main);
+    let call = a.send(RENDER, x, phrase(Vec::new(), vec![note(60.0), note(72.0)])).await;
+    let together = a.answer(call).await.unwrap();
+    let samples = |s: &[u8]| sound::View::new(s).unwrap().channel(0);
+    assert!(samples(&together).iter().zip(samples(&main).iter().zip(samples(others[0].1))).all(|(all, (low, high))| (all - low - high).abs() < 1e-6));
+    let call = b.send(RENDER, y, phrase(vec![5u32.into()], vec![note(60.0), note(72.0)])).await;
+    while !b.answers.iter().any(|m| m.call == call) {
+        assert!(b.step().await);
+    }
+    let mut m = b.answers.pop().unwrap();
+    pack::unpack(&mut m, 1 << 24).unwrap();
+    assert!(m.body == sound::filter(&plain).unwrap());
     // A packed call works too, a broken one harms no other, and a line without packing takes none.
     let words = "a word that comes again and again ".repeat(99);
     let body = map! { "plugin" => "tone", "more" => words }.encode();

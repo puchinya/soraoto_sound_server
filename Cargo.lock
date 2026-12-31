@@ -3410,7 +3410,7 @@ source = "git+https://github.com/puchinya/soraoto_dsl.git?rev=81b13d5#81b13d5156
 [[package]]
 name = "soraoto-plugin-build"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/soraoto_dsl.git?rev=fc5a49c#fc5a49cc26e762f30672d7691205d74d2eac6066"
+source = "git+https://github.com/puchinya/soraoto_dsl.git?rev=55cf4a1#55cf4a1babe9abe9d1231cc462c3693d795e1664"
 dependencies = [
  "serde_json",
 ]

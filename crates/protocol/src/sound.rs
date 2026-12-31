@@ -1,6 +1,6 @@
 //! Sound as the instrument made it (spec §71.5). The Host brings it to the rate and the volume of the song.
 use crate::Value;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// Bytes before the volume and the samples.
 const HEAD: usize = 32;
@@ -11,6 +11,8 @@ const FLAGS: usize = 14;
 const GAINS: usize = 28;
 /// Bit 0 of `flags`: CBOR phoneme timings follow `gain[]` (spec §71.5).
 const FLAG_PHONEMES: u16 = 1;
+/// Bit 1 of `flags`: the sounds of other outputs follow, right before the samples.
+const FLAG_OUTPUTS: u16 = 2;
 
 /// The samples of each channel, as their source has them.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +35,8 @@ pub struct Sound {
     pub gain: Vec<f32>,
     /// Optional phoneme timing list (spec §31.16 / §71.5). Present only when `renderer.phonemes` is true.
     pub phonemes: Option<Vec<Value>>,
+    /// The sound of the outputs beside the main one, by their buses (spec §31.16). They have the same lead, and nothing beside them.
+    pub outputs: Vec<(u32, Sound)>,
 }
 fn size<T>(channels: &[Arc<Vec<T>>]) -> (usize, usize) {
     (channels.len(), channels.first().map_or(0, |c| c.len()))
@@ -42,6 +46,9 @@ fn put<T: Copy, const N: usize>(out: &mut Vec<u8>, channels: &[Arc<Vec<T>>], byt
 }
 impl Sound {
     pub fn encode(&self) -> Vec<u8> {
+        join(self.encode_main(), &self.outputs.iter().map(|(bus, s)| (*bus, s.encode_main())).collect::<Vec<_>>())
+    }
+    fn encode_main(&self) -> Vec<u8> {
         let ((channels, length), form, width) = match &self.samples {
             Samples::S16(c) => (size(c), 1, 2),
             Samples::S24(c) => (size(c), 2, 3),
@@ -71,7 +78,50 @@ impl Sound {
     }
 }
 
-/// Byte offset where the sample payload starts in an encoded `Sound` (skipping `gain[]` and optional `phonemes`).
+/// Puts the sounds of other outputs into the main one.
+fn join(main: Vec<u8>, others: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let Some(at) = samples_offset(&main).filter(|_| !others.is_empty()) else { return main };
+    let bytes: usize = others.iter().map(|(_, s)| 8 + s.len()).sum();
+    let mut out = Vec::with_capacity(main.len() + 4 + bytes);
+    out.extend(&main[..at]);
+    out[FLAGS] |= FLAG_OUTPUTS as u8;
+    out.extend((bytes as u32).to_le_bytes());
+    for (bus, sound) in others {
+        out.extend(bus.to_le_bytes());
+        out.extend((sound.len() as u32).to_le_bytes());
+        out.extend(sound);
+    }
+    out.extend(&main[at..]);
+    out
+}
+
+/// The main sound without the others, and these with their buses. None when it is no such sound.
+pub fn split(sound: &[u8]) -> Option<(Cow<'_, [u8]>, Vec<(u32, &[u8])>)> {
+    let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let at = samples_offset(sound)?;
+    if sound[FLAGS] & FLAG_OUTPUTS as u8 == 0 {
+        return Some((Cow::Borrowed(sound), Vec::new()));
+    }
+    let (end, mut others) = (at.checked_add(4)?.checked_add(word(at)? as usize)?, Vec::new());
+    let (mut from, samples) = (at + 4, sound.get(end..)?);
+    while from < end {
+        let next = from.checked_add(8)?.checked_add(word(from + 4)? as usize).filter(|n| *n <= end)?;
+        others.push((word(from)?, &sound[from + 8..next]));
+        from = next;
+    }
+    let mut main = [&sound[..at], samples].concat();
+    main[FLAGS] &= !(FLAG_OUTPUTS as u8);
+    Some((Cow::Owned(main), others))
+}
+
+/// Changes the main sound and those of the other outputs, each alone. None when one of them cannot change.
+pub fn each(sound: &[u8], change: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let (main, others) = split(sound)?;
+    let others = others.into_iter().map(|(bus, s)| Some((bus, change(s)?))).collect::<Option<Vec<_>>>()?;
+    Some(join(change(&main)?, &others))
+}
+
+/// Byte offset where the sample payload starts in an encoded `Sound` (skipping `gain[]` and optional `phonemes`), or where other outputs come first.
 pub fn samples_offset(sound: &[u8]) -> Option<usize> {
     if sound.len() < HEAD {
         return None;
@@ -88,7 +138,7 @@ pub fn samples_offset(sound: &[u8]) -> Option<usize> {
     }
 }
 
-/// An encoded sound, which is not arranged.
+/// An encoded sound, which is not arranged and has no other outputs.
 pub struct View<'a> {
     pub channels: usize,
     pub length: usize,
@@ -109,18 +159,25 @@ impl<'a> View<'a> {
         let samples = sound.get(from..)?;
         (samples.len() == channels.checked_mul(length)?.checked_mul(width)?).then(|| Self { channels, length, rate: f64::from_le_bytes(sound[16..24].try_into().unwrap()), head: &sound[..from], width, samples })
     }
+    /// Whether nothing of it can be heard, below -96 dBFS.
+    pub fn is_silent(&self) -> bool {
+        (0..self.channels).all(|c| self.each_sample(c).all(|s| !s.is_finite() || s.abs() < 1.5848932e-5))
+    }
     /// The samples of a channel, from -1 to 1.
     pub fn channel(&self, c: usize) -> Vec<f64> {
+        self.each_sample(c).collect()
+    }
+    fn each_sample(&self, c: usize) -> impl Iterator<Item = f64> {
         let size = self.length * self.width;
         let whole = |b: &[u8]| b.iter().rev().fold(0u32, |n, b| n << 8 | *b as u32);
+        let width = self.width;
         self.samples[c * size..(c + 1) * size]
-            .chunks_exact(self.width)
-            .map(|b| match self.width {
+            .chunks_exact(width)
+            .map(move |b| match width {
                 2 => whole(b) as u16 as i16 as f64 / 32768.0,
                 3 => ((whole(b) << 8) as i32 >> 8) as f64 / 8388608.0,
                 _ => f32::from_bits(whole(b)) as f64,
             })
-            .collect()
     }
 }
 /// A head for the same sound with `bytes` of another form, whose samples are at 48 kHz.
@@ -134,6 +191,9 @@ pub fn with(head: &[u8], length: usize, form: u8, bytes: &[u8]) -> Vec<u8> {
 
 /// What `filter` was given.
 pub fn unfilter(sound: &[u8]) -> Option<Vec<u8>> {
+    each(sound, unfilter_one)
+}
+fn unfilter_one(sound: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
     let (length, from) = (word(8)?, samples_offset(sound)?);
     let width = match (sound[FORM], sound[FILTER]) {
@@ -164,6 +224,9 @@ pub fn unfilter(sound: &[u8]) -> Option<Vec<u8>> {
 
 /// Arranges the samples of an encoded sound so that they become smaller when they are packed. None when it is no such sound.
 pub fn filter(sound: &[u8]) -> Option<Vec<u8>> {
+    each(sound, filter_one)
+}
+fn filter_one(sound: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| sound.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
     let (length, from) = (word(8)?, samples_offset(sound)?);
     let width = match (sound[FORM], sound[FILTER]) {
@@ -213,12 +276,12 @@ mod tests {
         out
     }
     fn sound(samples: Samples, gain: Vec<f32>) -> Vec<u8> {
-        Sound { lead: 9, rate: 24000.0, samples, gain_hz: 50.0, gain, phonemes: None }.encode()
+        Sound { lead: 9, rate: 24000.0, samples, gain_hz: 50.0, gain, phonemes: None, outputs: Vec::new() }.encode()
     }
     #[test]
     fn phonemes_header_survives_filter_and_view() {
         let ph = vec![crate::map! { "note" => 0u32, "index" => 0u32, "phoneme" => "a", "start" => 0i32, "end" => 100i32, "base_start" => 0i32, "base_end" => 100i32 }];
-        let plain = Sound { lead: 12, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![10, 20, -30, 40])]), gain_hz: 50.0, gain: vec![-3.0], phonemes: Some(ph.clone()) }.encode();
+        let plain = Sound { lead: 12, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![10, 20, -30, 40])]), gain_hz: 50.0, gain: vec![-3.0], phonemes: Some(ph.clone()), outputs: Vec::new() }.encode();
         assert_eq!(u16::from_le_bytes([plain[FLAGS], plain[FLAGS + 1]]), FLAG_PHONEMES);
         let view = View::new(&plain).unwrap();
         assert_eq!(view.length, 4);
@@ -231,6 +294,27 @@ mod tests {
         assert_eq!(&arranged[..FILTER], &plain[..FILTER]);
         assert_eq!(&arranged[FLAGS..view.head.len()], &plain[FLAGS..view.head.len()]);
         assert_eq!(unfilter(&arranged).unwrap(), plain);
+    }
+    #[test]
+    fn other_outputs_lie_before_the_samples() {
+        let one = |v: i16| Sound { lead: 9, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![v; 40])]), gain_hz: 0.0, gain: Vec::new(), phonemes: None, outputs: Vec::new() };
+        let ph = vec![crate::map! { "phoneme" => "a" }];
+        let main = Sound { gain_hz: 50.0, gain: vec![-3.0], phonemes: Some(ph), ..one(1) };
+        let whole = Sound { outputs: vec![(5, one(2)), (7, one(3))], ..main.clone() }.encode();
+        assert_eq!(whole[FLAGS], 3);
+        let (first, others) = split(&whole).unwrap();
+        assert_eq!(&*first, main.encode());
+        assert_eq!(others, [(5, &one(2).encode()[..]), (7, &one(3).encode()[..])]);
+        // The list comes right before the samples of the main sound, after its size in bytes.
+        let (samples, bytes) = (80, 2 * (8 + HEAD + 80));
+        assert_eq!(whole[whole.len() - samples - bytes - 4..][..8], [&(bytes as u32).to_le_bytes()[..], &5u32.to_le_bytes()].concat());
+        // Each is arranged on its own, and comes back.
+        let arranged = filter(&whole).unwrap();
+        assert!(split(&arranged).unwrap().1.iter().all(|(_, s)| s[FILTER] == 1) && arranged[FILTER] == 1);
+        assert_eq!(unfilter(&arranged).unwrap(), whole);
+        // What is cut off is no such sound.
+        assert!((HEAD..whole.len() - samples).all(|n| split(&whole[..n]).is_none_or(|(_, o)| o.is_empty())));
+        assert!(View::new(&first).is_some_and(|v| !v.is_silent()) && View::new(&one(0).encode()).unwrap().is_silent());
     }
     #[test]
     fn the_head_says_what_follows() {

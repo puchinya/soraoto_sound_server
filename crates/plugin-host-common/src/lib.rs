@@ -2,6 +2,7 @@
 pub mod audio;
 pub mod descriptor;
 pub mod notes;
+pub mod outputs;
 pub mod presets;
 pub mod state;
 pub mod tempo;
