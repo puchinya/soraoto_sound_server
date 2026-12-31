@@ -1,8 +1,9 @@
 //! Offline rendering timeline and block driver shared by AU and VST3 hosts.
 use crate::{
-    audio::{encode_sound, sanitize},
+    audio::{encode_sound, sanitize, sound_is_silent},
     descriptor::ParamSpec,
     notes::{NoteExpressions, NoteSetup, NoteSupport, PerNote, mpe_channels},
+    outputs::{OutputBlock, OutputSpec, wanted_outputs},
     tempo::SongClock,
 };
 use plugin::{Answer, Call, Sound, invalid};
@@ -81,6 +82,8 @@ pub struct RenderPlan {
     pub state: Option<Value>,
     pub setup: NoteSetup,
     pub clock: SongClock,
+    /// The places of the outputs that the phrase wants apart. The others sound in the main one.
+    pub outputs: Vec<usize>,
 }
 
 impl RenderPlan {
@@ -201,7 +204,7 @@ impl RenderPlan {
             other => Some(other.clone()),
         };
 
-        Ok(Self { sample_rate: rate, length: length_raw, events, state, setup, clock: SongClock::parse(request, rate) })
+        Ok(Self { sample_rate: rate, length: length_raw, events, state, setup, clock: SongClock::parse(request, rate), outputs: wanted_outputs(request) })
     }
 
     /// Returns whether this render plan contains at least one note-on event.
@@ -500,7 +503,12 @@ pub trait OfflineHost {
     }
     fn set_parameter(&mut self, id: u32, value: f64);
     fn handle_event(&mut self, event: &TimelineEvent, frame_offset: u32);
-    fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()>;
+    /// Makes the next samples. The sound of every output that is not among `apart` goes to the main one.
+    fn render_outputs(&mut self, left: &mut [f32], right: &mut [f32], apart: &mut [OutputBlock], sample_time: u64) -> Answer<()>;
+    /// Makes the next samples with all outputs together.
+    fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+        self.render_outputs(left, right, &mut [], sample_time)
+    }
 }
 
 /// Tells the plugin how the next notes come, in a block of its own before the phrase, as some plugins take only one value
@@ -555,6 +563,11 @@ impl Tail {
 /// Runs block-by-block offline rendering with latency compensation, tail silence trimming,
 /// cancellation checks, progress reporting, and WebRTC-optimized `Sound` encoding.
 pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Call) -> Answer<Sound> {
+    render(host, plan, |share| share.map_or_else(|| call.wanted(), |share| call.progress(share, "")))
+}
+
+/// `goes_on` hears before each block, sometimes with the share that is done. Its error ends the work.
+fn render<H: OfflineHost>(host: &mut H, plan: &RenderPlan, goes_on: impl Fn(Option<f64>) -> Answer<()>) -> Answer<Sound> {
     let rate = host.sample_rate();
     let latency = host.latency_samples().min((MAX_LATENCY_SECONDS * rate).round() as usize);
     let max_tail = longest_tail(host.tail_samples(), rate);
@@ -566,6 +579,7 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
     let mut right_all = Vec::with_capacity(phrase_end.min(rate as usize * 60));
     let mut left_block = vec![0.0f32; BLOCK_SIZE];
     let mut right_block = vec![0.0f32; BLOCK_SIZE];
+    let mut others: Vec<OutputBlock> = plan.outputs.iter().map(|&place| OutputBlock::new(place, 0)).collect();
 
     let mut event_idx = 0usize;
     let mut cursor = 0usize;
@@ -573,7 +587,7 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
     let mut blocks_done = 0usize;
 
     while cursor < total_limit {
-        call.wanted()?;
+        goes_on(None)?;
 
         let frames = (total_limit - cursor).min(BLOCK_SIZE);
         let block_end = cursor + frames;
@@ -590,7 +604,13 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
 
         left_block[..frames].fill(0.0);
         right_block[..frames].fill(0.0);
-        host.render_block(&mut left_block[..frames], &mut right_block[..frames], cursor as u64)?;
+        let mut apart: Vec<OutputBlock> = plan.outputs.iter().map(|&place| OutputBlock::new(place, frames)).collect();
+        host.render_outputs(&mut left_block[..frames], &mut right_block[..frames], &mut apart, cursor as u64)?;
+        for (all, block) in others.iter_mut().zip(&mut apart) {
+            block.left.iter_mut().chain(&mut block.right).for_each(|s| *s = sanitize(*s));
+            all.left.extend(&block.left);
+            all.right.extend(&block.right);
+        }
 
         for i in 0..frames {
             let l = sanitize(left_block[i]);
@@ -598,7 +618,8 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
             left_all.push(l);
             right_all.push(r);
 
-            tail.follow(cursor + i, l.abs().max(r.abs()));
+            let peak = apart.iter().fold(l.abs().max(r.abs()), |p, o| p.max(o.left[i].abs()).max(o.right[i].abs()));
+            tail.follow(cursor + i, peak);
         }
 
         cursor = block_end;
@@ -610,18 +631,19 @@ pub fn render_offline<H: OfflineHost>(host: &mut H, plan: &RenderPlan, call: &Ca
 
         if blocks_done.is_multiple_of(16) && phrase_end > 0 {
             let share = (cursor as f64 / phrase_end as f64).min(0.99);
-            call.progress(share, "")?;
+            goes_on(Some(share))?;
         }
     }
 
     // Trim leading latency and trailing silence past `plan.length`.
     let start = latency.min(left_all.len());
     let end = tail.end.min(left_all.len());
-    let out_left = &left_all[start..end];
-    let out_right = &right_all[start..end];
-
-    call.progress(1.0, "")?;
-    Ok(encode_sound(rate, out_left, out_right))
+    goes_on(Some(1.0))?;
+    let mut sound = encode_sound(rate, &left_all[start..end], &right_all[start..end]);
+    // All of them are as long as the main one. A silent one need not be told (spec §31.16).
+    let others = others.iter().map(|o| (OutputSpec::bus_of(o.place), encode_sound(rate, &o.left[start..end], &o.right[start..end])));
+    sound.outputs = others.filter(|(_, s)| !sound_is_silent(s)).collect();
+    Ok(sound)
 }
 
 #[cfg(test)]
@@ -923,5 +945,48 @@ mod tests {
         reset_plan.prune_default_lanes(&params, &mut overridden);
         assert_eq!(reset_plan.events.len(), 1);
         assert!(!overridden.contains(&2));
+    }
+
+    /// Three outputs, each with a click of its own.
+    struct Clicks;
+    impl OfflineHost for Clicks {
+        fn sample_rate(&self) -> f64 {
+            48000.0
+        }
+        fn latency_samples(&self) -> usize {
+            100
+        }
+        fn set_parameter(&mut self, _: u32, _: f64) {}
+        fn handle_event(&mut self, _: &TimelineEvent, _: u32) {}
+        fn render_outputs(&mut self, left: &mut [f32], right: &mut [f32], apart: &mut [OutputBlock], sample_time: u64) -> Answer<()> {
+            // The second one goes on after the phrase.
+            for (place, at, value) in [(0, 200, 0.5), (1, 300, 0.25), (1, 60_000, 0.25), (2, 400, 0.125)] {
+                let mut block = vec![0.0; left.len()];
+                if let Some(s) = (at as u64).checked_sub(sample_time).and_then(|i| block.get_mut(i as usize)) {
+                    *s = value;
+                }
+                crate::outputs::place_output(place, &[&block], left, right, apart);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wanted_outputs_are_apart_and_as_long_as_the_main_one() {
+        let clicks = |outputs: Vec<Value>| {
+            let plan = parsed(&map! { "sample_rate" => 48000.0, "length" => 4800u32, "outputs" => outputs }).unwrap();
+            let sound = render(&mut Clicks, &plan, |_| Ok(())).unwrap();
+            let found = |s: &Sound| match &s.samples {
+                plugin::Samples::S24(c) => (c.len(), c[0].len(), c[0].iter().enumerate().filter(|(_, x)| **x != 0).map(|(i, _)| i).collect::<Vec<_>>()),
+                other => panic!("{other:?}"),
+            };
+            (found(&sound), sound.outputs.iter().map(|(bus, s)| (*bus, found(s))).collect::<Vec<_>>())
+        };
+        // The delay of the plugin is cut off everywhere.
+        let length = 60_001 - 100;
+        assert_eq!(clicks(Vec::new()), ((1, length, vec![100, 200, 300, 59_900]), vec![]));
+        // The tail of an output keeps all of them going, and one without any sound is left out.
+        let wanted = [1, 2, 3].map(|place| Value::from(OutputSpec::bus_of(place))).to_vec();
+        assert_eq!(clicks(wanted), ((1, length, vec![100]), vec![(4, (1, length, vec![200, 59_900])), (6, (1, length, vec![300]))]));
     }
 }

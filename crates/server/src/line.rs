@@ -13,7 +13,7 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use protocol::{Failure, Kind, LAST, Message, PACKED, Value, event, flow::Inbox, flow::Outbox, instance, map, pack, server, status};
+use protocol::{Failure, Kind, LAST, Message, PACKED, Value, event, flow::Inbox, flow::Outbox, instance, map, pack, server, sound::{View, split}, status};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -669,36 +669,10 @@ impl Line {
     }
 }
 
-/// Returns `true` if an encoded `protocol::sound::Sound` payload is effectively silent (`< -96 dBFS`).
+/// Returns `true` if nothing of an encoded `protocol::sound::Sound` can be heard, in any of its outputs.
 fn encoded_sound_is_silent(bytes: &[u8]) -> bool {
-    const HEAD: usize = 32;
-    if bytes.len() < HEAD {
-        return true;
-    }
-    let form = bytes[12];
-    let filter = bytes[13];
-    if filter != 0 {
-        return false;
-    }
-    let Some(start) = protocol::sound::samples_offset(bytes) else {
-        return true;
-    };
-    let Some(samples) = bytes.get(start..) else {
-        return true;
-    };
-    match form {
-        1 => samples.chunks_exact(2).all(|c| i16::from_le_bytes([c[0], c[1]]).abs() <= 1),
-        2 => samples.chunks_exact(3).all(|c| {
-            let raw = (c[0] as i32) | ((c[1] as i32) << 8) | ((c[2] as i32) << 16);
-            let signed = if raw & 0x80_0000 != 0 { raw | !0xff_ffff } else { raw };
-            signed.abs() <= 133
-        }),
-        3 => samples.chunks_exact(4).all(|c| {
-            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            !v.is_finite() || v.abs() < 1.5848932e-5
-        }),
-        _ => false,
-    }
+    let silent = |one: &[u8]| View::new(one).is_none_or(|v| v.is_silent());
+    split(bytes).is_none_or(|(main, others)| silent(&main) && others.iter().all(|(_, s)| silent(s)))
 }
 
 /// A piece of a file from the site. True when it was the last one.
@@ -730,9 +704,9 @@ mod tests {
     #[test]
     fn silence_check_skips_phonemes_payload() {
         let ph = vec![map! { "note" => 0u32, "index" => 0u32, "phoneme" => "a", "start" => 0i32, "end" => 100i32, "base_start" => 0i32, "base_end" => 100i32 }];
-        let silent = Sound { lead: 0, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![0; 64])]), gain_hz: 0.0, gain: Vec::new(), phonemes: Some(ph.clone()) }.encode();
+        let silent = Sound { lead: 0, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![0; 64])]), gain_hz: 0.0, gain: Vec::new(), phonemes: Some(ph.clone()), outputs: Vec::new() }.encode();
         assert!(encoded_sound_is_silent(&silent));
-        let loud = Sound { lead: 0, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![0, 1000, -1000, 0])]), gain_hz: 0.0, gain: Vec::new(), phonemes: Some(ph) }.encode();
+        let loud = Sound { lead: 0, rate: 24000.0, samples: Samples::S16(vec![Arc::new(vec![0, 1000, -1000, 0])]), gain_hz: 0.0, gain: Vec::new(), phonemes: Some(ph), outputs: Vec::new() }.encode();
         assert!(!encoded_sound_is_silent(&loud));
     }
 }

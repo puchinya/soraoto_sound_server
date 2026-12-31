@@ -62,7 +62,7 @@ fn main() {
 
     let details = vst::inspect_details(&info);
     let meta = info.to_plugin_meta();
-    let descriptor = build_full_descriptor(&meta, &details.units, &details.params, &details.presets, details.timeline).encode();
+    let descriptor = build_full_descriptor(&meta, &details.units, &details.params, &details.presets, &details.outputs, details.timeline).encode();
     let archive = build_ui_archive(&meta, &details.units, &details.params, &details.presets);
     vst::set_active_plugin(info, &details);
 

@@ -13,6 +13,8 @@ struct Voice {
     amplitude: f32,
     held: bool,
 }
+/// The output of the high notes.
+const HIGH: i128 = 5;
 const IDLE: Voice = Voice { id: 0, step: 0.0, phase: 0.0, amplitude: 0.0, held: false };
 
 struct Tone {
@@ -275,10 +277,14 @@ impl Instrument for Tone {
         let own = if small { 24000.0 } else { rate };
         let length = (length as f64 * own / rate) as usize;
         let mut out = vec![0f32; length + if said("long") { own as usize * 20 } else { 0 }];
+        // The notes from C5 on have an output of their own, where the song wants it.
+        let apart = request.get("outputs").list().iter().any(|o| o.int() == Some(HIGH));
+        let mut high = vec![0f32; if apart { out.len() } else { 0 }];
         for n in notes {
+            let to_high = apart && n.get("pitch").number().is_some_and(|p| p >= 72.0);
             let step = 440.0 * 2f64.powf((n.get("pitch").number().unwrap_or(60.0) + cents / 100.0 - 69.0) / 12.0) / own;
             let [from, to] = ["start", "end"].map(|k| ((whole(n.get(k)) as f64 * own / rate) as usize).min(length));
-            out.iter_mut().enumerate().take(to).skip(from).for_each(|(i, s)| *s += 0.2 * (TAU * step * i as f64).sin() as f32);
+            (if to_high { &mut high } else { &mut out }).iter_mut().enumerate().take(to).skip(from).for_each(|(i, s)| *s += 0.2 * (TAU * step * i as f64).sin() as f32);
         }
         call.progress(1.0, "")?;
         let samples = if small {
@@ -289,6 +295,7 @@ impl Instrument for Tone {
         } else {
             Samples::F32(vec![out.into()])
         };
-        Ok(Sound { lead: 0, rate: own, samples, gain_hz: 10.0, gain: if small { vec![-6.0, 0.0, -12.0] } else { Vec::new() }, phonemes: None })
+        let outputs = if apart { vec![(HIGH as u32, Sound { lead: 0, rate: own, samples: Samples::F32(vec![high.into()]), gain_hz: 0.0, gain: Vec::new(), phonemes: None, outputs: Vec::new() })] } else { Vec::new() };
+        Ok(Sound { lead: 0, rate: own, samples, gain_hz: 10.0, gain: if small { vec![-6.0, 0.0, -12.0] } else { Vec::new() }, phonemes: None, outputs })
     }
 }

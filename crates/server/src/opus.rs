@@ -159,6 +159,9 @@ fn resample(x: &[f64], from: f64) -> Vec<f64> {
 
 /// The same sound in a small form, which is not exact. None when it is no such sound.
 pub fn small(whole: &[u8], bitrate: u32) -> Option<Vec<u8>> {
+    sound::each(whole, |one| small_one(one, bitrate))
+}
+fn small_one(whole: &[u8], bitrate: u32) -> Option<Vec<u8>> {
     let v = View::new(whole).filter(|v| (1..=2).contains(&v.channels) && (8000.0..=192_000.0).contains(&v.rate))?;
     let channels: Vec<Vec<f64>> = (0..v.channels).map(|c| resample(&v.channel(c), v.rate)).collect();
     Some(sound::with(v.head, channels[0].len(), FORM, &file(&channels, bitrate)?))
@@ -201,7 +204,7 @@ pub mod tests {
         let length = 30_011;
         let own: Vec<i16> = wave(24000.0, 300.0, length).iter().map(|x| (x * 32768.0) as i16).collect();
         let other: Vec<i16> = own.iter().map(|x| x / 2).collect();
-        let sound = Sound { lead: 7, rate: 24000.0, samples: Samples::S16(vec![Arc::new(own), Arc::new(other)]), gain_hz: 10.0, gain: vec![-3.0, 1.0], phonemes: None };
+        let sound = Sound { lead: 7, rate: 24000.0, samples: Samples::S16(vec![Arc::new(own), Arc::new(other)]), gain_hz: 10.0, gain: vec![-3.0, 1.0], phonemes: None, outputs: Vec::new() };
         let whole = sound.encode();
         let made = small(&whole, 96_000).unwrap();
         let word = |at: usize| u32::from_le_bytes(made[at..at + 4].try_into().unwrap()) as usize;
@@ -234,6 +237,15 @@ pub mod tests {
         }
     }
     #[test]
+    fn every_output_becomes_small() {
+        let one = |hz: f64| Sound { lead: 7, rate: 24000.0, samples: Samples::S16(vec![Arc::new(wave(24000.0, hz, 12_000).iter().map(|x| (x * 32768.0) as i16).collect())]), gain_hz: 0.0, gain: Vec::new(), phonemes: None, outputs: Vec::new() };
+        let whole = Sound { outputs: vec![(5, one(500.0)), (9, one(700.0))], ..one(300.0) }.encode();
+        let made = small(&whole, 96_000).unwrap();
+        let (main, others) = sound::split(&made).unwrap();
+        assert!(*main == small(&one(300.0).encode(), 96_000).unwrap());
+        assert!(others[0] == (5, &small(&one(500.0).encode(), 96_000).unwrap()[..]) && others[1] == (9, &small(&one(700.0).encode(), 96_000).unwrap()[..]));
+    }
+    #[test]
     fn a_live_stream_is_late_by_120_samples() {
         let mut encoder = Encoder::new(1, 128_000, true).unwrap();
         assert_eq!(encoder.delay(), 120);
@@ -247,7 +259,7 @@ pub mod tests {
         let length = 4800;
         let own: Vec<i16> = wave(24000.0, 300.0, length).iter().map(|x| (x * 32768.0) as i16).collect();
         let ph = vec![protocol::map! { "note" => 0u32, "index" => 0u32, "phoneme" => "k", "start" => -120i32, "end" => 40i32, "base_start" => -100i32, "base_end" => 40i32 }];
-        let whole = Sound { lead: 240, rate: 24000.0, samples: Samples::S16(vec![Arc::new(own)]), gain_hz: 10.0, gain: vec![-2.0], phonemes: Some(ph.clone()) }.encode();
+        let whole = Sound { lead: 240, rate: 24000.0, samples: Samples::S16(vec![Arc::new(own)]), gain_hz: 10.0, gain: vec![-2.0], phonemes: Some(ph.clone()), outputs: Vec::new() }.encode();
         let made = small(&whole, 96_000).unwrap();
         let at = protocol::sound::samples_offset(&made).unwrap();
         assert_eq!(u16::from_le_bytes([made[14], made[15]]), 1);

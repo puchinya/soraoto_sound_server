@@ -11,4 +11,4 @@ protocol.workspace = true
 soraoto-dsp = { git = "https://github.com/puchinya/soraoto_dsl.git", rev = "81b13d5" }
 
 [build-dependencies]
-soraoto-plugin-build = { git = "https://github.com/puchinya/soraoto_dsl.git", rev = "fc5a49c" }
+soraoto-plugin-build = { git = "https://github.com/puchinya/soraoto_dsl.git", rev = "55cf4a1" }

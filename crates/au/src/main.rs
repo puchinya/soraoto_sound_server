@@ -34,7 +34,7 @@ fn main() {
     let details = au::inspect_details(&info);
     let meta = info.to_plugin_meta();
     // An Audio Unit cannot be asked what it needs.
-    let descriptor = build_full_descriptor(&meta, &details.units, &details.params, &details.presets, TimelineNeed::Position).encode();
+    let descriptor = build_full_descriptor(&meta, &details.units, &details.params, &details.presets, &details.outputs, TimelineNeed::Position).encode();
     let archive = build_ui_archive(&meta, &details.units, &details.params, &details.presets);
     au::set_active_plugin(info, &details);
 

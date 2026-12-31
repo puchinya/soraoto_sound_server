@@ -20,6 +20,7 @@ use plugin_host_common::{
         vstpreset_matches_class_id,
     },
     notes::{NoteExpressions, NoteSetup, NoteSupport, PerNote},
+    outputs::{OutputBlock, OutputSpec, name_outputs, place_output},
     tempo::{SongClock, TimelineNeed},
     render_offline,
     state::state_hash,
@@ -95,6 +96,7 @@ pub struct Vst3Details {
     pub preset_sources: BTreeMap<i32, PresetSource>,
     pub program_change_param: Option<(u32, i32)>,
     pub midi_params: MidiParamIds,
+    pub outputs: Vec<OutputSpec>,
     pub timeline: TimelineNeed,
 }
 
@@ -110,6 +112,7 @@ impl Default for Vst3Details {
             preset_sources: BTreeMap::new(),
             program_change_param: None,
             midi_params,
+            outputs: Vec::new(),
             timeline: TimelineNeed::Position,
         }
     }
@@ -307,6 +310,7 @@ pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
         (Vec::new(), Vec::new(), Vec::new(), None)
     };
     let timeline = core.processor.cast::<IProcessContextRequirements>().map_or(TimelineNeed::Position, |of| timeline_need(unsafe { of.getProcessContextRequirements() }));
+    let outputs = name_outputs(output_buses(&core.component).into_iter().skip(1).filter(|(_, channels, _)| *channels > 0).map(|(place, _, name)| (place, name)));
     core.shutdown();
 
     let midi_params = append_midi_params(&mut units, &mut params, true);
@@ -324,8 +328,24 @@ pub fn inspect_details(info: &ScannedVst3) -> Vst3Details {
         preset_sources,
         program_change_param,
         midi_params,
+        outputs,
         timeline,
     }
+}
+
+/// The audio outputs of a plugin, each with its place, its channels and its name.
+fn output_buses(component: &ComPtr<IComponent>) -> Vec<(usize, usize, String)> {
+    let count = unsafe { component.getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32) }.max(0);
+    let one = |i: i32| {
+        let mut info = MaybeUninit::<BusInfo>::zeroed();
+        let told = unsafe { component.getBusInfo(MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32, i, info.as_mut_ptr()) };
+        if told != kResultOk {
+            return (i as usize, 2, String::new());
+        }
+        let info = unsafe { info.assume_init() };
+        (i as usize, info.channelCount.clamp(0, 8) as usize, string128_to_string(&info.name))
+    };
+    (0..count).map(one).collect()
 }
 
 /// The parameters that only stand for a MIDI controller of a channel, from the controllers that each parameter takes.
@@ -759,46 +779,20 @@ impl Vst3Instance {
                 );
             }
 
-            // Activate main audio output bus (index 0) and deactivate auxiliary audio buses.
-            let out_count = unsafe {
-                core.component
-                    .getBusCount(MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32)
-            }
-            .max(0);
-            let num_audio_outputs = out_count.max(1) as usize;
+            // All outputs are heard, in the main sound or apart from it.
+            let outputs = output_buses(&core.component);
+            let num_audio_outputs = outputs.len().max(1);
             let mut extra_output_channels = Vec::new();
             // Not every plugin takes the stereo arrangement.
             let mut main_channels = 2;
-            for i in 0..out_count {
-                let enable = if i == 0 { 1 } else { 0 };
+            for (i, channels, _) in outputs {
                 unsafe {
-                    let _ = core.component.activateBus(
-                        MediaTypes_::kAudio as i32,
-                        BusDirections_::kOutput as i32,
-                        i,
-                        enable,
-                    );
+                    let _ = core.component.activateBus(MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32, i as i32, 1);
                 }
-                {
-                    let mut binfo = MaybeUninit::<BusInfo>::zeroed();
-                    let ch = if unsafe {
-                        core.component.getBusInfo(
-                            MediaTypes_::kAudio as i32,
-                            BusDirections_::kOutput as i32,
-                            i,
-                            binfo.as_mut_ptr(),
-                        )
-                    } == kResultOk
-                    {
-                        unsafe { binfo.assume_init() }.channelCount.clamp(0, 8) as usize
-                    } else {
-                        2
-                    };
-                    if i > 0 {
-                        extra_output_channels.push(ch);
-                    } else if ch > 0 {
-                        main_channels = ch;
-                    }
+                if i > 0 {
+                    extra_output_channels.push(channels);
+                } else if channels > 0 {
+                    main_channels = channels;
                 }
             }
 
@@ -957,7 +951,7 @@ impl Vst3Instance {
             move || editor::is_window_open(key),
             move |left, right, at| {
                 let whole: &SyncSend<Blocks> = &blocks;
-                whole.0.run(left, right, at).is_ok()
+                whole.0.run(left, right, &mut [], at).is_ok()
             },
         ));
     }
@@ -1310,7 +1304,8 @@ impl Blocks {
         }
     }
 
-    fn run(&self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+    /// The sound of the outputs that are not among `apart` goes to the main one.
+    fn run(&self, left: &mut [f32], right: &mut [f32], apart: &mut [OutputBlock], sample_time: u64) -> Answer<()> {
         let frames = left.len().min(right.len());
         if frames == 0 {
             return Ok(());
@@ -1411,6 +1406,10 @@ impl Blocks {
         if self.main_channels == 1 {
             right[..frames].copy_from_slice(&left[..frames]);
         }
+        for (i, bus) in extra_storage.iter().enumerate() {
+            let channels: Vec<&[f32]> = bus.iter().take(2).map(Vec::as_slice).collect();
+            place_output(i + 1, &channels, left, right, apart);
+        }
         Ok(())
     }
 }
@@ -1483,9 +1482,9 @@ impl OfflineHost for Vst3Instance {
         }
     }
 
-    fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+    fn render_outputs(&mut self, left: &mut [f32], right: &mut [f32], apart: &mut [OutputBlock], sample_time: u64) -> Answer<()> {
         // Nobody plays an editor, and its song stands still as in its window.
-        self.blocks(self.listener.is_none()).run(left, right, sample_time)
+        self.blocks(self.listener.is_none()).run(left, right, apart, sample_time)
     }
 }
 
@@ -1916,7 +1915,7 @@ mod tests {
         let own = heard.clone();
         let window = window::WindowSound::start(window::Listener::new(1, move |m| *own.lock().unwrap() += m.body.len()), 48000.0, || true, move |l, r, at| {
             let whole: &SyncSend<Blocks> = &blocks;
-            whole.0.run(l, r, at).expect("IAudioProcessor::process");
+            whole.0.run(l, r, &mut [], at).expect("IAudioProcessor::process");
             true
         });
         for _ in 0..10 {
@@ -1927,5 +1926,122 @@ mod tests {
         // A player of samples may have none here, so silence is no fault.
         eprintln!("{}: {} bytes heard", info.name, heard.lock().unwrap());
         let _ = std::fs::remove_dir_all(&begin.home);
+    }
+
+    /// A plugin with a stereo output, a mono one, one without channels and another stereo one. Each gives its own value.
+    struct Outputs;
+    const CHANNELS: [i32; 4] = [2, 1, 0, 2];
+    impl vst3::Class for Outputs {
+        type Interfaces = (IComponent, IAudioProcessor);
+    }
+    impl IPluginBaseTrait for Outputs {
+        unsafe fn initialize(&self, _: *mut vst3::Steinberg::FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+    impl IComponentTrait for Outputs {
+        unsafe fn getControllerClassId(&self, _: *mut TUID) -> tresult {
+            kResultOk
+        }
+        unsafe fn setIoMode(&self, _: i32) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusCount(&self, _: i32, direction: i32) -> i32 {
+            if direction == BusDirections_::kOutput as i32 { CHANNELS.len() as i32 } else { 0 }
+        }
+        unsafe fn getBusInfo(&self, _: i32, _: i32, index: i32, bus: *mut BusInfo) -> tresult {
+            let bus = unsafe { &mut *bus };
+            bus.channelCount = CHANNELS[index as usize];
+            bus.name.iter_mut().zip(["Main", "Kick", "Nothing", "Hat"][index as usize].encode_utf16()).for_each(|(to, c)| *to = c as _);
+            kResultOk
+        }
+        unsafe fn getRoutingInfo(&self, _: *mut vst3::Steinberg::Vst::RoutingInfo, _: *mut vst3::Steinberg::Vst::RoutingInfo) -> tresult {
+            kResultOk
+        }
+        unsafe fn activateBus(&self, _: i32, _: i32, _: i32, _: u8) -> tresult {
+            kResultOk
+        }
+        unsafe fn setActive(&self, _: u8) -> tresult {
+            kResultOk
+        }
+        unsafe fn setState(&self, _: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getState(&self, _: *mut IBStream) -> tresult {
+            kResultOk
+        }
+    }
+    impl IAudioProcessorTrait for Outputs {
+        unsafe fn setBusArrangements(&self, _: *mut u64, _: i32, _: *mut u64, _: i32) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusArrangement(&self, _: i32, _: i32, _: *mut u64) -> tresult {
+            kResultOk
+        }
+        unsafe fn canProcessSampleSize(&self, _: i32) -> tresult {
+            kResultOk
+        }
+        unsafe fn getLatencySamples(&self) -> u32 {
+            0
+        }
+        unsafe fn setupProcessing(&self, _: *mut ProcessSetup) -> tresult {
+            kResultOk
+        }
+        unsafe fn setProcessing(&self, _: u8) -> tresult {
+            kResultOk
+        }
+        unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+            let data = unsafe { &*data };
+            assert_eq!(data.numOutputs, 4);
+            for (b, value) in [1.0, 0.5, 0.0, 0.25].into_iter().enumerate() {
+                let bus = unsafe { &*data.outputs.add(b) };
+                assert_eq!(bus.numChannels, CHANNELS[b]);
+                for c in 0..CHANNELS[b] as usize {
+                    let to = unsafe { std::slice::from_raw_parts_mut(*bus.__field0.channelBuffers32.add(c), data.numSamples as usize) };
+                    // The right channel is half as loud.
+                    to.fill(if c == 0 { value } else { value / 2.0 });
+                }
+            }
+            kResultOk
+        }
+        unsafe fn getTailSamples(&self) -> u32 {
+            0
+        }
+    }
+
+    #[test]
+    fn every_output_is_heard_apart_or_in_the_main_one() {
+        let plugin = ComWrapper::new(Outputs);
+        let buses = output_buses(&plugin.to_com_ptr::<IComponent>().unwrap());
+        assert_eq!(buses, [(0, 2, "Main".into()), (1, 1, "Kick".into()), (2, 0, "Nothing".into()), (3, 2, "Hat".into())]);
+        let blocks = Blocks {
+            processor: plugin.to_com_ptr::<IAudioProcessor>().unwrap(),
+            process_mode: 0,
+            sample_rate: 48000.0,
+            main_channels: 2,
+            num_audio_outputs: buses.len(),
+            extra_output_channels: buses[1..].iter().map(|b| b.1).collect(),
+            clock: None,
+            processes: Arc::default(),
+            handler_events: Arc::default(),
+            input_events: ComWrapper::new(EventList::new()),
+            output_events: ComWrapper::new(EventList::new()),
+            input_params: ComWrapper::new(ParameterChanges::new()),
+            output_params: ComWrapper::new(ParameterChanges::new()),
+        };
+        let run = |places: &[usize]| {
+            let (mut left, mut right) = ([9.0f32; 16], [9.0f32; 16]);
+            let mut apart: Vec<OutputBlock> = places.iter().map(|&p| OutputBlock::new(p, 16)).collect();
+            blocks.run(&mut left, &mut right, &mut apart, 0).unwrap();
+            let same = |x: &[f32]| x.iter().all(|s| *s == x[0]).then_some(x[0]).unwrap();
+            (same(&left), same(&right), apart.iter().map(|o| (same(&o.left), same(&o.right))).collect::<Vec<_>>())
+        };
+        // A mono output sounds on both sides.
+        assert_eq!(run(&[]), (1.75, 1.125, vec![]));
+        assert_eq!(run(&[1]), (1.25, 0.625, vec![(0.5, 0.5)]));
+        assert_eq!(run(&[1, 3]), (1.0, 0.5, vec![(0.5, 0.5), (0.25, 0.125)]));
     }
 }

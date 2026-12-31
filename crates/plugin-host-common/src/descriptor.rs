@@ -1,5 +1,5 @@
 //! `PluginDescriptorV1` and stored-ZIP archive builder shared by AU and VST3 hosts.
-use crate::tempo::TimelineNeed;
+use crate::{outputs::OutputSpec, tempo::TimelineNeed};
 use crate::state::{MOST_STATE_BYTES, MOST_STATES, STATE_SLOT};
 use protocol::{Value, map};
 use std::collections::HashSet;
@@ -275,8 +275,32 @@ pub fn build_full_descriptor(
     units: &[UnitSpec],
     params: &[ParamSpec],
     presets: &[PresetSpec],
+    outputs: &[OutputSpec],
     timeline: TimelineNeed,
 ) -> Value {
+    let stereo = || vec![map! { "kind" => "speakers", "channels" => vec![Value::from("L"), Value::from("R")] }];
+    let other_buses = outputs.iter().flat_map(|o| {
+        let bus = |id: u32, name: String, direction: &str, role: &str| {
+            map! {
+                "id" => id,
+                "name" => name,
+                "unit_id" => 0u32,
+                "direction" => direction,
+                "role" => role,
+                "default_active" => false,
+                "required" => false,
+                "supported_layouts" => stereo(),
+            }
+        };
+        let mut out = bus(o.bus(), o.name.clone(), "output", "aux");
+        if let Value::Map(entries) = &mut out {
+            entries.push(("path".into(), Value::from(o.path.as_str())));
+        }
+        [out, bus(o.rendered_bus(), format!("Rendered {}", o.name), "input", "rendered")]
+    });
+    let rendered_outputs: Vec<Value> = outputs.iter().map(|o| map! { "bus_id" => o.bus(), "rendered_id" => o.rendered_bus() }).collect();
+    let io_modes: Vec<Value> = [Some("offline"), (!outputs.is_empty()).then_some("advanced")].into_iter().flatten().map(Value::from).collect();
+
     let mut unit_values: Vec<Value> = Vec::with_capacity(units.len() + 1);
     if !units.iter().any(|u| u.id == 0) {
         unit_values.push(map! {
@@ -343,7 +367,7 @@ pub fn build_full_descriptor(
         "archive" => true,
         "kinds" => vec![Value::from("instrument")],
         "units" => unit_values,
-        "audio_buses" => vec![
+        "audio_buses" => [
             map! {
                 "id" => 2u32,
                 "name" => "Main Out",
@@ -354,7 +378,7 @@ pub fn build_full_descriptor(
                 "main" => true,
                 "default_active" => true,
                 "required" => true,
-                "supported_layouts" => vec![map! { "kind" => "speakers", "channels" => vec![Value::from("L"), Value::from("R")] }],
+                "supported_layouts" => stereo(),
             },
             map! {
                 "id" => 3u32,
@@ -364,9 +388,9 @@ pub fn build_full_descriptor(
                 "role" => "rendered",
                 "default_active" => true,
                 "required" => true,
-                "supported_layouts" => vec![map! { "kind" => "speakers", "channels" => vec![Value::from("L"), Value::from("R")] }],
+                "supported_layouts" => stereo(),
             },
-        ],
+        ].into_iter().chain(other_buses).collect::<Vec<_>>(),
         "event_buses" => vec![
             map! {
                 "id" => 1u32,
@@ -379,10 +403,11 @@ pub fn build_full_descriptor(
         ],
         "parameters" => param_values,
         "factory_presets" => preset_values,
-        "io_modes" => vec![Value::from("offline")],
+        "io_modes" => io_modes,
         "process_modes" => vec![Value::from("offline"), Value::from("realtime")],
         "renderer" => map! {
             "bus_id" => 3u32,
+            "outputs" => rendered_outputs,
             "parameters" => render_param_ids,
             "control_hz" => 50u32,
             "timeout_ms" => 30000u32,
@@ -440,7 +465,7 @@ pub fn build_full_descriptor(
 
 /// Convenience wrapper for callers that have no extracted units/parameters/presets yet.
 pub fn build_descriptor(meta: &PluginMeta, parameters: Vec<Value>) -> Value {
-    let mut base = build_full_descriptor(meta, &[], &[], &[], TimelineNeed::Position);
+    let mut base = build_full_descriptor(meta, &[], &[], &[], &[], TimelineNeed::Position);
     if !parameters.is_empty()
         && let Value::Map(entries) = &mut base
     {
@@ -590,6 +615,14 @@ mod tests {
         assert_eq!(desc.get("file_slots").list()[0].get("id").text(), Some("states"));
         assert_eq!(desc.get("canvases").list()[0].get("id").text(), Some("status"));
         assert_eq!(desc.get("renderer").get("timeline").text(), Some("position"));
+
+        // An output beside the main one has a bus for its rendered sound.
+        let split = build_full_descriptor(&meta, &[], &[], &[], &crate::outputs::name_outputs([(1, "Kick Out".to_string())]), TimelineNeed::None);
+        let (buses, told) = (split.get("audio_buses").list(), split.get("renderer").get("outputs").list());
+        let ids: Vec<_> = buses.iter().map(|b| (b.get("id").int().unwrap(), b.get("role").text().unwrap(), b.get("path").text())).collect();
+        assert_eq!(ids, [(2, "main", None), (3, "rendered", None), (4, "aux", Some("kick_out")), (5, "rendered", None)]);
+        assert_eq!((told[0].get("bus_id").int(), told[0].get("rendered_id").int()), (Some(4), Some(5)));
+        assert!(desc.get("renderer").get("outputs").list().is_empty());
 
         let zip = build_minimal_archive(&meta);
         assert!(zip.starts_with(b"PK\x03\x04"));

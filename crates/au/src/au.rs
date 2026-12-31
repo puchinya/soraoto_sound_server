@@ -11,6 +11,7 @@ use plugin_host_common::{
         scan_preset_files_in_dirs,
     },
     notes::{NoteSetup, NoteSupport},
+    outputs::{OutputBlock, OutputSpec, name_outputs, place_output},
     tempo::{Moment, SongClock},
     render_offline,
     state::state_hash,
@@ -32,6 +33,7 @@ use std::{
 
 const MAX_FRAMES_PER_SLICE: u32 = 4096;
 const MAX_INSPECTED_PARAMS: usize = 1024;
+const MOST_OUTPUTS: u32 = 128;
 static NEXT_INSTANCE_KEY: AtomicU64 = AtomicU64::new(1);
 
 /// Metadata for a single discovered Audio Unit instrument.
@@ -64,6 +66,7 @@ pub struct AuDetails {
     pub presets: Vec<PresetSpec>,
     pub preset_sources: BTreeMap<i32, PresetSource>,
     pub midi_params: MidiParamIds,
+    pub outputs: Vec<OutputSpec>,
 }
 
 impl Default for AuDetails {
@@ -77,6 +80,7 @@ impl Default for AuDetails {
             presets: Vec::new(),
             preset_sources: BTreeMap::new(),
             midi_params,
+            outputs: Vec::new(),
         }
     }
 }
@@ -317,6 +321,27 @@ fn query_clump_name(unit: AudioUnit, clump_id: u32) -> String {
     format!("Group {clump_id}")
 }
 
+fn output_count(unit: AudioUnit) -> u32 {
+    let (mut count, mut size) = (1u32, size_of::<u32>() as u32);
+    let st = unsafe {
+        AudioUnitGetProperty(unit, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &mut count as *mut u32 as *mut c_void, &mut size)
+    };
+    if st == 0 { count.clamp(1, MOST_OUTPUTS) } else { 1 }
+}
+
+/// What the unit calls an output. Empty when it says nothing.
+fn output_name(unit: AudioUnit, output: u32) -> String {
+    let (mut name, mut size): (CFStringRef, u32) = (ptr::null(), size_of::<CFStringRef>() as u32);
+    let st = unsafe {
+        AudioUnitGetProperty(unit, kAudioUnitProperty_ElementName, kAudioUnitScope_Output, output, &mut name as *mut CFStringRef as *mut c_void, &mut size)
+    };
+    if st != 0 {
+        return String::new();
+    }
+    // The unit gives a name that the caller has to release.
+    unsafe { CfOwned::from_raw(name) }.and_then(|owned| unsafe { cfstring_to_string(owned.as_ptr()) }).unwrap_or_default()
+}
+
 fn query_factory_presets(unit: AudioUnit) -> Vec<PresetSpec> {
     let mut array: CFArrayRef = ptr::null();
     let mut size = size_of::<CFArrayRef>() as u32;
@@ -526,6 +551,7 @@ pub fn inspect_details(info: &AuInfo) -> AuDetails {
         presets,
         preset_sources,
         midi_params,
+        outputs: name_outputs((1..output_count(unit)).map(|i| (i as usize, output_name(unit, i)))),
     }
 }
 
@@ -556,6 +582,8 @@ pub struct AuInstance {
     sample_rate: f64,
     /// One where the plugin has no stereo output.
     channels: u32,
+    /// The channels of the outputs after the main one. None where the plugin takes neither two nor one.
+    other_channels: Vec<u32>,
     initialized: bool,
     local: bool,
     /// It makes sound while somebody plays.
@@ -733,6 +761,7 @@ impl AuInstance {
             unit,
             sample_rate: rate,
             channels: 2,
+            other_channels: Vec::new(),
             initialized: false,
             local: begin.local,
             realtime: begin.realtime(),
@@ -788,7 +817,7 @@ impl AuInstance {
         let offline = (!self.realtime && self.listener.is_none()) as u32;
         self.window_sound = None;
         self.initialized = false;
-        let channels = editor::run_on_main(move || -> Answer<u32> {
+        let (channels, other_channels) = editor::run_on_main(move || -> Answer<(u32, Vec<u32>)> {
             let unit = unit_addr as AudioUnit;
             if was_initialized {
                 unsafe { AudioUnitUninitialize(unit) };
@@ -839,19 +868,23 @@ impl AuInstance {
                 bits_per_channel: 32,
                 reserved: 0,
             };
-            // A plugin may refuse a stereo sound only when it is initialized.
-            let begin = |channels: u32| -> Answer<u32> {
+            let set_format = |output: u32, channels: u32| {
                 let asbd = format(channels);
-                let st = unsafe {
+                unsafe {
                     AudioUnitSetProperty(
                         unit,
                         kAudioUnitProperty_StreamFormat,
                         kAudioUnitScope_Output,
-                        0,
+                        output,
                         &asbd as *const AudioStreamBasicDescription as *const c_void,
                         size_of::<AudioStreamBasicDescription>() as u32,
                     )
-                };
+                }
+            };
+            let others: Vec<u32> = (1..output_count(unit)).map(|i| [2, 1].into_iter().find(|&c| set_format(i, c) == 0).unwrap_or(0)).collect();
+            // A plugin may refuse a stereo sound only when it is initialized.
+            let begin = |channels: u32| -> Answer<u32> {
+                let st = set_format(0, channels);
                 if st != 0 {
                     return Err(os_err("AudioUnitSetProperty(StreamFormat)", st));
                 }
@@ -862,10 +895,11 @@ impl AuInstance {
                 Ok(channels)
             };
             // The first reason says more, as most plugins are stereo.
-            begin(2).or_else(|e| begin(1).map_err(|_| e))
+            Ok((begin(2).or_else(|e| begin(1).map_err(|_| e))?, others))
         })?;
         self.sample_rate = rate;
         self.channels = channels;
+        self.other_channels = other_channels;
         self.initialized = true;
         Ok(())
     }
@@ -1062,7 +1096,7 @@ impl AuInstance {
             return;
         }
         let Some(to) = self.listener.clone() else { return };
-        let (key, unit, channels) = (self.instance_key, self.unit as usize, self.channels);
+        let (key, unit, channels, others) = (self.instance_key, self.unit as usize, self.channels, self.other_channels.clone());
         let (song, rate) = (self.song.clone(), self.sample_rate);
         // Joins the threads of the window before.
         self.window_sound = None;
@@ -1073,7 +1107,7 @@ impl AuInstance {
             // `AudioUnitRender` runs beside the main thread in every host, and `Drop` ends this thread before the unit.
             move |left, right, at| {
                 song.stops(rate);
-                render_unit(unit as AudioUnit, channels, left, right, at).is_ok()
+                render_unit(unit as AudioUnit, channels, &others, left, right, &mut [], at).is_ok()
             },
         ));
     }
@@ -1088,7 +1122,25 @@ impl AuInstance {
 }
 
 /// Makes the next samples of a unit. Only one thread at a time does this for it.
-fn render_unit(unit: AudioUnit, channels: u32, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+///
+/// `others` has the channels of the outputs after the main one. Those that are not among `apart` sound in the main one.
+fn render_unit(unit: AudioUnit, channels: u32, others: &[u32], left: &mut [f32], right: &mut [f32], apart: &mut [OutputBlock], sample_time: u64) -> Answer<()> {
+    render_output(unit, 0, channels, left, right, sample_time)?;
+    let frames = left.len().min(right.len());
+    for (output, &channels) in (1..).zip(others).filter(|(_, c)| **c > 0) {
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        let place = output as usize;
+        match render_output(unit, output, channels, &mut l, &mut r, sample_time) {
+            Ok(()) => place_output(place, &[&l, &r], left, right, apart),
+            // Some units refuse an output that they do not use, which is no reason to lose the rest.
+            Err(e) if apart.iter().any(|o| o.place == place) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn render_output(unit: AudioUnit, output: u32, channels: u32, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
     let frames = left.len().min(right.len()) as u32;
     if frames == 0 {
         return Ok(());
@@ -1107,7 +1159,7 @@ fn render_unit(unit: AudioUnit, channels: u32, left: &mut [f32], right: &mut [f3
             AudioBuffer { number_channels: 1, data_byte_size: byte_size, data: right.as_mut_ptr() as *mut c_void },
         ],
     };
-    let st = unsafe { AudioUnitRender(unit, &mut flags, &ts, 0, frames, &mut abl) };
+    let st = unsafe { AudioUnitRender(unit, &mut flags, &ts, output, frames, &mut abl) };
     if st != 0 {
         return Err(os_err("AudioUnitRender", st));
     }
@@ -1163,13 +1215,13 @@ impl OfflineHost for AuInstance {
         }
     }
 
-    fn render_block(&mut self, left: &mut [f32], right: &mut [f32], sample_time: u64) -> Answer<()> {
+    fn render_outputs(&mut self, left: &mut [f32], right: &mut [f32], apart: &mut [OutputBlock], sample_time: u64) -> Answer<()> {
         if self.listener.is_none() {
             self.song.plays(self.clock.at(sample_time), self.sample_rate);
         } else {
             self.song.stops(self.sample_rate);
         }
-        render_unit(self.unit, self.channels, left, right, sample_time)
+        render_unit(self.unit, self.channels, &self.other_channels, left, right, apart, sample_time)
     }
 }
 
@@ -1603,6 +1655,34 @@ mod tests {
     }
 
     #[test]
+    fn dls_music_device_has_a_second_output() {
+        let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
+        let details = inspect_details(&info);
+        assert_eq!(details.outputs.iter().map(|o| o.place).collect::<Vec<_>>(), [1]);
+        let config = map! { "sample_rate" => 48000.0, "role" => "processor" };
+        let play = |places: &[usize]| {
+            let begin = Begin { config: &config, sample_rate: 48000.0, editor: false, local: true, window: None, home: std::env::temp_dir() };
+            let params = details.params.iter().map(|p| (p.id, p.clone())).collect();
+            let mut inst = AuInstance::new(&info, params, details.preset_sources.clone(), details.midi_params, &begin).expect("instantiate DLSMusicDevice");
+            assert_eq!(inst.other_channels, [2]);
+            inst.handle_event(&TimelineEvent::NoteOn { sample: 0, note_id: 1, channel: 0, key: 60, pitch: 60.0, velocity: 0.9 }, 0);
+            let (mut main, mut apart) = (Vec::new(), places.iter().map(|&p| OutputBlock::new(p, 0)).collect::<Vec<_>>());
+            for block in 0..8 {
+                let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+                let mut now: Vec<OutputBlock> = places.iter().map(|&p| OutputBlock::new(p, 512)).collect();
+                inst.render_outputs(&mut l, &mut r, &mut now, block * 512).expect("AudioUnitRender");
+                main.extend(l);
+                apart.iter_mut().zip(now).for_each(|(all, o)| all.left.extend(o.left));
+            }
+            (main, apart)
+        };
+        let peak = |x: &[f32]| x.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        let ((together, _), (main, apart)) = (play(&[]), play(&[1]));
+        assert!(peak(&main) > 0.01 && apart[0].left.len() == main.len());
+        assert!(together.iter().zip(main.iter().zip(&apart[0].left)).all(|(all, (a, b))| (all - a - b).abs() < 1e-6));
+    }
+
+    #[test]
     fn dls_music_device_plays_a_whole_note_in_tune_after_a_bent_one() {
         let (_, info) = find_component(DLS_ID).expect("find DLSMusicDevice");
         let details = inspect_details(&info);
@@ -1759,7 +1839,7 @@ mod tests {
         heard.lock().unwrap().clear();
 
         let unit = inst.unit as usize;
-        inst.window_sound = Some(window::WindowSound::start(inst.listener.clone().unwrap(), 48000.0, || true, move |l, r, at| render_unit(unit as AudioUnit, 2, l, r, at).is_ok()));
+        inst.window_sound = Some(window::WindowSound::start(inst.listener.clone().unwrap(), 48000.0, || true, move |l, r, at| render_unit(unit as AudioUnit, 2, &[], l, r, &mut [], at).is_ok()));
         inst.midi(0x90, 60, 110, 0);
         for _ in 0..10 {
             assert!(inst.current_plist_hash().is_some());

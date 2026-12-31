@@ -123,7 +123,7 @@ mod tests {
     use super::*;
     fn sound(samples: usize) -> Vec<u8> {
         let wave = (0..samples).map(|i| ((i as f64 * 0.03).sin() * 9000.0) as i16).collect();
-        sound::Sound { lead: 3, rate: 24000.0, samples: sound::Samples::S16(vec![Arc::new(wave)]), gain_hz: 50.0, gain: vec![-1.0, 2.0], phonemes: None }.encode()
+        sound::Sound { lead: 3, rate: 24000.0, samples: sound::Samples::S16(vec![Arc::new(wave)]), gain_hz: 50.0, gain: vec![-1.0, 2.0], phonemes: None, outputs: Vec::new() }.encode()
     }
     fn raw(bytes: usize) -> Kept {
         Kept { body: Arc::new(vec![0; bytes]), flags: LAST }

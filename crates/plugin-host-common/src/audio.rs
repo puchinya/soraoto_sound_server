@@ -12,8 +12,11 @@ pub fn sanitize(sample: f32) -> f32 {
     if sample.is_finite() { sample } else { 0.0 }
 }
 
-/// Returns `true` when every sample in `sound` is effectively silent (below `-96 dBFS`).
+/// Returns `true` when every sample in `sound`, and in its other outputs, is effectively silent (below `-96 dBFS`).
 pub fn sound_is_silent(sound: &Sound) -> bool {
+    if !sound.outputs.iter().all(|(_, s)| sound_is_silent(s)) {
+        return false;
+    }
     match &sound.samples {
         Samples::S16(chs) => chs.iter().all(|c| c.iter().all(|&s| s.abs() <= 1)),
         Samples::S24(chs) => chs.iter().all(|c| c.iter().all(|&s| s.abs() <= 133)),
@@ -66,7 +69,7 @@ pub fn encode_sound(rate: f64, left: &[f32], right: &[f32]) -> Sound {
         }
     };
 
-    Sound { lead: 0, rate, samples, gain_hz: 0.0, gain: Vec::new(), phonemes: None }
+    Sound { lead: 0, rate, samples, gain_hz: 0.0, gain: Vec::new(), phonemes: None, outputs: Vec::new() }
 }
 
 #[cfg(test)]
