@@ -179,18 +179,20 @@ async fn only_an_allowed_site_comes_in() {
     let mut d = s.socket(SITE).await.unwrap();
     let call = d.send(HELLO, 0, map! { "version" => 1u32, "key" => key.as_str() }.encode()).await;
     let v = Value::decode(&d.answer(call).await.unwrap()).unwrap();
-    let resources = v.get("resources").text().unwrap();
-    assert!((resources.ends_with("/resources") || resources.ends_with("\\resources")) && *v.get("key") == Value::Null && !v.get("name").text().unwrap().is_empty());
+    assert!(*v.get("key") == Value::Null && !v.get("name").text().unwrap().is_empty());
+    // Where the server keeps everything, who may use it and what the relay costs are for its own window only.
+    assert!(*v.get("settings") == Value::Null && *v.get("resources") == Value::Null);
+    for function in [11, 12, 21] {
+        assert_eq!(d.ask(function, map! { "id" => "x" }).await.unwrap_err().0, status::UNSUPPORTED, "{function}");
+    }
     // Each browser has a permission of its own, and only the one that is taken back ends.
     let (mut other, _) = s.open().await;
-    let grants = d.ask(LIST_GRANTS, Value::Null).await.unwrap();
-    let grants = grants.get("grants").list();
-    assert!(grants.len() == 2 && grants.iter().all(|g| g.get("name").text() == Some(SITE) && g.get("kind").text() == Some("site") && g.get("used").int() >= g.get("added").int()));
-    let own: Vec<_> = grants.iter().filter(|g| g.get("own").bool()).collect();
-    assert_eq!(own.len(), 1);
-    d.send(REVOKE_GRANT, 0, map! { "id" => own[0].get("id").text().unwrap() }.encode()).await;
+    let config = fs::read_to_string(s.home.join("config.yaml")).unwrap();
+    let ids: Vec<_> = config.lines().filter_map(|l| l.trim_start_matches(['-', ' ']).strip_prefix("id: ")).collect();
+    assert_eq!(ids.len(), 2);
+    s.say(&format!("revoke {}", ids[0]));
     while d.step().await {}
-    assert_eq!(other.ask(LIST_GRANTS, Value::Null).await.unwrap().get("grants").list().len(), 1);
+    other.ask(PING, Value::Null).await.unwrap();
     let mut e = s.socket(SITE).await.unwrap();
     e.send(HELLO, 0, map! { "version" => 1u32, "key" => key }.encode()).await;
     e.event(event::WAITING).await;

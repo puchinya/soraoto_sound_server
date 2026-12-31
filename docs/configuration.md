@@ -36,7 +36,7 @@
 | `resources/plugin-scan-cache.json` | VST3 / Audio Unitのスキャン結果 |
 | `resources/plugins` | 音源ごとの声、部品、プリセット、同意した規約、音源の状態 |
 
-Web Playerの「音源サーバー」の設定でも、場所の確認と、許可の解除ができる。
+許可の解除と、設定やデータのフォルダを開く操作は、トレイで行う。Web Playerからは、これらの場所や許可の一覧を見られない。
 
 ## 音声メモリ
 

@@ -30,7 +30,7 @@ pub const LAST: u8 = 1;
 /// The content is packed. The first message says it.
 pub const PACKED: u8 = 2;
 
-/// Functions of the server itself, whose instance is 0.
+/// Functions of the server itself, whose instance is 0. None tells or changes how the server is managed: that is for its own window only.
 pub mod server {
     pub const HELLO: u16 = 1;
     pub const LIST_PLUGINS: u16 = 2;
@@ -42,8 +42,6 @@ pub mod server {
     pub const RENAME_FILE: u16 = 8;
     pub const REMOVE_FILE: u16 = 9;
     pub const DOWNLOAD: u16 = 10;
-    pub const LIST_GRANTS: u16 = 11;
-    pub const REVOKE_GRANT: u16 = 12;
     pub const CREATE: u16 = 13;
     pub const DESTROY: u16 = 14;
     pub const PING: u16 = 15;
@@ -52,7 +50,6 @@ pub mod server {
     pub const RENEW_ICE: u16 = 18;
     pub const RESTART_ICE: u16 = 19;
     pub const MEASURE: u16 = 20;
-    pub const RELAY_STATUS: u16 = 21;
     pub const ROUTE: u16 = 22;
 }
 /// Functions of an instance: those of spec §23.1.2 and the request of a renderer (spec §31.16).

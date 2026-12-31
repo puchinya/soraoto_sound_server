@@ -1,7 +1,7 @@
 //! The server without a screen, for the tests of this repository and of `soraoto_dsl`. It is not given out.
 //!
 //! It says its address in the first line of the standard output. A line `yes` or `no` in the standard input
-//! answers the site that waits. `--pair` says the address of a QR code, and `--code CODE` registers for the relay.
+//! answers the site that waits, and `revoke ID` takes the permission of a site or a device back. `--pair` says the address of a QR code, and `--code CODE` registers for the relay.
 use server::{News, Options, RunningServer};
 use std::io::{BufRead, Write};
 use tokio::sync::broadcast::error::RecvError;
@@ -34,11 +34,12 @@ async fn main() {
     let answers = app.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            match line.trim() {
-                "yes" => answers.answer_waiting(true),
-                "no" => answers.answer_waiting(false),
-                other => fail(format!("yes or no, not {other}")),
-            };
+            match line.trim().split_once(' ').unwrap_or((line.trim(), "")) {
+                ("yes", "") => drop(answers.answer_waiting(true)),
+                ("no", "") => drop(answers.answer_waiting(false)),
+                ("revoke", id) if !id.is_empty() => answers.revoke(id).unwrap_or_else(|e| fail(e)),
+                _ => fail(format!("yes, no or revoke ID, not {line}")),
+            }
         }
     });
 
