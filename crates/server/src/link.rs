@@ -16,7 +16,7 @@ use std::{
     io,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -108,15 +108,6 @@ pub fn qr(url: &str) -> Vec<Vec<bool>> {
     let dark: Vec<bool> = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
     dark.chunks(code.width()).map(<[bool]>::to_vec).collect()
 }
-/// The same for a terminal, black on white in any theme.
-pub fn qr_text(url: &str) -> String {
-    let mut rows = qr(url);
-    let wide = rows.len() + 4;
-    rows.iter_mut().for_each(|r| *r = [&[false; 2][..], r, &[false; 2]].concat());
-    rows.splice(0..0, [vec![false; wide], vec![false; wide]]);
-    rows.resize(rows.len() + 2 + rows.len() % 2, vec![false; wide]);
-    rows.chunks(2).map(|two| format!("\x1b[30;107m{}\x1b[0m\n", two[0].iter().zip(&two[1]).map(|(a, b)| match (a, b) { (true, true) => '█', (true, false) => '▀', (false, true) => '▄', _ => ' ' }).collect::<String>())).collect()
-}
 
 struct Code {
     secret: [u8; 16],
@@ -148,6 +139,8 @@ pub struct Link {
     pub traffic: Traffic,
     /// The addresses of the broker and of the site.
     place: Mutex<(String, String)>,
+    /// Whether devices may come at all. Without it nothing goes to the broker.
+    on: AtomicBool,
     state: Mutex<State>,
     /// Something about who needs the broker is different.
     changed: Notify,
@@ -159,12 +152,13 @@ pub struct Link {
     drained: Notify,
 }
 impl Link {
-    pub fn new(devices: Devices, traffic: Traffic, broker: String, site: String) -> Self {
+    pub fn new(devices: Devices, traffic: Traffic, broker: String, site: String, on: bool) -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
         Self {
             devices,
             traffic,
             place: Mutex::new((broker, site)),
+            on: AtomicBool::new(on),
             state: Mutex::default(),
             changed: Notify::new(),
             asks,
@@ -192,6 +186,14 @@ impl Link {
         *self.place.lock().unwrap() = (broker, site);
         // The code is for the other site, and what the other broker said is not true here.
         self.want(app, |s| (s.qr, s.hold, s.relay) = (None, None, None));
+    }
+    fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+    /// Lets devices come, or leaves the broker. The lines that are there hear of it from `News::WebRtcOff`.
+    pub fn switch(&self, app: &App, on: bool) {
+        self.on.store(on, Ordering::SeqCst);
+        self.want(app, |s| (s.qr, s.hold) = (None, None));
     }
     fn broker(&self) -> String {
         self.place.lock().unwrap().0.clone()
@@ -223,10 +225,13 @@ impl Link {
         if s.qr.as_ref().is_some_and(|q| q.ends <= now) {
             s.qr = None;
         }
-        !matches!(s.broker, Broker::Replaced | Broker::Moved) && (s.qr.is_some() || s.hold.is_some_and(|h| h > now) || !self.devices.is_empty())
+        self.is_on() && !matches!(s.broker, Broker::Replaced | Broker::Moved) && (s.qr.is_some() || s.hold.is_some_and(|h| h > now) || !self.devices.is_empty())
     }
     /// Shows a new QR code. The last one is worth nothing any more.
     pub fn show_code(&self, app: &App) {
+        if !self.is_on() {
+            return;
+        }
         let code = Code { secret: seal::random(), ends: Instant::now() + QR, until: now() + QR.as_millis() as u64, user: None };
         self.want(app, |s| (s.qr, s.paired) = (Some(code), None));
         // Nothing else says that its time is over.
@@ -249,6 +254,9 @@ impl Link {
     }
 
     async fn ask(&self, app: &App, make: impl FnOnce(oneshot::Sender<Value>) -> Ask) -> Option<Value> {
+        if !self.is_on() {
+            return None;
+        }
         let (to, answer) = oneshot::channel();
         self.state.lock().unwrap().hold = Some(Instant::now() + HOLD);
         let _ = self.asks.send(make(to));
@@ -323,6 +331,11 @@ impl Link {
             return false;
         }
         self.set(app, |s| {
+            // Whoever is here before it is switched off hears of it.
+            good = self.is_on();
+            if !good {
+                return;
+            }
             s.online.retain(|p| p.id != phone.id || {
                 p.over.notify_one();
                 false
@@ -450,13 +463,14 @@ async fn stay(app: Arc<App>) {
         while !link.wanted() {
             let now = link.state.lock().unwrap().broker.clone();
             let taken = matches!(now, Broker::Replaced | Broker::Moved);
+            let silent = taken || !link.is_on();
             if !taken && now != Broker::Off {
                 link.set(&app, |s| s.broker = Broker::Off);
             }
             tokio::select! {
                 _ = link.changed.notified() => {}
                 // Whoever asks without being allowed to connect hears nothing, and so knows it.
-                Some(ask) = asked.recv(), if taken => drop(ask),
+                Some(ask) = asked.recv(), if silent => drop(ask),
             }
         }
         link.set(&app, |s| s.broker = Broker::Connecting);

@@ -22,10 +22,23 @@ pub struct Site {
     #[serde(default)]
     pub used: u64,
 }
+/// The language of the screens. `Auto` is that of the computer.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Auto,
+    Ja,
+    En,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub port: u16,
+    pub language: Language,
+    /// Whether browsers on this computer come in (WebSocket), and devices elsewhere (WebRTC).
+    pub websocket: bool,
+    pub webrtc: bool,
     /// The computer does not fall asleep by itself while the server runs.
     pub keep_awake: bool,
     /// Scans and exposes installed VST3 plugins (off by default).
@@ -47,7 +60,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { port: PORT, keep_awake: false, vst3: false, au: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), development: false, record_days: 90, devices: 2, sound_memory_mb: 500, sites: Vec::new() }
+        Self { port: PORT, language: Language::Auto, websocket: true, webrtc: false, keep_awake: false, vst3: false, au: false, broker: "wss://link.soraoto.app".into(), site: "https://soraoto.app/".into(), development: false, record_days: 90, devices: 2, sound_memory_mb: 500, sites: Vec::new() }
     }
 }
 /// The most devices at once, and the least sound for each of them.
@@ -98,6 +111,24 @@ impl Config {
     }
     pub fn set_port(&self, port: u16) -> io::Result<()> {
         self.change(|s| s.port = port)
+    }
+    pub fn language(&self) -> Language {
+        self.all.lock().unwrap().language
+    }
+    pub fn set_language(&self, language: Language) -> io::Result<()> {
+        self.change(|s| s.language = language)
+    }
+    pub fn websocket(&self) -> bool {
+        self.all.lock().unwrap().websocket
+    }
+    pub fn set_websocket(&self, on: bool) -> io::Result<()> {
+        self.change(|s| s.websocket = on)
+    }
+    pub fn webrtc(&self) -> bool {
+        self.all.lock().unwrap().webrtc
+    }
+    pub fn set_webrtc(&self, on: bool) -> io::Result<()> {
+        self.change(|s| s.webrtc = on)
     }
     pub fn keep_awake(&self) -> bool {
         self.all.lock().unwrap().keep_awake
@@ -243,6 +274,21 @@ mod tests {
         assert!(id.len() == 32 && again.sites()[0].id == id && again.sites()[0].used > 5);
         again.revoke(&id).unwrap();
         assert!(again.sites().is_empty());
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn only_websocket_is_on_at_first() {
+        let file = std::env::temp_dir().join(format!("soraoto_config_test_{}.yaml", random(8)));
+        // A file of an older version does not have them.
+        fs::write(&file, "port: 47810\n").unwrap();
+        let config = Config::open(file.clone()).unwrap();
+        assert!(config.websocket() && !config.webrtc() && config.language() == Language::Auto);
+        config.set_language(Language::En).unwrap();
+        config.set_websocket(false).unwrap();
+        config.set_webrtc(true).unwrap();
+        let again = Config::open(file.clone()).unwrap();
+        assert!(!again.websocket() && again.webrtc() && again.language() == Language::En);
         let _ = fs::remove_file(&file);
     }
 

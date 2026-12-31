@@ -37,9 +37,9 @@ flowchart LR
 
 | 変更すること | 場所 |
 |---|---|
-| 起動と全体の管理、CLI版の引数 | `crates/server/src/lib.rs`、`main.rs` |
+| 起動と全体の管理、起動の引数、受け付け | `crates/server/src/lib.rs` |
 | `config.yaml`と、許可したサイト | `crates/server/src/config.rs` |
-| サイトを許可する画面 | `crates/server/src/door.rs` |
+| 要求の頭の読み取り、許可を待つサイト | `crates/server/src/door.rs` |
 | 音源の一覧、正規ID、スキャンのキャッシュ | `crates/server/src/catalog.rs` |
 | 音源のプロセスの起動と終了 | `crates/server/src/program.rs` |
 | ダウンロード、利用者のファイル、同意した規約 | `crates/server/src/download.rs`、`shelf.rs` |
@@ -54,7 +54,9 @@ flowchart LR
 | トレイのポップアップ、メニュー、設定、ライセンスの表示 | `crates/tray/src/main.rs` |
 | 他のデバイスのウィンドウ（QRコード、中継、記録） | `crates/tray/src/phone.rs` |
 | サーバーとUIのスレッドの橋渡し | `crates/tray/src/service.rs` |
-| ログイン時の起動、URLを開く、クリップボード | `crates/tray/src/system.rs` |
+| 画面の文言とヘルプ（日本語、英語） | `crates/tray/strings/` |
+| 言語の選択と`msg!` | `crates/tray/src/lang.rs` |
+| ログイン時の起動、フォルダを開く、クリップボード | `crates/tray/src/system.rs` |
 
 ### 音源
 
@@ -91,5 +93,7 @@ flowchart LR
 | 部品ごとの試験 | 各ソースの中の`#[test]` |
 | WebSocketで接続した、サーバー全体の試験 | `crates/server/tests/server.rs` |
 | WebRTCで接続した、他のデバイスの試験 | `crates/server/tests/link.rs` |
+
+画面のない試験用のサーバーは`crates/server/src/bin/test-server.rs`にある。
 
 サーバー全体の試験は、試験用の音源`tone`を起動する。`cargo test -p server`だけを動かすときは、先に`cargo build --workspace`をする。

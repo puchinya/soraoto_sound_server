@@ -212,7 +212,9 @@ pub async fn run(app: Arc<App>, peer: Peer, mut to: impl To, mut from: impl From
                 News::Files(plugin) => line.out.send(Message::event(event::FILES, 0, 0, &map! { "plugin" => plugin })),
                 News::Plugins => line.out.send(Message::event(event::PLUGINS, 0, 0, &Value::Null)),
                 News::Revoked(id) if id == line.peer.id => return "revoked",
-                News::Revoked(_) | News::Waiting | News::Connections | News::Awake | News::Link => {}
+                News::WebSocketOff if line.peer.phone.is_none() => return "off",
+                News::WebRtcOff if line.peer.phone.is_some() => return "off",
+                News::WebSocketOff | News::WebRtcOff | News::Revoked(_) | News::Waiting | News::Connections | News::Awake | News::Link => {}
                 News::Shutdown => break,
             }
         }
@@ -272,12 +274,15 @@ async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, 
             let (done, answered) = oneshot::channel();
             let waiting = {
                 let mut w = app.waiting.lock().unwrap();
+                // It was switched off after this line opened, so the user must not be asked.
+                if !app.config.websocket() {
+                    return Err(Failure::new(status::BAD_STATE, "the WebSocket is switched off"));
+                }
                 if w.as_ref().is_some_and(|w| !w.done.is_closed()) {
                     return Err(Failure::new(status::BAD_STATE, "another site waits for the user"));
                 }
                 let made = door::Waiting::new(origin.into(), done);
-                let body = map! { "code" => made.code.as_str(), "url" => format!("http://127.0.0.1:{}/allow", app.port) };
-                eprintln!("{origin} waits: http://127.0.0.1:{}/allow  {}", app.port, made.code);
+                let body = map! { "code" => made.code.as_str() };
                 *w = Some(made);
                 Message::event(event::WAITING, 0, m.call, &body)
             };

@@ -101,6 +101,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>ja</string>
+        <string>en</string>
+    </array>
     <key>CFBundleName</key>
     <string>SoraotoSoundServer</string>
     <key>CFBundlePackageType</key>
@@ -112,7 +117,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>スマホと直接つなぐために使います。許可しないと、同じネットワークのスマホとも中継が必要になることがあります。</string>
+    <string>他のデバイスと直接接続するために使用します。許可しないと、同じネットワークのデバイスとも中継が必要になることがあります。</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -120,6 +125,15 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+# The system shows this text itself, so it cannot come from crates/tray/strings.
+mkdir -p "$APP_DIR/Contents/Resources/ja.lproj" "$APP_DIR/Contents/Resources/en.lproj"
+cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" <<'EOF2'
+"NSLocalNetworkUsageDescription" = "他のデバイスと直接接続するために使用します。許可しないと、同じネットワークのデバイスとも中継が必要になることがあります。";
+EOF2
+cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF2'
+"NSLocalNetworkUsageDescription" = "Used to connect directly to other devices. Without it, even devices in the same network may need the relay.";
+EOF2
 
 # Strip any extended attributes (e.g. Finder info / quarantine) before signing.
 xattr -cr "$APP_DIR"
