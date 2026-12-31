@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 server.workspace = true
+sys-locale = "0.3"
 tokio = { version = "1", features = ["sync", "time"] }
 elwindui-custom-controls = { git = "https://github.com/puchinya/elwindui.git", rev = "9c21d87b2cdb2a66b16a2fbe55add34aedca8340" }
 

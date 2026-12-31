@@ -1,4 +1,4 @@
-//! OS utilities for opening paths/URLs, clipboard copy, and login item registration (macOS LaunchAgent / Windows Run registry).
+//! OS utilities for opening paths, clipboard copy, and login item registration (macOS LaunchAgent / Windows Run registry).
 
 use server::Options;
 use std::io::Write;
@@ -11,29 +11,6 @@ pub const WINDOWS_RUN_VALUE_NAME: &str = "SoraotoSoundServer";
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-pub fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open").arg(url).spawn().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = url;
-        Err("unsupported platform".to_string())
-    }
-}
 
 pub fn open_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]

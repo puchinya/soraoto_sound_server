@@ -2,6 +2,7 @@
 //! It is a window of its own, as the popup goes when the user looks at anything else.
 use crate::{
     hide_from_dock, send_command,
+    lang::msg,
     service::{Command, UiSnapshot},
     system,
     with_runtime,
@@ -36,7 +37,7 @@ fn date(ms: u64) -> Option<DateTime<Local>> {
     DateTime::<Utc>::from_timestamp_millis(ms as i64).map(|t| t.with_timezone(&Local))
 }
 fn day(ms: u64) -> String {
-    date(ms).map(|t| format!("{}月{}日", t.month(), t.day())).unwrap_or_default()
+    date(ms).map(|t| msg!("day", month: t.month(), day: t.day(), name: t.format("%b"))).unwrap_or_default()
 }
 /// When the month of the relay began that is now.
 fn period(now: DateTime<Utc>) -> u64 {
@@ -53,25 +54,26 @@ fn ways<'a>(all: impl Iterator<Item = &'a Record>) -> String {
         direct += sum(r.direct);
         relay += sum(r.relay);
     }
-    format!("{}(同じLAN {}、直接 {}、中継 {})", size(lan + direct + relay), size(lan), size(direct), size(relay))
+    msg!("ways", all: size(lan + direct + relay), lan: size(lan), direct: size(direct), relay: size(relay))
 }
 fn record_title(r: &Record) -> String {
     let (Some(a), Some(b)) = (date(r.began), date(r.until)) else { return r.name.clone() };
-    format!("{}〜{} {}", a.format("%-m/%-d %H:%M"), b.format("%H:%M"), r.name)
+    format!("{} – {} {}", a.format("%-m/%-d %H:%M"), b.format("%H:%M"), r.name)
 }
 fn record_detail(r: &Record, online: bool) -> String {
-    let way = |name: &str, b: Bytes| (b != Bytes::default()).then(|| format!("{name}: 送信 {}・受信 {}", size(b.sent), size(b.received)));
-    let mut parts: Vec<String> = [way("同じLAN", r.lan), way("直接", r.direct), way("中継", r.relay)].into_iter().flatten().collect();
+    let way = |name: String, b: Bytes| (b != Bytes::default()).then(|| msg!("way", name: name, sent: size(b.sent), received: size(b.received)));
+    let mut parts: Vec<String> = [way(msg!("way-lan"), r.lan), way(msg!("way-direct"), r.direct), way(msg!("way-relay"), r.relay)].into_iter().flatten().collect();
     parts.push(
         match r.end.as_deref() {
-            None if online => "接続中",
-            None => "記録は途中まで",
-            Some("silent") => "応答がなくなった",
-            Some("broken") => "データが壊れていた",
-            Some("revoked") => "許可を解除した",
-            Some("stopped") => "サーバーを止めた",
-            Some("replaced") => "同じデバイスが再接続した",
-            Some(_) => "切断した",
+            None if online => msg!("badge-connected"),
+            None => msg!("end-partial"),
+            Some("silent") => msg!("end-silent"),
+            Some("broken") => msg!("end-broken"),
+            Some("revoked") => msg!("end-revoked"),
+            Some("stopped") => msg!("end-stopped"),
+            Some("off") => msg!("end-off"),
+            Some("replaced") => msg!("end-replaced"),
+            Some(_) => msg!("end-other"),
         }
         .into(),
     );
@@ -79,50 +81,56 @@ fn record_detail(r: &Record, online: bool) -> String {
 }
 /// Why devices cannot use the relay, in words for the user.
 fn relay_line(relay: Option<&RelayStatus>) -> String {
-    let Some(relay) = relay else { return "状態はまだ確認していません".into() };
+    let Some(relay) = relay else { return msg!("relay-unchecked") };
     match relay.reason.as_deref() {
-        None => "使用できます",
-        Some("none") => "登録コードがありません。直接接続できる場合は、コードがなくても使用できます",
-        Some("code") => "この登録コードの今月の上限に達しました。直接接続できる場合は使用できます",
-        Some("total") => "全体の今月の上限に達しました。直接接続できる場合は使用できます",
-        Some("stopped") => "この登録コードは止められています",
-        Some("unknown") => "使用量を確認できないため、現在は使用できません",
-        Some("many") => "短い間に何度も求めました。少し待ってください",
-        Some(_) => "中継サービスに接続できません",
+        None => msg!("relay-ok"),
+        Some("none") => msg!("relay-none"),
+        Some("code") => msg!("relay-code"),
+        Some("total") => msg!("relay-total"),
+        Some("stopped") => msg!("relay-stopped"),
+        Some("unknown") => msg!("relay-unknown"),
+        Some("many") => msg!("relay-many"),
+        Some(_) => msg!("relay-unreachable"),
     }
     .into()
 }
 fn usage_line(relay: Option<&RelayStatus>) -> String {
-    relay.and_then(|r| r.usage).map(|u| format!("中継(TURN)の今月の使用量(推計): {} / 上限 {}。{}に数え直します", size(u.used), size(u.cap), day(u.until))).unwrap_or_default()
+    relay.and_then(|r| r.usage).map(|u| msg!("usage", used: size(u.used), cap: size(u.cap), date: day(u.until))).unwrap_or_default()
 }
 pub fn code_line(answer: &Result<(), String>) -> String {
     match answer.as_ref().map_err(String::as_str) {
-        Ok(()) => "登録コードを登録しました",
-        Err("wrong") => "登録コードが違います",
-        Err("expired") => "この登録コードは期限が切れています",
-        Err("many") => "何度も間違えたため、しばらく登録できません",
-        Err(_) => "仲介サーバーに接続できません",
+        Ok(()) => msg!("code-ok"),
+        Err("wrong") => msg!("code-wrong"),
+        Err("expired") => msg!("code-expired"),
+        Err("many") => msg!("code-many"),
+        Err(_) => msg!("broker-unreachable"),
     }
     .into()
 }
 /// What the user has to know about the broker. The second part tells whether they can connect again.
 fn broker_line(link: &LinkInfo) -> (String, bool) {
     match &link.broker {
-        Broker::Moved => ("登録コードが他のコンピューターで使用されたため、切断しました。".into(), true),
-        Broker::Replaced => ("別の音源サーバーが同じ設定で接続したため、切断しました。".into(), true),
-        Broker::Lost(_) => ("仲介サーバーに接続できません。自動で再接続しています。".into(), false),
-        Broker::Connecting if link.qr.is_some() => ("仲介サーバーに接続しています...".into(), false),
+        Broker::Moved => (msg!("broker-moved"), true),
+        Broker::Replaced => (msg!("broker-replaced"), true),
+        Broker::Lost(_) => (msg!("broker-lost"), false),
+        Broker::Connecting if link.qr.is_some() => (msg!("broker-connecting"), false),
         _ => (String::new(), false),
     }
 }
 /// One line for the popup.
-pub fn summary(link: &LinkInfo) -> String {
+pub fn summary(link: &LinkInfo, webrtc: bool) -> String {
+    if !webrtc {
+        return match link.devices.len() {
+            0 => msg!("webrtc-is-off"),
+            n => msg!("webrtc-is-off-devices", n: n),
+        };
+    }
     let online = link.devices.iter().filter(|d| d.online).count();
     match (&link.broker, link.devices.len()) {
-        (Broker::Moved | Broker::Replaced, _) => "他のコンピューターで使用中のため、切断しました".into(),
-        (_, 0) => "登録済みのデバイスはありません".into(),
-        (_, n) if online > 0 => format!("登録済みのデバイス: {n}台(接続中 {online}台)"),
-        (_, n) => format!("登録済みのデバイス: {n}台"),
+        (Broker::Moved | Broker::Replaced, _) => msg!("used-elsewhere"),
+        (_, 0) => msg!("no-devices"),
+        (_, n) if online > 0 => msg!("devices-online", n: n, online: online),
+        (_, n) => msg!("devices-all", n: n),
     }
 }
 /// The picture with its white edge, and its width on the screen.
@@ -184,12 +192,16 @@ mod record_item_view_model {
 mod phone_view_model {
     use super::{
         Brush, BrushStyle, Color, Command, DeviceItemViewModel, ImageSource, RECORDS, RecordItemViewModel, UiSnapshot, Utc, broker_line, day, period, picture, record_detail, record_title,
-        relay_line, send_command, usage_line, ways,
+        msg, relay_line, send_command, usage_line, ways,
     };
 
     struct PhoneViewModel {
         #[observable(default = false)]
-        is_running: bool,
+        can_use: bool,
+
+        // The server runs, but without WebRTC.
+        #[observable(default = false)]
+        is_off: bool,
 
         #[observable(default = false)]
         has_paired: bool,
@@ -270,10 +282,12 @@ mod phone_view_model {
     impl PhoneViewModel {
         fn apply(&self, snap: &UiSnapshot) {
             let link = &snap.link;
-            is_running = snap.phase == crate::service::ServerPhase::Running;
+            let running = snap.phase == crate::service::ServerPhase::Running;
+            can_use = running && snap.webrtc;
+            is_off = running && !snap.webrtc;
             if let Some((id, name)) = &link.paired {
                 paired_id = id.clone();
-                paired_text = format!("新しいデバイスを登録しました: {name}");
+                paired_text = msg!("paired", name: name);
             }
             has_paired = link.paired.is_some();
             advise_awake = link.advise_awake && !snap.keep_awake;
@@ -303,7 +317,7 @@ mod phone_view_model {
 
             let first = period(Utc::now());
             let month: Vec<_> = snap.records.iter().filter(|r| r.until >= first).collect();
-            total_text = format!("{}から: {}", day(first), ways(month.iter().copied()));
+            total_text = msg!("since", date: day(first), data: ways(month.iter().copied()));
 
             let was = devices.clone();
             for (i, d) in link.devices.iter().enumerate() {
@@ -314,10 +328,10 @@ mod phone_view_model {
                     devices.push(created.clone());
                     created
                 };
-                let state = if d.online { "接続中".to_string() } else { format!("最後に使った日: {}", day(d.used)) };
+                let state = if d.online { msg!("badge-connected") } else { msg!("last-used", date: day(d.used)) };
                 item.set_id(d.id.clone());
                 item.set_title(d.name.clone());
-                item.set_detail(format!("{state} / 今月 {}", ways(month.iter().copied().filter(|r| r.device == d.id))));
+                item.set_detail(msg!("this-month", state: state, data: ways(month.iter().copied().filter(|r| r.device == d.id))));
             }
             while devices.len() > link.devices.len() {
                 let last = devices.len() - 1;
@@ -355,6 +369,9 @@ mod phone_view_model {
         fn reconnect(&self) {
             send_command(Command::Reconnect);
         }
+        fn switch_on(&self) {
+            send_command(Command::WebRtc(true));
+        }
         fn keep_awake(&self) {
             send_command(Command::KeepAwake(true));
             send_command(Command::SeenPhone);
@@ -371,12 +388,12 @@ mod phone_view_model {
                 return;
             }
             code_input = String::new();
-            note = "確認しています...".to_string();
+            note = msg!("checking");
             has_note = true;
             send_command(Command::RegisterCode(code));
         }
         fn check(&self) {
-            note = "確認しています...".to_string();
+            note = msg!("checking");
             has_note = true;
             send_command(Command::CheckRelay);
         }
@@ -412,7 +429,7 @@ struct DeviceRow {
         Button {
             Grid::column: 1
             vertical_alignment: VerticalAlignment::Center
-            text: "許可を解除"
+            text: t!("revoke")
             role: elwindui::core::ui::ButtonRole::Destructive
             on_click: item.revoke
         }
@@ -463,7 +480,7 @@ pub struct PhoneWindow {
     body: view! {
         on_unmount: { on_unmount(); }
 
-        title: "SoraotoSoundServer — デバイスを追加"
+        title: t!("title-devices")
         width: 460.0
         height: 660.0
         content: Grid {
@@ -496,7 +513,7 @@ pub struct PhoneWindow {
                                     text_wrapping: TextWrapping::Wrap
                                 }
                                 TextBlock {
-                                    text: "このデバイスは、外出先からもこのコンピューターの音源を使用できます。心当たりがない場合は、許可を解除してください。"
+                                    text: t!("paired-note")
                                     font_size: 11.5
                                     opacity: 0.75
                                     text_wrapping: TextWrapping::Wrap
@@ -504,7 +521,7 @@ pub struct PhoneWindow {
                                 HorizontalLayout {
                                     spacing: 8.0
                                     Button {
-                                        text: "許可を解除"
+                                        text: t!("revoke")
                                         role: elwindui::core::ui::ButtonRole::Destructive
                                         on_click: vm.revoke_paired
                                     }
@@ -532,14 +549,43 @@ pub struct PhoneWindow {
                                 spacing: 8.0
 
                                 TextBlock {
-                                    text: "スリープ中は、他のデバイスから接続できません。サーバーの起動中は、スリープを防止できます。"
+                                    text: t!("sleep-note")
                                     font_size: 11.5
                                     text_wrapping: TextWrapping::Wrap
                                 }
                                 HorizontalLayout {
                                     Button {
-                                        text: "起動中はスリープを防止"
+                                        text: t!("awake")
                                         on_click: vm.keep_awake
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if vm.is_off {
+                        Grid {
+                            columns: vec![GridLength::Star(1.0)]
+
+                            Rectangle {
+                                fill: vm.notice_fill
+                                stroke: vm.notice_border
+                                stroke_width: 1.0
+                                corner_radius: 8.0
+                            }
+                            VerticalLayout {
+                                margin: 12.0
+                                spacing: 8.0
+
+                                TextBlock {
+                                    text: t!("webrtc-off-note")
+                                    font_size: 11.5
+                                    text_wrapping: TextWrapping::Wrap
+                                }
+                                HorizontalLayout {
+                                    Button {
+                                        text: t!("webrtc-switch-on")
+                                        on_click: vm.switch_on
                                     }
                                 }
                             }
@@ -557,7 +603,7 @@ pub struct PhoneWindow {
                             if vm.can_reconnect {
                                 HorizontalLayout {
                                     Button {
-                                        text: "このコンピューターで再接続"
+                                        text: t!("reconnect")
                                         on_click: vm.reconnect
                                     }
                                 }
@@ -576,20 +622,20 @@ pub struct PhoneWindow {
                                 horizontal_alignment: HorizontalAlignment::Center
                             }
                             TextBlock {
-                                text: "追加するデバイスのカメラで読み取ってください。有効期限は5分で、1台だけ登録できます。"
+                                text: t!("qr-note")
                                 font_size: 11.5
                                 opacity: 0.75
                                 text_wrapping: TextWrapping::Wrap
                             }
                             TextBlock {
-                                text: "他の人に見せないでください。"
+                                text: t!("qr-secret")
                                 font_size: 11.5
                                 opacity: 0.75
                                 text_wrapping: TextWrapping::Wrap
                             }
                             Button {
                                 horizontal_alignment: HorizontalAlignment::Center
-                                text: "QRコードを非表示"
+                                text: t!("qr-hide")
                                 on_click: vm.hide_code
                             }
                         }
@@ -597,15 +643,15 @@ pub struct PhoneWindow {
                         VerticalLayout {
                             spacing: 8.0
                             TextBlock {
-                                text: "スマートフォンなどのWeb Playerから、外出先でもこのコンピューターの音源を使用できます。"
+                                text: t!("devices-note")
                                 font_size: 12.0
                                 text_wrapping: TextWrapping::Wrap
                             }
                             HorizontalLayout {
                                 Button {
-                                    text: "QRコードを表示"
+                                    text: t!("qr-show")
                                     role: elwindui::core::ui::ButtonRole::Primary
-                                    enabled: vm.is_running
+                                    enabled: vm.can_use
                                     on_click: vm.show_code
                                 }
                             }
@@ -618,7 +664,7 @@ pub struct PhoneWindow {
                     }
 
                     TextBlock {
-                        text: "登録済みのデバイス"
+                        text: t!("registered-devices")
                         font_size: 12.5
                         font_weight: FontWeight::SEMI_BOLD
                     }
@@ -633,7 +679,7 @@ pub struct PhoneWindow {
                         }
                     } else {
                         TextBlock {
-                            text: "まだありません"
+                            text: t!("none-yet")
                             font_size: 12.0
                             opacity: 0.65
                         }
@@ -645,9 +691,10 @@ pub struct PhoneWindow {
                     }
 
                     TextBlock {
-                        text: "中継(TURN。直接接続できないときに使用します。上限があるのは中継だけです)"
+                        text: t!("relay-title")
                         font_size: 12.5
                         font_weight: FontWeight::SEMI_BOLD
+                        text_wrapping: TextWrapping::Wrap
                     }
                     TextBlock {
                         text: vm.relay_text
@@ -669,21 +716,21 @@ pub struct PhoneWindow {
                             text <=> vm.code_input
                             Grid::column: 0
                             vertical_alignment: VerticalAlignment::Center
-                            placeholder: "登録コード"
+                            placeholder: t!("access-code")
                             max_length: Some(64)
                         }
                         Button {
                             Grid::column: 1
                             vertical_alignment: VerticalAlignment::Center
-                            text: "登録"
-                            enabled: vm.is_running
+                            text: t!("register")
+                            enabled: vm.can_use
                             on_click: vm.register
                         }
                         Button {
                             Grid::column: 2
                             vertical_alignment: VerticalAlignment::Center
-                            text: "状態を確認"
-                            enabled: vm.is_running
+                            text: t!("check")
+                            enabled: vm.can_use
                             on_click: vm.check
                         }
                     }
@@ -702,7 +749,7 @@ pub struct PhoneWindow {
                     }
 
                     TextBlock {
-                        text: "接続履歴(このコンピューターだけに保存されます)"
+                        text: t!("history")
                         font_size: 12.5
                         font_weight: FontWeight::SEMI_BOLD
                     }
@@ -763,11 +810,12 @@ mod tests {
         assert!(usage_line(Some(&relay)).starts_with("中継(TURN)の今月の使用量(推計): 1.20 GB / 上限 10.00 GB。3月2"));
         assert_eq!(relay_line(Some(&relay)), "使用できます");
         let mut link = LinkInfo::default();
-        assert_eq!(summary(&link), "登録済みのデバイスはありません");
+        assert_eq!(summary(&link, false), "WebRTCはオフです");
+        assert_eq!(summary(&link, true), "登録済みのデバイスはありません");
         link.devices.push(DeviceInfo { id: "a".into(), name: "iPhone".into(), added: 1, used: noon, online: true });
-        assert_eq!(summary(&link), "登録済みのデバイス: 1台(接続中 1台)");
+        assert_eq!(summary(&link, true), "登録済みのデバイス: 1台(接続中 1台)");
         link.broker = Broker::Moved;
-        assert!(broker_line(&link).1 && summary(&link).contains("切断"));
+        assert!(broker_line(&link).1 && summary(&link, true).contains("切断"));
         let r = Record { device: "a".into(), name: "iPhone".into(), began: noon, until: noon + 60_000, end: None, lan: Bytes { sent: 2_000_000, received: 1000 }, ..Default::default() };
         assert_eq!(record_detail(&r, true), "同じLAN: 送信 2.0 MB・受信 1.0 KB / 接続中");
         assert_eq!(ways([&r, &r].into_iter()), "4.0 MB(同じLAN 4.0 MB、直接 0、中継 0)");

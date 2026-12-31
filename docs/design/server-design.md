@@ -4,13 +4,13 @@
 
 ## 1. 構成
 
-サーバーは、ライブラリ（`crates/server`）とする。トレイ版とCLI版は、どちらも同じプロセスの中で`RunningServer`を動かす。
+サーバーは、ライブラリ（`crates/server`）とする。トレイと試験用のサーバー（`test-server`）は、どちらも同じプロセスの中で`RunningServer`を動かす。
 
 ```mermaid
 flowchart TB
-    Tray["トレイ版 / CLI版"] --> Running["RunningServer（lib.rs）"]
+    Tray["トレイ / test-server"] --> Running["RunningServer（lib.rs）"]
     Running --> App["App: 共有する状態"]
-    Running --> Door["door.rs<br/>/allow"]
+    Running --> Door["door.rs<br/>要求の頭"]
     Running --> Ws["WebSocketの回線"]
     Link["link.rs<br/>他のデバイス"] --> Rtc["rtc.rs<br/>WebRTCの回線"]
     Ws --> Line["line.rs"]
@@ -34,19 +34,15 @@ flowchart TB
 
 ## 2. 受け付け
 
-HTTPのライブラリは使わず、要求の頭だけを読む。答えるのが`/allow`とWebSocketの2つだけで、受け付ける形を狭くできるためである。
+HTTPのライブラリは使わず、要求の頭だけを読む。答えるのがWebSocketだけで、受け付ける形を狭くできるためである。
 
 1. 頭の大きさと時間を確かめる。
 2. `Host`を確かめる。DNSリバインディングで、ほかのサイトから届くのを防ぐ。
 3. パスで分ける。
 
-`/allow`は次で守る。
+WebSocketをオフにしても、ポートは開いたままにし、受け付けた接続をすぐに閉じる。ポートは2つ目のサーバーを止める役も持ち、放すとデバイスの登録とスキャンのキャッシュを2つのサーバーが書き換えるためである。
 
-| 守ること | 方法 |
-|---|---|
-| ほかのサイトへの埋め込み | `frame-ancestors 'none'`と`X-Frame-Options: DENY` |
-| ほかのサイトからの送信 | `Origin`と`Sec-Fetch-Site`の確認、画面ごとに1度だけ使える値 |
-| スクリプトの差し込み | `default-src 'none'`の下で、スクリプトを使わない |
+許可の画面はHTTPで出さない。ほかのサイトやプログラムから許可の操作に届く口をなくし、答えをトレイの操作だけに限るためである。
 
 ## 3. 接続（`line.rs`）
 

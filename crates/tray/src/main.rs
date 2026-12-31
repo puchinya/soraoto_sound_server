@@ -8,6 +8,7 @@
 #![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]
 
 mod icon;
+mod lang;
 mod phone;
 mod service;
 mod system;
@@ -19,7 +20,8 @@ use elwindui::core::reactive::Subscription;
 use elwindui::core::theme::BrushStyle;
 use elwindui::core::ui::{TrayIconExt, WindowExt, WindowLifecycleHost};
 use icon::TrayVisualState;
-use server::Options;
+use lang::msg;
+use server::{Options, config::Language};
 use service::{Command, ServerPhase, UiSnapshot};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -33,6 +35,7 @@ struct TrayRuntime {
     quitting: bool,
     approval_window: Option<(String, Rc<ApprovalWindow>)>,
     license_window: Option<Rc<LicenseWindow>>,
+    help_window: Option<Rc<HelpWindow>>,
     phones: Rc<phone::PhoneViewModel>,
     phone_window: Option<Rc<phone::PhoneWindow>>,
     _subscriptions: Vec<Subscription>,
@@ -115,13 +118,13 @@ fn plugin_dot_brush(state: &str) -> BrushStyle {
     BrushStyle::Value(Brush::Solid(color))
 }
 
-fn plugin_state_label(state: &str) -> &'static str {
+fn plugin_state_label(state: &str) -> String {
     match state {
-        "running" => "稼働中",
-        "ready" => "待機中",
-        "stopped" => "停止中",
-        "broken" => "エラー",
-        _ => "不明",
+        "running" => msg!("state-running"),
+        "ready" => msg!("state-ready"),
+        "stopped" => msg!("state-stopped"),
+        "broken" => msg!("state-broken"),
+        _ => msg!("state-unknown"),
     }
 }
 
@@ -158,11 +161,11 @@ impl PluginKind {
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Self::Builtin => "内蔵",
-            Self::Au => "AU",
-            Self::Vst3 => "VST3",
+            Self::Builtin => msg!("builtin"),
+            Self::Au => "AU".into(),
+            Self::Vst3 => "VST3".into(),
         }
     }
 
@@ -231,19 +234,19 @@ fn count_plugins(all: &[server::PluginInfo]) -> (usize, usize, usize, usize, usi
 fn format_plugin_summary(all: &[server::PluginInfo]) -> String {
     let (total, builtin, au, vst3, _) = count_plugins(all);
     if total == 0 {
-        return "0件".to_string();
+        return msg!("none-count");
     }
     let active = all.iter().filter(|p| p.state == "running").count();
     if au == 0 && vst3 == 0 {
         return if active > 0 {
-            format!("全 {total}件・稼働中 {active}")
+            msg!("total-running", total: total, active: active)
         } else {
-            format!("全 {total}件")
+            msg!("total", total: total)
         };
     }
     let mut parts = Vec::new();
     if builtin > 0 {
-        parts.push(format!("内蔵 {builtin}"));
+        parts.push(msg!("builtin-count", builtin: builtin));
     }
     if au > 0 {
         parts.push(format!("AU {au}"));
@@ -253,10 +256,14 @@ fn format_plugin_summary(all: &[server::PluginInfo]) -> String {
     }
     let breakdown = parts.join(" / ");
     if active > 0 {
-        format!("全 {total}件（{breakdown}・稼働中 {active}）")
+        msg!("breakdown-running", total: total, breakdown: breakdown, active: active)
     } else {
-        format!("全 {total}件（{breakdown}）")
+        msg!("breakdown", total: total, breakdown: breakdown)
     }
+}
+
+fn format_choice(active: bool, label: &str) -> String {
+    if active { format!("● {label}") } else { label.to_string() }
 }
 
 fn format_filter_button(active: bool, label: &str, count: usize) -> String {
@@ -293,7 +300,7 @@ fn filter_and_sort_plugins<'a>(
             p.name.to_lowercase().contains(&q)
                 || p.id.as_deref().is_some_and(|id| id.to_lowercase().contains(&q))
                 || kind.label().to_lowercase().contains(&q)
-                || plugin_state_label(&p.state).contains(&q)
+                || plugin_state_label(&p.state).to_lowercase().contains(&q)
         })
         .collect();
 
@@ -315,30 +322,30 @@ fn format_home_display(home: &std::path::Path) -> String {
     }
 }
 
-fn parse_port_input(raw: &str) -> Result<u16, &'static str> {
+fn parse_port_input(raw: &str) -> Result<u16, String> {
     let trimmed = raw.trim();
     match trimmed.parse::<u16>() {
         Ok(port) if port > 0 => Ok(port),
-        _ => Err("ポート番号は 1〜65535 で入力してください"),
+        _ => Err(msg!("port-range")),
     }
 }
 
 fn parse_sound_memory(raw: &str, most: u64) -> Result<u64, String> {
     let least = server::config::LEAST_MEMORY;
-    raw.trim().parse().ok().filter(|mb| (least..=most).contains(mb)).ok_or_else(|| format!("音のメモリは {least}〜{most} MB で入力してください"))
+    raw.trim().parse().ok().filter(|mb| (least..=most).contains(mb)).ok_or_else(|| msg!("memory-range", least: least, most: most))
 }
 
 fn devices_line(devices: usize) -> String {
-    format!("{devices}台")
+    msg!("devices-count", devices: devices)
 }
 
 fn sound_memory_line(most: u64) -> String {
-    format!("生成した音声を、デバイスごとにこの容量まで圧縮して保持します（{}〜{most} MB）。ディスクには保存しません", server::config::LEAST_MEMORY)
+    msg!("memory-note", least: server::config::LEAST_MEMORY, most: most)
 }
 
 fn format_connections(connections: &[String]) -> String {
     if connections.is_empty() {
-        return "接続中のサイト: なし".to_string();
+        return msg!("connected-none");
     }
     let mut unique: Vec<&str> = Vec::new();
     for origin in connections {
@@ -346,7 +353,7 @@ fn format_connections(connections: &[String]) -> String {
             unique.push(origin.as_str());
         }
     }
-    format!("接続中: {}件 ({})", connections.len(), unique.join(", "))
+    msg!("connected-list", count: connections.len(), sites: unique.join(", "))
 }
 
 #[elwindui::viewmodel]
@@ -405,7 +412,7 @@ mod tray_view_model {
         SiteItemViewModel, TrayVisualState, UiSnapshot, close_approval_window, count_plugins,
         current_home, current_options, filter_and_sort_plugins, format_connections,
         format_filter_button, format_home_display, format_plugin_row_detail, format_plugin_summary,
-        devices_line, format_plugin_title, icon, parse_port_input, parse_sound_memory, sound_memory_line, plugin_dot_brush, request_quit, send_command,
+        devices_line, format_plugin_title, icon, parse_port_input, parse_sound_memory, sound_memory_line, plugin_dot_brush, Language, format_choice, front_approval_window, msg, show_help, request_quit, send_command,
         show_licenses, show_phones, status_dot_brush, system, update_runtime_home,
         with_switch_sync_guard,
     };
@@ -417,19 +424,19 @@ mod tray_view_model {
         #[observable(default = status_dot_brush(TrayVisualState::Starting))]
         status_dot: BrushStyle,
 
-        #[observable(default = String::from("SoraotoSoundServer — 起動中"))]
+        #[observable(default = msg!("tip-starting"))]
         tooltip_text: String,
 
-        #[observable(default = String::from("起動中..."))]
+        #[observable(default = msg!("starting"))]
         status_badge: String,
 
-        #[observable(default = String::from("起動中..."))]
+        #[observable(default = msg!("starting"))]
         status_line: String,
 
         #[observable(default = String::from("ws://127.0.0.1:47810/v1"))]
         endpoint_text: String,
 
-        #[observable(default = String::from("接続中のサイト: なし"))]
+        #[observable(default = msg!("connected-none"))]
         connection_line: String,
 
         #[observable(default = false)]
@@ -453,16 +460,13 @@ mod tray_view_model {
         #[observable(default = String::new())]
         waiting_code: String,
 
-        #[observable(default = String::new())]
-        waiting_url: String,
-
         #[observable(default = Vec::new())]
         plugins: Vec<PluginItemViewModel>,
 
         #[observable(default = None)]
         all_plugins: Option<PluginCatalog>,
 
-        #[observable(default = String::from("0件"))]
+        #[observable(default = msg!("none-count"))]
         plugin_summary: String,
 
         #[observable(default = false)]
@@ -483,16 +487,16 @@ mod tray_view_model {
         #[observable(default = String::new())]
         more_plugins_label: String,
 
-        #[observable(default = String::from("プラグインが見つかりません"))]
+        #[observable(default = msg!("no-plugins"))]
         plugin_empty_message: String,
 
-        #[observable(default = String::from("● すべて (0)"))]
+        #[observable(default = msg!("filter-all-zero"))]
         filter_all_label: String,
 
-        #[observable(default = String::from("稼働中 (0)"))]
+        #[observable(default = msg!("filter-running-zero"))]
         filter_running_label: String,
 
-        #[observable(default = String::from("内蔵 (0)"))]
+        #[observable(default = msg!("filter-builtin-zero"))]
         filter_builtin_label: String,
 
         #[observable(default = String::from("VST3 (0)"))]
@@ -556,6 +560,24 @@ mod tray_view_model {
         #[observable(default = false)]
         development: bool,
 
+        #[observable(default = String::new())]
+        language_auto_label: String,
+
+        #[observable(default = String::new())]
+        language_ja_label: String,
+
+        #[observable(default = String::new())]
+        language_en_label: String,
+
+        #[observable(default = true)]
+        websocket_on: bool,
+
+        #[observable(default = false)]
+        webrtc_on: bool,
+
+        #[computed(expr = is_running && websocket_on)]
+        can_copy: bool,
+
         #[observable(default = false)]
         vst3_enabled: bool,
 
@@ -565,27 +587,27 @@ mod tray_view_model {
         #[observable(default = cfg!(target_os = "macos"))]
         supports_au: bool,
 
-        #[observable(default = String::from("右クリックでメニュー表示"))]
+        #[observable(default = msg!("right-click"))]
         footer_message: String,
 
         #[computed(expr = if is_running {
-            String::from("サーバーを停止")
+            msg!("server-stop")
         } else {
-            String::from("サーバーを開始")
+            msg!("server-start")
         })]
         start_stop_label: String,
 
         #[computed(expr = if login_item_enabled {
-            String::from("✓ ログイン時に起動")
+            msg!("login-on")
         } else {
-            String::from("ログイン時に起動")
+            msg!("login")
         })]
         login_item_label: String,
 
         #[computed(expr = if keep_awake {
-            String::from("✓ 起動中はスリープを防止")
+            msg!("awake-on")
         } else {
-            String::from("起動中はスリープを防止")
+            msg!("awake")
         })]
         keep_awake_label: String,
 
@@ -634,12 +656,12 @@ mod tray_view_model {
                 ServerPhase::Starting => (
                     TrayVisualState::Starting,
                     false,
-                    "起動中...".to_string(),
-                    "起動中...".to_string(),
-                    "接続準備中...".to_string(),
+                    msg!("starting"),
+                    msg!("starting"),
+                    msg!("preparing"),
                     false,
                     String::new(),
-                    "SoraotoSoundServer — 起動中".to_string(),
+                    msg!("tip-starting"),
                 ),
                 ServerPhase::Running => {
                     let port = snap.port.unwrap_or(server::config::PORT);
@@ -652,16 +674,16 @@ mod tray_view_model {
                         TrayVisualState::RunningIdle
                     };
                     let badge = if snap.waiting.is_some() {
-                        "許可待ち".to_string()
+                        msg!("badge-waiting")
                     } else if !snap.connections.is_empty() {
-                        "接続中".to_string()
+                        msg!("badge-connected")
                     } else {
-                        "稼働中".to_string()
+                        msg!("state-running")
                     };
                     let tip = if let Some(w) = &snap.waiting {
-                        format!("SoraotoSoundServer (:{port}) — 許可待ち: {} ({})", w.origin, w.code)
+                        msg!("tip-waiting", port: port, site: w.origin, code: w.code)
                     } else if !snap.connections.is_empty() {
-                        format!("SoraotoSoundServer (:{port}) — 接続中 {}件", snap.connections.len())
+                        msg!("tip-connected", port: port, count: snap.connections.len())
                     } else {
                         format!("SoraotoSoundServer ({ws_url})")
                     };
@@ -669,7 +691,7 @@ mod tray_view_model {
                         visual,
                         true,
                         badge,
-                        format!("● 稼働中: {ws_url}"),
+                        msg!("status-running", ws_url: ws_url),
                         ws_url,
                         false,
                         String::new(),
@@ -679,22 +701,22 @@ mod tray_view_model {
                 ServerPhase::Stopped => (
                     TrayVisualState::Stopped,
                     false,
-                    "停止中".to_string(),
-                    "○ 停止中".to_string(),
-                    "サーバーは停止しています".to_string(),
+                    msg!("state-stopped"),
+                    msg!("status-stopped"),
+                    msg!("server-is-stopped"),
                     false,
                     String::new(),
-                    "SoraotoSoundServer — 停止中".to_string(),
+                    msg!("tip-stopped"),
                 ),
                 ServerPhase::Error(msg) => (
                     TrayVisualState::Error,
                     false,
-                    "起動エラー".to_string(),
-                    "× 起動エラー".to_string(),
-                    "待ち受けに失敗しました".to_string(),
+                    msg!("start-error"),
+                    msg!("status-start-error"),
+                    msg!("listen-failed"),
                     true,
                     msg.clone(),
-                    format!("SoraotoSoundServer — エラー: {msg}"),
+                    msg!("tip-error", msg: msg),
                 ),
             };
 
@@ -703,7 +725,10 @@ mod tray_view_model {
             tooltip_text = tooltip;
             status_badge = badge;
             status_line = status;
-            endpoint_text = endpoint;
+            language_auto_label = format_choice(snap.language == Language::Auto, &msg!("language-auto"));
+            language_ja_label = format_choice(snap.language == Language::Ja, "日本語");
+            language_en_label = format_choice(snap.language == Language::En, "English");
+            endpoint_text = if running && !snap.websocket { msg!("off") } else { endpoint };
             connection_line = format_connections(&snap.connections);
             is_running = running;
             with_switch_sync_guard(|| {
@@ -712,16 +737,18 @@ mod tray_view_model {
             with_switch_sync_guard(|| {
                 keep_awake = snap.keep_awake;
                 development = snap.development;
+                websocket_on = snap.websocket;
+                webrtc_on = snap.webrtc;
                 vst3_enabled = snap.vst3;
                 au_enabled = snap.au;
             });
             if let Some(reason) = &snap.awake_error {
-                footer_message = format!("スリープを禁止できませんでした: {reason}");
+                footer_message = msg!("awake-failed", reason: reason);
             }
             if let Some(reason) = &snap.setting_error {
-                footer_message = format!("設定を保存できませんでした: {reason}");
+                footer_message = msg!("save-failed", reason: reason);
             }
-            phone_line = crate::phone::summary(&snap.link);
+            phone_line = crate::phone::summary(&snap.link, snap.webrtc);
             has_error = err_flag;
             error_text = err_msg;
 
@@ -729,12 +756,10 @@ mod tray_view_model {
                 has_waiting = true;
                 waiting_origin = w.origin;
                 waiting_code = w.code;
-                waiting_url = w.url;
             } else {
                 has_waiting = false;
                 waiting_origin = String::new();
                 waiting_code = String::new();
-                waiting_url = snap.port.map(|p| format!("http://127.0.0.1:{p}/allow")).unwrap_or_default();
             }
 
             all_plugins = Some(PluginCatalog(snap.plugins));
@@ -766,40 +791,44 @@ mod tray_view_model {
             }
             if want_running {
                 send_command(Command::Start);
-                footer_message = "サーバーを開始しています...".to_string();
+                footer_message = msg!("did-start");
             } else {
                 send_command(Command::Stop);
-                footer_message = "サーバーを停止しました".to_string();
+                footer_message = msg!("did-stop");
             }
         }
 
         fn toggle_running(&self) {
             if is_running {
                 send_command(Command::Stop);
-                footer_message = "サーバーを停止しました".to_string();
+                footer_message = msg!("did-stop");
             } else {
                 send_command(Command::Start);
-                footer_message = "サーバーを開始しています...".to_string();
+                footer_message = msg!("did-start");
             }
         }
 
         fn restart_server(&self) {
             send_command(Command::Restart);
-            footer_message = "サーバーを再起動しています...".to_string();
+            footer_message = msg!("did-restart");
         }
 
         fn copy_endpoint(&self) {
             if !is_running {
-                footer_message = "サーバーが稼働していません".to_string();
+                footer_message = msg!("not-running");
+                return;
+            }
+            if !websocket_on {
+                footer_message = msg!("websocket-is-off");
                 return;
             }
             let current = endpoint_text.clone();
             match system::copy_to_clipboard(&current) {
                 Ok(()) => {
-                    footer_message = format!("コピーしました: {}", current);
+                    footer_message = msg!("copied", text: current);
                 }
                 Err(e) => {
-                    footer_message = format!("コピー失敗: {}", e);
+                    footer_message = msg!("copy-failed", reason: e);
                 }
             }
         }
@@ -807,29 +836,22 @@ mod tray_view_model {
         fn allow_waiting(&self) {
             close_approval_window(false);
             send_command(Command::AnswerWaiting(true));
-            footer_message = "サイトを許可しました".to_string();
+            footer_message = msg!("site-allowed");
         }
 
         fn refuse_waiting(&self) {
             close_approval_window(false);
             send_command(Command::AnswerWaiting(false));
-            footer_message = "サイトを拒否しました".to_string();
+            footer_message = msg!("site-refused");
         }
 
-        fn open_allow_page(&self) {
-            let url = waiting_url.clone();
-            if url.is_empty() {
-                footer_message = "サーバーが稼働していません".to_string();
-                return;
-            }
-            if let Err(e) = system::open_url(&url) {
-                footer_message = format!("ブラウザを開けませんでした: {}", e);
-            }
+        fn open_approval(&self) {
+            front_approval_window(None);
         }
 
         fn rescan_plugins(&self) {
             send_command(Command::Rescan);
-            footer_message = "プラグインを再スキャンしました".to_string();
+            footer_message = msg!("rescanned");
         }
 
         fn refresh_plugin_list(&self) {
@@ -846,9 +868,9 @@ mod tray_view_model {
             show_filter_vst3 = vst3_enabled || vst3 > 0;
             show_filter_au = supports_au && (au_enabled || au > 0);
 
-            filter_all_label = format_filter_button(current_filter == PluginFilter::All, "すべて", total);
-            filter_running_label = format_filter_button(current_filter == PluginFilter::Running, "稼働中", running);
-            filter_builtin_label = format_filter_button(current_filter == PluginFilter::Builtin, "内蔵", builtin);
+            filter_all_label = format_filter_button(current_filter == PluginFilter::All, &msg!("filter-all"), total);
+            filter_running_label = format_filter_button(current_filter == PluginFilter::Running, &msg!("state-running"), running);
+            filter_builtin_label = format_filter_button(current_filter == PluginFilter::Builtin, &msg!("builtin"), builtin);
             filter_vst3_label = format_filter_button(current_filter == PluginFilter::Vst3, "VST3", vst3);
             filter_au_label = format_filter_button(current_filter == PluginFilter::Au, "AU", au);
 
@@ -878,24 +900,21 @@ mod tray_view_model {
             }
             has_plugins = visible_len > 0;
             plugin_empty_message = if total == 0 {
-                "プラグインが見つかりません".to_string()
+                msg!("no-plugins")
             } else {
-                "条件に一致するプラグインがありません".to_string()
+                msg!("no-match")
             };
 
             if filtered.len() > COLLAPSED_PLUGIN_LIMIT {
                 has_more_plugins = true;
                 if expanded {
                     if filtered.len() > EXPANDED_PLUGIN_LIMIT {
-                        more_plugins_label = format!(
-                            "折りたたむ（上位 {EXPANDED_PLUGIN_LIMIT} / {}件を表示中・検索で絞り込めます）",
-                            filtered.len()
-                        );
+                        more_plugins_label = msg!("fold-most", most: EXPANDED_PLUGIN_LIMIT, count: filtered.len());
                     } else {
-                        more_plugins_label = "折りたたむ".to_string();
+                        more_plugins_label = msg!("fold");
                     }
                 } else {
-                    more_plugins_label = format!("さらに表示（残り {}件）", filtered.len() - visible_len);
+                    more_plugins_label = msg!("show-more", count: filtered.len() - visible_len);
                 }
             } else {
                 has_more_plugins = false;
@@ -941,14 +960,14 @@ mod tray_view_model {
         fn open_data_folder(&self) {
             let home = current_home();
             if let Err(e) = system::open_path(&home) {
-                footer_message = format!("フォルダを開けませんでした: {}", e);
+                footer_message = msg!("folder-failed", reason: e);
             }
         }
 
         fn open_config_file(&self) {
             let config = current_home().join("config.yaml");
             if let Err(e) = system::open_path(&config) {
-                footer_message = format!("設定ファイルを開けませんでした: {}", e);
+                footer_message = msg!("config-failed", reason: e);
             }
         }
 
@@ -962,14 +981,14 @@ mod tray_view_model {
             };
             port_input = port.to_string();
             if is_running && synced_port == port {
-                footer_message = format!("ポート {} はすでに適用されています", port);
+                footer_message = msg!("port-same", port: port);
                 return;
             }
             send_command(Command::ChangePort(port));
             footer_message = if is_running {
-                format!("ポートを {} に変更して再起動しています...", port)
+                msg!("port-restart", port: port)
             } else {
-                format!("ポートを {} に変更しました", port)
+                msg!("port-changed", port: port)
             };
         }
 
@@ -987,7 +1006,7 @@ mod tray_view_model {
             }
             devices = to;
             send_command(Command::Devices(to));
-            footer_message = format!("同時接続数を {to}台 に変更しました");
+            footer_message = msg!("devices-changed", to: to);
         }
 
         fn apply_sound_memory(&self) {
@@ -995,7 +1014,7 @@ mod tray_view_model {
                 Ok(mb) => {
                     sound_memory_input = mb.to_string();
                     send_command(Command::SoundMemory(mb));
-                    footer_message = format!("音声メモリを {mb} MB に変更しました");
+                    footer_message = msg!("memory-changed", mb: mb);
                 }
                 Err(msg) => footer_message = msg,
             }
@@ -1007,16 +1026,16 @@ mod tray_view_model {
             match system::set_login_item_enabled(want_enabled, &options) {
                 Ok(()) => {
                     footer_message = if want_enabled {
-                        "ログイン時の自動起動を有効にしました".to_string()
+                        msg!("login-enabled")
                     } else {
-                        "ログイン時の自動起動を無効にしました".to_string()
+                        msg!("login-disabled")
                     };
                 }
                 Err(e) => {
                     with_switch_sync_guard(|| {
                         login_item_enabled = !want_enabled;
                     });
-                    footer_message = format!("自動起動の設定に失敗: {}", e);
+                    footer_message = msg!("login-failed", reason: e);
                 }
             }
         }
@@ -1030,13 +1049,13 @@ mod tray_view_model {
                         login_item_enabled = next;
                     });
                     footer_message = if next {
-                        "ログイン時の自動起動を有効にしました".to_string()
+                        msg!("login-enabled")
                     } else {
-                        "ログイン時の自動起動を無効にしました".to_string()
+                        msg!("login-disabled")
                     };
                 }
                 Err(e) => {
-                    footer_message = format!("自動起動の設定に失敗: {}", e);
+                    footer_message = msg!("login-failed", reason: e);
                 }
             }
         }
@@ -1045,9 +1064,9 @@ mod tray_view_model {
             let on = keep_awake;
             send_command(Command::KeepAwake(on));
             footer_message = if on {
-                "起動中はスリープしません".to_string()
+                msg!("awake-enabled")
             } else {
-                "スリープの禁止をやめました".to_string()
+                msg!("awake-disabled")
             };
         }
 
@@ -1055,9 +1074,48 @@ mod tray_view_model {
             let on = development;
             send_command(Command::Development(on));
             footer_message = if on {
-                "開発用のサーバーを使います".to_string()
+                msg!("development-on")
             } else {
-                "開発モードをやめました".to_string()
+                msg!("development-off")
+            };
+        }
+
+        fn language_auto(&self) {
+            self.set_language(Language::Auto);
+        }
+        fn language_ja(&self) {
+            self.set_language(Language::Ja);
+        }
+        fn language_en(&self) {
+            self.set_language(Language::En);
+        }
+        // What is on the screen already keeps its language, so it changes with the next start.
+        fn set_language(&self, language: Language) {
+            send_command(Command::Language(language));
+            footer_message = msg!("language-changed");
+        }
+
+        fn open_help(&self) {
+            show_help();
+        }
+
+        fn apply_websocket_switch(&self) {
+            let on = websocket_on;
+            send_command(Command::WebSocket(on));
+            footer_message = if on {
+                msg!("websocket-enabled")
+            } else {
+                msg!("websocket-disabled")
+            };
+        }
+
+        fn apply_webrtc_switch(&self) {
+            let on = webrtc_on;
+            send_command(Command::WebRtc(on));
+            footer_message = if on {
+                msg!("webrtc-enabled")
+            } else {
+                msg!("webrtc-disabled")
             };
         }
 
@@ -1069,9 +1127,9 @@ mod tray_view_model {
             let on = vst3_enabled;
             send_command(Command::SetVst3(on));
             footer_message = if on {
-                "VST3 プラグインを有効にしました".to_string()
+                msg!("vst3-enabled")
             } else {
-                "VST3 プラグインを無効にしました".to_string()
+                msg!("vst3-disabled")
             };
         }
 
@@ -1079,9 +1137,9 @@ mod tray_view_model {
             let on = au_enabled;
             send_command(Command::SetAu(on));
             footer_message = if on {
-                "Audio Unit (AU) プラグインを有効にしました".to_string()
+                msg!("au-enabled")
             } else {
-                "Audio Unit (AU) プラグインを無効にしました".to_string()
+                msg!("au-disabled")
             };
         }
 
@@ -1101,7 +1159,7 @@ mod tray_view_model {
 
 /// Only while no window is open.
 fn hide_from_dock() {
-    let open = RUNTIME.with(|rt| rt.borrow().as_ref().is_some_and(|r| r.approval_window.is_some() || r.license_window.is_some() || r.phone_window.is_some()));
+    let open = RUNTIME.with(|rt| rt.borrow().as_ref().is_some_and(|r| r.approval_window.is_some() || r.license_window.is_some() || r.help_window.is_some() || r.phone_window.is_some()));
     if !open {
         elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
     }
@@ -1193,7 +1251,7 @@ struct PluginRow {
             Button {
                 Grid::column: 2
                 vertical_alignment: VerticalAlignment::Center
-                text: "再起動"
+                text: t!("restart")
                 on_click: item.restart
             }
         }
@@ -1223,7 +1281,7 @@ struct SiteRow {
         Button {
             Grid::column: 1
             vertical_alignment: VerticalAlignment::Center
-            text: "許可を解除"
+            text: t!("revoke")
             role: elwindui::core::ui::ButtonRole::Destructive
             on_click: item.revoke
         }
@@ -1252,7 +1310,7 @@ struct ApprovalWindow {
     body: view! {
         on_unmount: { on_approval_window_unmount(); }
 
-        title: "SoraotoSoundServer — 接続の許可"
+        title: t!("title-allow")
         always_on_top: true
         width: 440.0
         height: 296.0
@@ -1269,7 +1327,7 @@ struct ApprovalWindow {
 
             TextBlock {
                 Grid::row: 0
-                text: "このサイトを許可しますか？"
+                text: t!("allow-question")
                 font_size: 16.0
                 font_weight: FontWeight::BOLD
             }
@@ -1277,7 +1335,6 @@ struct ApprovalWindow {
             Grid {
                 Grid::row: 1
                 columns: vec![GridLength::Star(1.0)]
-                rows: vec![GridLength::Auto]
                 vertical_alignment: VerticalAlignment::Top
 
                 Rectangle {
@@ -1297,7 +1354,13 @@ struct ApprovalWindow {
                         text_wrapping: TextWrapping::Wrap
                     }
                     TextBlock {
-                        text: "このコンピューターの音源を使用しようとしています。Web Player に同じ番号が出ていることを確認してください。"
+                        text: t!("allow-text")
+                        font_size: 11.5
+                        opacity: 0.75
+                        text_wrapping: TextWrapping::Wrap
+                    }
+                    TextBlock {
+                        text: t!("allow-compare")
                         font_size: 11.5
                         opacity: 0.75
                         text_wrapping: TextWrapping::Wrap
@@ -1322,7 +1385,7 @@ struct ApprovalWindow {
 
                     TextBlock {
                         vertical_alignment: VerticalAlignment::Center
-                        text: "確認コード"
+                        text: t!("code")
                         font_size: 12.0
                         font_weight: FontWeight::SEMI_BOLD
                         foreground: vm.waiting_accent
@@ -1343,13 +1406,13 @@ struct ApprovalWindow {
 
                 Button {
                     Grid::column: 1
-                    text: "拒否"
+                    text: t!("refuse")
                     role: elwindui::core::ui::ButtonRole::Destructive
                     on_click: vm.refuse_waiting
                 }
                 Button {
                     Grid::column: 2
-                    text: "許可"
+                    text: t!("allow")
                     role: elwindui::core::ui::ButtonRole::Primary
                     on_click: vm.allow_waiting
                 }
@@ -1361,19 +1424,25 @@ struct ApprovalWindow {
 #[elwindui::component]
 impl ApprovalWindow {}
 
+/// Brings the open window to the front: any, or only that of `key`. False when there is none.
+fn front_approval_window(key: Option<&str>) -> bool {
+    let window = RUNTIME.with(|rt| {
+        rt.borrow()
+            .as_ref()
+            .and_then(|r| r.approval_window.as_ref())
+            .and_then(|(k, win)| key.is_none_or(|key| k == key).then(|| win.clone()))
+    });
+    let Some(window) = window else { return false };
+    system::activate_app();
+    window.base.activate();
+    true
+}
+
 fn sync_approval_window(vm: &Rc<TrayViewModel>, waiting: Option<&server::WaitingInfo>) {
     match waiting {
         Some(w) => {
             let key = format!("{}|{}", w.origin, w.code);
-            let existing_window = RUNTIME.with(|rt| {
-                rt.borrow()
-                    .as_ref()
-                    .and_then(|r| r.approval_window.as_ref())
-                    .and_then(|(k, win)| (k == &key).then(|| win.clone()))
-            });
-            if let Some(win) = existing_window {
-                system::activate_app();
-                win.base.activate();
+            if front_approval_window(Some(&key)) {
                 return;
             }
             close_approval_window(false);
@@ -1409,7 +1478,7 @@ mod license_part_view_model {
 
 #[elwindui::viewmodel]
 mod license_view_model {
-    use super::{LicensePartViewModel, license_part, license_parts};
+    use super::{LicensePartViewModel, license_part, license_parts, msg};
 
     struct LicenseViewModel {
         #[observable(default = Vec::new())]
@@ -1417,12 +1486,16 @@ mod license_view_model {
     }
 
     impl LicenseViewModel {
+        fn add(&self, title: String, text: String) {
+            parts.push(license_part(title, text));
+        }
+
         fn fill(&self) {
             parts.push(license_part(format!("SoraotoSoundServer v{}", server::VERSION), server::LICENSE.trim().to_string()));
             for (title, text) in license_parts(server::THIRD_PARTY_LICENSES) {
                 // One block of text can only be so tall.
                 for (i, lines) in text.lines().collect::<Vec<_>>().chunks(200).enumerate() {
-                    let title = if i == 0 { title.clone() } else { format!("{title}（続き）") };
+                    let title = if i == 0 { title.clone() } else { msg!("continued", title: title) };
                     parts.push(license_part(title, lines.join("\n")));
                 }
             }
@@ -1441,7 +1514,7 @@ fn license_part(title: String, text: String) -> Rc<LicensePartViewModel> {
 fn license_parts(text: &str) -> Vec<(String, String)> {
     let line = "=".repeat(80);
     let mut parts = text.split(&line).map(|p| p.trim().to_string());
-    let mut all = vec![("含まれる第三者のソフト".to_string(), parts.next().unwrap_or_default())];
+    let mut all = vec![(msg!("third-party"), parts.next().unwrap_or_default())];
     if let Some(list) = parts.next() {
         all[0].1 += &format!("\n\n{list}");
     }
@@ -1490,7 +1563,7 @@ struct LicenseWindow {
     body: view! {
         on_unmount: { on_license_window_unmount(); }
 
-        title: "SoraotoSoundServer — ライセンス"
+        title: t!("title-licenses")
         width: 640.0
         height: 560.0
         content: Grid {
@@ -1524,6 +1597,65 @@ fn show_licenses() {
         RUNTIME.with(|rt| {
             if let Some(rt) = rt.borrow_mut().as_mut() {
                 rt.license_window = Some(window.clone());
+            }
+        });
+        window.show();
+        system::center(&window.base);
+        window
+    });
+    system::activate_app();
+    window.base.activate();
+}
+
+fn on_help_window_unmount() {
+    RUNTIME.with(|rt| rt.borrow_mut().as_mut().and_then(|r| r.help_window.take()));
+    hide_from_dock();
+}
+
+#[elwindui::component(inherits Window)]
+struct HelpWindow {
+    #[bindable]
+    vm: Rc<LicenseViewModel>,
+
+    body: view! {
+        on_unmount: { on_help_window_unmount(); }
+
+        title: t!("title-help")
+        width: 560.0
+        height: 560.0
+        content: Grid {
+            rows: vec![GridLength::Star(1.0)]
+            columns: vec![GridLength::Star(1.0)]
+
+            ScrollView {
+                content: VerticalLayout {
+                    margin: 16.0
+                    spacing: 18.0
+                    for part in vm.parts {
+                        LicensePart {
+                            item: part
+                        }
+                    }
+                }
+            }
+        }
+    },
+}
+
+#[elwindui::component]
+impl HelpWindow {}
+
+fn show_help() {
+    let open = RUNTIME.with(|rt| rt.borrow().as_ref().and_then(|r| r.help_window.clone()));
+    let window = open.unwrap_or_else(|| {
+        let vm = LicenseViewModel::new();
+        for (title, text) in lang::help() {
+            vm.add(title, text);
+        }
+        let window = elwindui::new!(HelpWindow(vm: vm));
+        RUNTIME.with(|rt| {
+            if let Some(rt) = rt.borrow_mut().as_mut() {
+                rt.help_window = Some(window.clone());
             }
         });
         window.show();
@@ -1612,7 +1744,7 @@ struct TrayPopupView {
             selected_index <=> vm.selected_tab
 
             elwindui_custom_controls::CustomTabViewItem {
-                header: "コントロール"
+                header: t!("tab-control")
                 closable: false
                 ScrollView {
                     content: VerticalLayout {
@@ -1634,7 +1766,7 @@ struct TrayPopupView {
                                     spacing: 6.0
 
                                     TextBlock {
-                                        text: "サイトの許可待ち"
+                                        text: t!("site-waiting")
                                         font_size: 11.5
                                         font_weight: FontWeight::SEMI_BOLD
                                         foreground: vm.waiting_accent
@@ -1659,14 +1791,14 @@ struct TrayPopupView {
                                         Button {
                                             Grid::column: 1
                                             vertical_alignment: VerticalAlignment::Center
-                                            text: "拒否"
+                                            text: t!("refuse")
                                             role: elwindui::core::ui::ButtonRole::Destructive
                                             on_click: vm.refuse_waiting
                                         }
                                         Button {
                                             Grid::column: 2
                                             vertical_alignment: VerticalAlignment::Center
-                                            text: "許可"
+                                            text: t!("allow")
                                             role: elwindui::core::ui::ButtonRole::Primary
                                             on_click: vm.allow_waiting
                                         }
@@ -1682,7 +1814,7 @@ struct TrayPopupView {
                             VerticalLayout {
                                 spacing: 2.0
                                 TextBlock {
-                                    text: "このコンピューター（WebSocket）"
+                                    text: t!("this-computer")
                                     font_size: 11.0
                                     font_weight: FontWeight::SEMI_BOLD
                                     opacity: 0.65
@@ -1717,13 +1849,13 @@ struct TrayPopupView {
                                 Button {
                                     Grid::column: 0
                                     horizontal_alignment: HorizontalAlignment::Stretch
-                                    text: "アドレスをコピー"
+                                    text: t!("copy-address")
                                     on_click: vm.copy_endpoint
                                 }
                                 Button {
                                     Grid::column: 1
                                     horizontal_alignment: HorizontalAlignment::Stretch
-                                    text: "サーバーを再起動"
+                                    text: t!("restart-server")
                                     on_click: vm.restart_server
                                 }
                             }
@@ -1748,7 +1880,7 @@ struct TrayPopupView {
                                     vertical_alignment: VerticalAlignment::Center
 
                                     TextBlock {
-                                        text: "音源プラグイン"
+                                        text: t!("tab-plugins")
                                         font_size: 11.5
                                         font_weight: FontWeight::SEMI_BOLD
                                         opacity: 0.65
@@ -1763,7 +1895,7 @@ struct TrayPopupView {
                                 Button {
                                     Grid::column: 1
                                     vertical_alignment: VerticalAlignment::Center
-                                    text: "再スキャン"
+                                    text: t!("rescan")
                                     on_click: vm.rescan_plugins
                                 }
                             }
@@ -1774,7 +1906,7 @@ struct TrayPopupView {
 
                                     TextBox {
                                         text <=> vm.plugin_search
-                                        placeholder: "プラグイン名で検索..."
+                                        placeholder: t!("search")
                                     }
 
                                     HorizontalLayout {
@@ -1852,7 +1984,7 @@ struct TrayPopupView {
             }
 
             elwindui_custom_controls::CustomTabViewItem {
-                header: "許可リスト"
+                header: t!("tab-allowed")
                 closable: false
                 ScrollView {
                     content: VerticalLayout {
@@ -1860,7 +1992,7 @@ struct TrayPopupView {
                         spacing: 8.0
 
                         TextBlock {
-                            text: "他のデバイス（WebRTC）"
+                            text: t!("other-devices")
                             font_size: 11.5
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
@@ -1879,13 +2011,13 @@ struct TrayPopupView {
                             Button {
                                 Grid::column: 1
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "デバイスを追加"
+                                text: t!("add-device")
                                 on_click: vm.open_phones
                             }
                         }
 
                         TextBlock {
-                            text: "許可済みのサイト（WebSocket）"
+                            text: t!("allowed-sites")
                             font_size: 11.5
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
@@ -1907,7 +2039,7 @@ struct TrayPopupView {
                             }
                         } else {
                             TextBlock {
-                                text: "許可済みのサイトはありません。Web Player から接続すると許可ポップアップが表示されます。"
+                                text: t!("no-sites")
                                 font_size: 12.0
                                 opacity: 0.65
                                 text_wrapping: TextWrapping::Wrap
@@ -1918,7 +2050,7 @@ struct TrayPopupView {
             }
 
             elwindui_custom_controls::CustomTabViewItem {
-                header: "設定"
+                header: t!("tab-settings")
                 closable: false
                 ScrollView {
                     content: VerticalLayout {
@@ -1926,16 +2058,33 @@ struct TrayPopupView {
                         spacing: 10.0
 
                         TextBlock {
-                            text: "このコンピューター（WebSocket）"
+                            text: t!("this-computer")
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
                         }
                         TextBlock {
-                            text: "このコンピューターのブラウザからの接続に使用します。音声は圧縮されません。"
+                            text: t!("websocket-note")
                             font_size: 11.0
                             opacity: 0.65
                             text_wrapping: TextWrapping::Wrap
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: t!("use-websocket")
+                                font_size: 12.5
+                            }
+                            ToggleSwitch {
+                                Grid::column: 1
+                                is_on <=> vm.websocket_on
+                                vertical_alignment: VerticalAlignment::Center
+                            }
                         }
 
                         Grid {
@@ -1945,7 +2094,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "ポート番号"
+                                text: t!("port")
                                 font_size: 12.5
                             }
                             TextBox {
@@ -1958,7 +2107,7 @@ struct TrayPopupView {
                             Button {
                                 Grid::column: 2
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "適用"
+                                text: t!("apply")
                                 on_click: vm.apply_port
                             }
                         }
@@ -1969,16 +2118,33 @@ struct TrayPopupView {
                         }
 
                         TextBlock {
-                            text: "他のデバイス（WebRTC）"
+                            text: t!("other-devices")
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
                         }
                         TextBlock {
-                            text: "スマートフォンや他のコンピューターからの接続に使用します。音声の圧縮は、接続する側の Web Player で設定します。"
+                            text: t!("webrtc-note")
                             font_size: 11.0
                             opacity: 0.65
                             text_wrapping: TextWrapping::Wrap
+                        }
+
+                        Grid {
+                            columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                            column_spacing: 8.0
+
+                            TextBlock {
+                                Grid::column: 0
+                                vertical_alignment: VerticalAlignment::Center
+                                text: t!("use-webrtc")
+                                font_size: 12.5
+                            }
+                            ToggleSwitch {
+                                Grid::column: 1
+                                is_on <=> vm.webrtc_on
+                                vertical_alignment: VerticalAlignment::Center
+                            }
                         }
 
                         Grid {
@@ -1995,7 +2161,7 @@ struct TrayPopupView {
                             Button {
                                 Grid::column: 1
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "デバイスを追加"
+                                text: t!("add-device")
                                 on_click: vm.open_phones
                             }
                         }
@@ -2007,7 +2173,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "同時接続数"
+                                text: t!("devices-at-once")
                                 font_size: 12.5
                             }
                             Button {
@@ -2039,11 +2205,11 @@ struct TrayPopupView {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
                                 TextBlock {
-                                    text: "開発モード"
+                                    text: t!("development")
                                     font_size: 12.5
                                 }
                                 TextBlock {
-                                    text: "他のデバイスとの接続に、開発用のサーバーを使用します"
+                                    text: t!("development-note")
                                     font_size: 11.0
                                     opacity: 0.65
                                     text_wrapping: TextWrapping::Wrap
@@ -2062,7 +2228,7 @@ struct TrayPopupView {
                         }
 
                         TextBlock {
-                            text: "音声メモリ"
+                            text: t!("sound-memory")
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
@@ -2075,7 +2241,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "デバイスごとの音声メモリ（MB）"
+                                text: t!("memory-each")
                                 font_size: 12.5
                             }
                             TextBox {
@@ -2088,7 +2254,7 @@ struct TrayPopupView {
                             Button {
                                 Grid::column: 2
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "適用"
+                                text: t!("apply")
                                 on_click: vm.apply_sound_memory
                             }
                         }
@@ -2105,7 +2271,7 @@ struct TrayPopupView {
                         }
 
                         TextBlock {
-                            text: "起動"
+                            text: t!("startup")
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
@@ -2118,7 +2284,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "ログイン時に起動"
+                                text: t!("login")
                                 font_size: 12.5
                             }
                             ToggleSwitch {
@@ -2135,7 +2301,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "起動中はスリープを防止"
+                                text: t!("awake")
                                 font_size: 12.5
                             }
                             ToggleSwitch {
@@ -2151,7 +2317,34 @@ struct TrayPopupView {
                         }
 
                         TextBlock {
-                            text: "外部プラグイン"
+                            text: t!("language")
+                            font_size: 11.0
+                            font_weight: FontWeight::SEMI_BOLD
+                            opacity: 0.65
+                        }
+                        HorizontalLayout {
+                            spacing: 6.0
+                            Button {
+                                text: vm.language_auto_label
+                                on_click: vm.language_auto
+                            }
+                            Button {
+                                text: vm.language_ja_label
+                                on_click: vm.language_ja
+                            }
+                            Button {
+                                text: vm.language_en_label
+                                on_click: vm.language_en
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1.0
+                            fill: vm.divider_brush
+                        }
+
+                        TextBlock {
+                            text: t!("external-plugins")
                             font_size: 11.0
                             font_weight: FontWeight::SEMI_BOLD
                             opacity: 0.65
@@ -2164,7 +2357,7 @@ struct TrayPopupView {
                             TextBlock {
                                 Grid::column: 0
                                 vertical_alignment: VerticalAlignment::Center
-                                text: "VST3 プラグインを使用"
+                                text: t!("use-vst3")
                                 font_size: 12.5
                             }
                             ToggleSwitch {
@@ -2182,7 +2375,7 @@ struct TrayPopupView {
                                 TextBlock {
                                     Grid::column: 0
                                     vertical_alignment: VerticalAlignment::Center
-                                    text: "Audio Unit (AU) プラグインを使用"
+                                    text: t!("use-au")
                                     font_size: 12.5
                                 }
                                 ToggleSwitch {
@@ -2201,7 +2394,7 @@ struct TrayPopupView {
                         VerticalLayout {
                             spacing: 2.0
                             TextBlock {
-                                text: "保存先フォルダ"
+                                text: t!("home-folder")
                                 font_size: 11.0
                                 font_weight: FontWeight::SEMI_BOLD
                                 opacity: 0.65
@@ -2220,7 +2413,7 @@ struct TrayPopupView {
                             Button {
                                 Grid::column: 0
                                 horizontal_alignment: HorizontalAlignment::Stretch
-                                text: "データフォルダ"
+                                text: t!("data-folder")
                                 on_click: vm.open_data_folder
                             }
                             Button {
@@ -2232,7 +2425,7 @@ struct TrayPopupView {
                             Button {
                                 Grid::column: 2
                                 horizontal_alignment: HorizontalAlignment::Stretch
-                                text: "ライセンス"
+                                text: t!("licenses")
                                 on_click: vm.open_licenses
                             }
                         }
@@ -2252,7 +2445,7 @@ struct TrayPopupView {
 
             Grid {
                 margin: 12.0
-                columns: vec![GridLength::Star(1.0), GridLength::Auto]
+                columns: vec![GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]
                 column_spacing: 8.0
 
                 TextBlock {
@@ -2266,7 +2459,13 @@ struct TrayPopupView {
                 Button {
                     Grid::column: 1
                     vertical_alignment: VerticalAlignment::Center
-                    text: "終了"
+                    text: t!("help")
+                    on_click: vm.open_help
+                }
+                Button {
+                    Grid::column: 2
+                    vertical_alignment: VerticalAlignment::Center
+                    text: t!("quit")
                     role: elwindui::core::ui::ButtonRole::Destructive
                     on_click: vm.quit
                 }
@@ -2298,38 +2497,38 @@ struct SoundServerTray {
                 on_select: vm.toggle_running
             }
             MenuItem {
-                text: "サーバーを再起動"
+                text: t!("restart-server")
                 icon: Some(IconSource::System(SystemIcon::Refresh))
                 on_select: vm.restart_server
             }
             MenuItem {
-                text: "アドレスをコピー"
+                text: t!("copy-address")
                 icon: Some(IconSource::System(SystemIcon::Copy))
-                enabled: vm.is_running
+                enabled: vm.can_copy
                 on_select: vm.copy_endpoint
             }
             MenuItem {
-                text: "許可画面を開く"
-                enabled: vm.is_running
-                on_select: vm.open_allow_page
+                text: t!("open-approval")
+                enabled: vm.has_waiting
+                on_select: vm.open_approval
             }
             MenuItem {
-                text: "デバイスを追加"
+                text: t!("add-device")
                 on_select: vm.open_phones
             }
             MenuItem {
-                text: "プラグインを再スキャン"
+                text: t!("rescan-plugins")
                 icon: Some(IconSource::System(SystemIcon::Search))
                 enabled: vm.is_running
                 on_select: vm.rescan_plugins
             }
             MenuItem {
-                text: "データフォルダを開く"
+                text: t!("open-data")
                 icon: Some(IconSource::System(SystemIcon::Settings))
                 on_select: vm.open_data_folder
             }
             MenuItem {
-                text: "設定ファイルを開く"
+                text: t!("open-config")
                 icon: Some(IconSource::System(SystemIcon::Edit))
                 on_select: vm.open_config_file
             }
@@ -2342,11 +2541,15 @@ struct SoundServerTray {
                 on_select: vm.toggle_keep_awake
             }
             MenuItem {
-                text: "ライセンス"
+                text: t!("help")
+                on_select: vm.open_help
+            }
+            MenuItem {
+                text: t!("licenses")
                 on_select: vm.open_licenses
             }
             MenuItem {
-                text: "終了"
+                text: t!("quit")
                 icon: Some(IconSource::System(SystemIcon::Delete))
                 on_select: vm.quit
             }
@@ -2365,7 +2568,7 @@ impl SoundServerTray {}
 
 #[elwindui::main]
 fn main() {
-    let options = match Options::parse_args(std::env::args().skip(1), true) {
+    let options = match Options::parse_args(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(usage) => {
             eprintln!("{usage}");
@@ -2375,6 +2578,9 @@ fn main() {
 
     // Hide from the macOS Dock / app switcher so the app lives purely in the task tray.
     elwindui::application::set_activation_policy(ActivationPolicy::Accessory);
+
+    let language = options.resolve_home().ok().and_then(|home| server::config::Config::open(home.join("config.yaml")).ok());
+    lang::start(language.map(|c| c.language()).unwrap_or_default());
 
     let initial_home = options
         .resolve_home()
@@ -2394,6 +2600,8 @@ fn main() {
             TrayViewModelProperty::login_item_enabled => vm_for_switches.apply_login_item_switch(),
             TrayViewModelProperty::keep_awake => vm_for_switches.apply_keep_awake_switch(),
             TrayViewModelProperty::development => vm_for_switches.apply_development_switch(),
+            TrayViewModelProperty::websocket_on => vm_for_switches.apply_websocket_switch(),
+            TrayViewModelProperty::webrtc_on => vm_for_switches.apply_webrtc_switch(),
             TrayViewModelProperty::vst3_enabled => vm_for_switches.apply_vst3_switch(),
             TrayViewModelProperty::au_enabled => vm_for_switches.apply_au_switch(),
             TrayViewModelProperty::plugin_search => vm_for_switches.refresh_plugin_list(),
@@ -2409,6 +2617,7 @@ fn main() {
             quitting: false,
             approval_window: None,
             license_window: None,
+            help_window: None,
             phones: phones.clone(),
             phone_window: None,
             _subscriptions: vec![switch_sub],
@@ -2509,6 +2718,9 @@ mod tests {
                 .collect(),
             keep_awake: site_count == 1,
             development: site_count == 1,
+            language: Language::Auto,
+            websocket: site_count != 1,
+            webrtc: site_count == 1,
             devices: 1 + site_count,
             sound_memory: (200 + site_count as u64, 900),
             awake_error: None,
@@ -2533,11 +2745,13 @@ mod tests {
         assert_eq!(vm.sites().len(), 1);
         assert!(vm.devices_text() == "2台" && vm.sound_memory_input() == "201" && vm.sound_memory_hint().contains("200〜900 MB"));
         assert!(vm.keep_awake() && vm.keep_awake_label().starts_with('✓') && vm.development());
+        assert!(!vm.websocket_on() && vm.webrtc_on() && !vm.can_copy() && !vm.endpoint_text().contains("ws:"));
 
         vm.apply_snapshot(make_snap("ready", 0));
         assert_eq!(vm.plugins().len(), 1);
         assert_eq!(vm.sites().len(), 0);
         assert!(!vm.has_sites() && !vm.development());
+        assert!(vm.websocket_on() && !vm.webrtc_on() && vm.can_copy() && vm.endpoint_text().contains("ws:"));
     }
 
     #[test]
@@ -2582,6 +2796,9 @@ mod tests {
             sites: Vec::new(),
             keep_awake: false,
             development: false,
+            language: Language::Auto,
+            websocket: true,
+            webrtc: false,
             devices: 2,
             sound_memory: (500, 1000),
             awake_error: None,

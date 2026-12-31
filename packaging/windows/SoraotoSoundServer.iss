@@ -57,6 +57,10 @@ english.DesktopIcon=Create a desktop shortcut
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; Versions up to 0.2.2 came with it.
+Type: files; Name: "{app}\soraoto-sound-server.exe"
+
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

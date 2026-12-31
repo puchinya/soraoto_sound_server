@@ -155,11 +155,11 @@ async fn start(name: &str) -> Server {
     let home = std::env::temp_dir().join(format!("sound-link-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.yaml"), format!("broker: ws://127.0.0.1:{}\n", broker.port)).unwrap();
+    std::fs::write(home.join("config.yaml"), format!("webrtc: true\nbroker: ws://127.0.0.1:{}\n", broker.port)).unwrap();
     Server { own: run(&home).await, broker, home }
 }
 async fn run(home: &PathBuf) -> RunningServer {
-    let bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"));
+    let bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_test-server"));
     let tone = bin_dir.with_file_name(format!("tone{}", std::env::consts::EXE_SUFFIX));
     #[cfg(target_os = "macos")]
     let au_host = Some(bin_dir.with_file_name(format!("soraoto-au{}", std::env::consts::EXE_SUFFIX)));
@@ -676,6 +676,32 @@ async fn the_broker_is_there_only_when_it_is_needed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn without_webrtc_no_device_comes_and_nobody_asks_the_broker() {
+    let s = start("off").await;
+    let app = &s.own.app;
+    let mut a = come(&s, &pair(s.code().await), same).await.unwrap();
+    a.hello().await;
+    a.ask(CONFIRM, Value::Null).await.unwrap();
+    s.code().await;
+
+    app.set_webrtc(false).unwrap();
+    until("the device is gone", || !s.info().devices[0].online && app.snapshot().connections.is_empty()).await;
+    until("the broker is left", || s.info().broker == Phase::Off && s.broker.room.lock().unwrap().owner.is_none()).await;
+    until("the record says why", || app.link.traffic.list().last().is_some_and(|r| r.end.as_deref() == Some("off"))).await;
+    let owners = s.broker.room.lock().unwrap().owners;
+    app.link.show_code(app);
+    app.link.reconnect(app);
+    assert_eq!(app.link.register(app, "GOOD").await, Err("unreachable".into()));
+    sleep(Duration::from_millis(300)).await;
+    let info = s.info();
+    // The device keeps its permission for the time when it is switched on again.
+    assert!(info.qr.is_none() && info.devices.len() == 1 && s.broker.room.lock().unwrap().owners == owners);
+
+    app.set_webrtc(true).unwrap();
+    until("the broker is there again", || s.info().broker == Phase::Ready).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn another_broker_can_be_used_at_once() {
     let s = start("elsewhere").await;
     let (app, other) = (&s.own.app, Broker::start().await);
@@ -714,7 +740,7 @@ async fn restart_keeps_device_and_shutdown_records_end_and_bytes() {
     let home = TempHome(std::env::temp_dir().join(format!("sound-link-restart-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&home.0);
     std::fs::create_dir_all(&home.0).unwrap();
-    std::fs::write(home.0.join("config.yaml"), format!("broker: ws://127.0.0.1:{}\n", broker.port)).unwrap();
+    std::fs::write(home.0.join("config.yaml"), format!("webrtc: true\nbroker: ws://127.0.0.1:{}\n", broker.port)).unwrap();
 
     let own = run(&home.0).await;
     // Borrow `Server` semantics without transferring ownership of `home.0` deletion.

@@ -7,6 +7,9 @@
 | キー | 初めの値 | 意味 |
 |---|---|---|
 | `port` | `47810` | 待ち受けるポート |
+| `language` | `auto` | 画面の言語。`auto`はコンピューターの言語に合わせる。`ja`は日本語、`en`は英語 |
+| `websocket` | `true` | このコンピューターのブラウザーからの接続（WebSocket）を使用する |
+| `webrtc` | `false` | 他のデバイスからの接続（WebRTC）を使用する |
 | `keep_awake` | `false` | 起動中はスリープを防止する |
 | `vst3` | `false` | VST3の音源を使用する |
 | `au` | `false` | Audio Unitの音源を使用する（macOSだけ） |

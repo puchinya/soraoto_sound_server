@@ -1,6 +1,7 @@
 //! Background server supervisor bridging `server::RunningServer` and the ElwindUI UI thread.
 
-use server::{App, Options, PluginInfo, RunningServer, SiteInfo, WaitingInfo, link::LinkInfo, traffic::Record};
+use crate::lang::msg;
+use server::{App, Options, PluginInfo, RunningServer, SiteInfo, WaitingInfo, config::Language, link::LinkInfo, traffic::Record};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -23,6 +24,9 @@ pub struct UiSnapshot {
     pub sites: Vec<SiteInfo>,
     pub keep_awake: bool,
     pub development: bool,
+    pub language: Language,
+    pub websocket: bool,
+    pub webrtc: bool,
     pub devices: usize,
     pub sound_memory: (u64, u64),
     pub awake_error: Option<String>,
@@ -51,6 +55,9 @@ impl UiSnapshot {
             sites: Vec::new(),
             keep_awake: config.as_ref().is_some_and(|c| c.keep_awake()),
             development: config.as_ref().is_some_and(|c| c.development()),
+            language: config.as_ref().map(|c| c.language()).unwrap_or_default(),
+            websocket: config.as_ref().is_none_or(|c| c.websocket()),
+            webrtc: config.as_ref().is_some_and(|c| c.webrtc()),
             devices: config.as_ref().map_or(2, |c| c.devices()),
             sound_memory: config.as_ref().map_or((500, 500), |c| c.sound_memory()),
             awake_error: None,
@@ -79,6 +86,9 @@ impl UiSnapshot {
             sites: snap.sites,
             keep_awake: snap.keep_awake,
             development: snap.development,
+            language: snap.language,
+            websocket: snap.websocket,
+            webrtc: snap.webrtc,
             devices: snap.devices,
             sound_memory: snap.sound_memory,
             awake_error: snap.awake_error,
@@ -99,6 +109,9 @@ pub enum Command {
     ChangePort(u16),
     KeepAwake(bool),
     Development(bool),
+    Language(Language),
+    WebSocket(bool),
+    WebRtc(bool),
     Devices(usize),
     /// In MB.
     SoundMemory(u64),
@@ -231,7 +244,7 @@ pub fn spawn_supervisor(
                     };
                     if let Err(err) = save_res {
                         send(UiSnapshot::inactive(
-                            ServerPhase::Error(format!("ポート設定の保存に失敗しました: {err}")),
+                            ServerPhase::Error(msg!("port-save-failed", err: err)),
                             &options,
                         ));
                         continue;
@@ -264,10 +277,13 @@ pub fn spawn_supervisor(
                         send(snap);
                     }
                 },
-                Command::Development(_) | Command::Devices(_) | Command::SoundMemory(_) => {
+                Command::Development(_) | Command::Language(_) | Command::WebSocket(_) | Command::WebRtc(_) | Command::Devices(_) | Command::SoundMemory(_) => {
                     let saved = match &running {
                         Some(server) => match cmd {
                             Command::Development(on) => server.app.set_development(on),
+                            Command::Language(l) => server.app.config.set_language(l).map_err(|e| e.to_string()),
+                            Command::WebSocket(on) => server.app.set_websocket(on),
+                            Command::WebRtc(on) => server.app.set_webrtc(on),
                             Command::Devices(n) => server.app.set_devices(n),
                             Command::SoundMemory(mb) => server.app.set_sound_memory(mb),
                             _ => Ok(()),
@@ -276,6 +292,9 @@ pub fn spawn_supervisor(
                             server::config::Config::open(home.join("config.yaml"))
                                 .and_then(|c| match cmd {
                                     Command::Development(on) => c.set_development(on),
+                                    Command::Language(l) => c.set_language(l),
+                                    Command::WebSocket(on) => c.set_websocket(on),
+                                    Command::WebRtc(on) => c.set_webrtc(on),
                                     Command::Devices(n) => c.set_devices(n),
                                     Command::SoundMemory(mb) => c.set_sound_memory(mb),
                                     _ => Ok(()),
@@ -378,7 +397,7 @@ pub fn spawn_supervisor(
                     let (app, updates) = (app.clone(), updates.clone());
                     elwindui::core::task::spawn_background(async move {
                         let status = app.link.status(&app).await;
-                        let note = if status.get("relay").text() == Some("unreachable") { "仲介サーバーに接続できません" } else { "確認しました" };
+                        let note = if status.get("relay").text() == Some("unreachable") { msg!("broker-unreachable") } else { msg!("checked") };
                         let _ = updates.send(UiSnapshot { note: Some(note.into()), ..UiSnapshot::from_app(&app) });
                     });
                 }),

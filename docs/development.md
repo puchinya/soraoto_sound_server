@@ -8,7 +8,7 @@ Rust 1.100.1以上が要る。Windowsでは、先に[WinUI 3の準備](#windows)
 cargo build --release
 ```
 
-ビルドしたら、トレイ版を起動する。
+ビルドしたら、起動する。
 
 ```bash
 ./target/release/soraoto-sound-server-tray
@@ -24,25 +24,13 @@ cargo build --release
 | `--home フォルダ` | 設定とデータの場所。書かなければ`~/.soraoto_sound_server` |
 | `--plugin プログラム` | 使う音源のプログラム。何度でも書ける。書かなければ、サーバーの隣にある`soraoto-voicevox` |
 
-### CLI版
-
-`soraoto-sound-server`は、開発と試験のためのプログラムである。VST3 / Audio Unitの音源のウィンドウを使えないので、利用者には勧めない。利用者向けの文書には、トレイ版だけを書く。
-
-トレイ版の引数に加えて、次を使える。Ctrl+Cで終了する。
-
-| 引数 | 意味 |
-|---|---|
-| `--pair` | 起動したときに、デバイスを登録するQRコードを端末に出す |
-| `--code 登録コード` | 中継を使うための登録コードを登録する。一度登録すれば、次からは要らない |
-| `--licenses` | ライセンスを表示して終わる |
-
 ## フォルダの構成
 
 | フォルダ | 内容 |
 |---|---|
 | `crates/protocol` | メッセージ、CBOR、圧縮、音の形 |
-| `crates/server` | WebSocket、WebRTC、許可、ダウンロード、音の圧縮とメモリ、音源のプロセスの管理、CLI版 |
-| `crates/tray` | elwinduiを使ったトレイ版（`SoraotoSoundServer`） |
+| `crates/server` | WebSocket、WebRTC、許可、ダウンロード、音の圧縮とメモリ、音源のプロセスの管理、試験用のサーバー（`test-server`） |
+| `crates/tray` | elwinduiを使ったアプリ（`SoraotoSoundServer`） |
 | `crates/plugin` | 音源のプログラムを書くための部品。ウィンドウの音もここで作る |
 | `crates/plugin-host-common` | VST3 / Audio Unitに共通のオフラインレンダリング、状態の管理、`.soraotoui`の生成 |
 | `crates/au` | Audio Unitのスキャンとホスト（`soraoto-au`、macOS） |
@@ -64,9 +52,22 @@ cargo test
 
 Web Playerと接続した試験は、`soraoto_dsl`の`engine/host/remote.test.ts`と`web-player/tests/browser/server.spec.ts`にある。2つのリポジトリを同じフォルダに並べ、`cargo build`と`cargo build --release`をしてから動かす。歌う試験は、`local/`に公式の声と部品があるときだけ動く。
 
+### 試験用のサーバー
+
+`test-server`は、画面のないサーバーで、このリポジトリと`soraoto_dsl`の自動の試験が使う。配布物には入れない。VST3 / Audio Unitの音源のウィンドウは使えない。
+
+- 標準出力の最初の行に、WebSocketのアドレスを出す。
+- 標準入力の`yes`か`no`の行で、許可を待っているサイトに答える。
+- [起動の引数](#起動の引数)に加えて、次を使える。
+
+| 引数 | 意味 |
+|---|---|
+| `--pair` | 起動したときに、デバイスを登録するQRコードのURLを標準出力に出す |
+| `--code 登録コード` | 中継を使うための登録コードを登録する |
+
 ## 開発モード
 
-トレイの「設定」タブの「開発モード」をオンにすると、他のデバイスとの接続に、開発用の仲介サーバー（`linkdev.soraoto.app`）とサイト（`dev.soraoto.app`）を使う。初めはオフで、切り替えはすぐに効く。CLI版では、`config.yaml`に`development: true`と書いてから起動する。
+トレイの「設定」タブの「開発モード」をオンにすると、他のデバイスとの接続に、開発用の仲介サーバー（`linkdev.soraoto.app`）とサイト（`dev.soraoto.app`）を使う。初めはオフで、切り替えはすぐに効く。`test-server`では、`config.yaml`に`development: true`と書いてから起動する。
 
 - 登録コードは、開発用と本番用で別である。それぞれで登録する。
 - 登録したデバイスは、登録したときのサイトから使う。もう一方のモードの間は、接続できない。

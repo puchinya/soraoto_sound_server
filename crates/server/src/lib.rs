@@ -50,9 +50,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HOME: &str = ".soraoto_sound_server";
 /// The instruments that come with the server, beside its own file.
 const PROGRAMS: [&str; 1] = ["soraoto-voicevox"];
-pub const USAGE: &str = "soraoto-sound-server [--port NUMBER] [--home FOLDER] [--plugin PROGRAM]... [--pair] [--code CODE]\nsoraoto-sound-server --licenses";
+pub const USAGE: &str = "SoraotoSoundServer [--port NUMBER] [--home FOLDER] [--plugin PROGRAM]...";
 
-/// Startup options shared by the CLI and the tray application.
+/// Startup options.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub port: Option<u16>,
@@ -64,21 +64,18 @@ pub struct Options {
     pub au_host: Option<PathBuf>,
     /// Idle spin-down timeout for dynamic plugin child processes (defaults to 60s).
     pub idle_timeout: Option<Duration>,
-    /// Shows a QR code for a phone.
-    pub pair: bool,
-    /// Registers this server for the relay.
-    pub code: Option<String>,
 }
 
 impl Options {
-    pub fn parse_args<I>(args: I, ignore_psn: bool) -> Result<Self, String>
+    pub fn parse_args<I>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = String>,
     {
         let mut options = Self::default();
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
-            if ignore_psn && a.starts_with("-psn_") {
+            // The Finder of macOS may add it.
+            if a.starts_with("-psn_") {
                 continue;
             }
             let mut next = || args.next().ok_or_else(|| USAGE.to_string());
@@ -89,8 +86,6 @@ impl Options {
                 }
                 "--home" => options.home = Some(PathBuf::from(next()?)),
                 "--plugin" => options.plugins.push(PathBuf::from(next()?)),
-                "--pair" => options.pair = true,
-                "--code" => options.code = Some(next()?),
                 _ => return Err(USAGE.to_string()),
             }
         }
@@ -151,6 +146,9 @@ pub enum News {
     Plugins,
     /// The permission with this ID is gone.
     Revoked(String),
+    /// Nobody may come over a WebSocket any more, or no device over WebRTC.
+    WebSocketOff,
+    WebRtcOff,
     Waiting,
     Connections,
     Awake,
@@ -173,7 +171,6 @@ pub struct PluginInfo {
 pub struct WaitingInfo {
     pub origin: String,
     pub code: String,
-    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +187,9 @@ pub struct Snapshot {
     pub waiting: Option<WaitingInfo>,
     pub plugins: Vec<PluginInfo>,
     pub sites: Vec<SiteInfo>,
+    pub language: config::Language,
+    pub websocket: bool,
+    pub webrtc: bool,
     /// The setting, and why the system does not follow it.
     pub keep_awake: bool,
     /// Whether the broker and the site for development are used.
@@ -570,7 +570,7 @@ impl App {
         self.config.sites().iter().filter(|s| s.origin == origin).try_for_each(|s| self.revoke(&s.id))
     }
 
-    /// Directly answers the currently waiting site approval request without going through `/allow`.
+    /// Answers the site that waits for the user. False when nobody waits any more.
     pub fn answer_waiting(&self, allow: bool) -> bool {
         let taken = self.waiting.lock().unwrap().take();
         let answered = taken.is_some_and(|w| w.done.send(allow).is_ok());
@@ -590,6 +590,25 @@ impl App {
     pub fn set_keep_awake(&self, on: bool) -> Result<(), String> {
         self.config.set_keep_awake(on).map_err(|e| e.to_string())?;
         self.follow_keep_awake()
+    }
+
+    /// Takes effect at once. Off also ends the lines that are there, and refuses the site that waits.
+    pub fn set_websocket(&self, on: bool) -> Result<(), String> {
+        self.config.set_websocket(on).map_err(|e| e.to_string())?;
+        if !on {
+            self.tell(News::WebSocketOff);
+            self.answer_waiting(false);
+        }
+        Ok(())
+    }
+    /// The same for devices. Those that the user allowed stay allowed.
+    pub fn set_webrtc(&self, on: bool) -> Result<(), String> {
+        self.config.set_webrtc(on).map_err(|e| e.to_string())?;
+        if !on {
+            self.tell(News::WebRtcOff);
+        }
+        self.link.switch(self, on);
+        Ok(())
     }
 
     /// The devices that are here stay.
@@ -633,7 +652,6 @@ impl App {
         let waiting = self.waiting.lock().unwrap().as_ref().filter(|w| !w.done.is_closed()).map(|w| WaitingInfo {
             origin: w.origin.clone(),
             code: w.code.clone(),
-            url: format!("http://127.0.0.1:{}/allow", self.port),
         });
         let connections = self.connections.lock().unwrap().iter().map(|(_, origin)| origin.clone()).collect();
         let mut sites: Vec<SiteInfo> = Vec::new();
@@ -649,6 +667,9 @@ impl App {
             waiting,
             plugins: self.plugins(),
             sites,
+            language: self.config.language(),
+            websocket: self.config.websocket(),
+            webrtc: self.config.webrtc(),
             keep_awake: self.config.keep_awake(),
             development: self.config.development(),
             devices: self.config.devices(),
@@ -680,7 +701,7 @@ impl RunningServer {
         let port = listener.local_addr().map_or(port, |a| a.port());
         let (broker, site, days) = config.link();
         let devices = Devices::open(home.join("devices.json")).map_err(|e| e.to_string())?;
-        let link = Link::new(devices, traffic::Traffic::open(home.join("connections.jsonl"), days).map_err(|e| e.to_string())?, broker, site);
+        let link = Link::new(devices, traffic::Traffic::open(home.join("connections.jsonl"), days).map_err(|e| e.to_string())?, broker, site, config.webrtc());
         let scan_cache = Arc::new(Mutex::new(ScanCache::open(&home.join("resources").join(catalog::CACHE_FILE))));
         let app = Arc::new(App {
             port,
@@ -755,23 +776,26 @@ impl Drop for RunningServer {
 }
 
 async fn open(app: Arc<App>, mut s: TcpStream) {
+    // The port stays taken, so that a second server cannot start beside this one.
+    if !app.config.websocket() {
+        return;
+    }
     let _ = s.set_nodelay(true);
     let Ok(Some(r)) = timeout(Duration::from_secs(10), door::read(&mut s)).await else { return };
     if !r.is_here(app.port) {
-        return door::answer(&mut s, "403 Forbidden", "").await;
+        return door::refuse(&mut s, "403 Forbidden").await;
     }
     match r.path.as_str() {
-        "/allow" => door::page(&app, &mut s, r).await,
         "/v1" => {
             let site = r.header("origin").filter(|o| o.starts_with("https://") || o.starts_with("http://")).map(str::to_string);
             let is_socket = r.method == "GET" && r.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) && r.header("sec-websocket-version") == Some("13");
-            let (Some(origin), true, Some(key)) = (site, is_socket, r.header("sec-websocket-key")) else { return door::answer(&mut s, "403 Forbidden", "").await };
+            let (Some(origin), true, Some(key)) = (site, is_socket, r.header("sec-websocket-key")) else { return door::refuse(&mut s, "403 Forbidden").await };
             let head = format!("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {}\r\n\r\n", derive_accept_key(key.as_bytes()));
             if s.write_all(head.as_bytes()).await.is_ok() {
                 line::serve(app, s, origin).await;
             }
         }
-        _ => door::answer(&mut s, "404 Not Found", "").await,
+        _ => door::refuse(&mut s, "404 Not Found").await,
     }
 }
 
@@ -785,14 +809,13 @@ mod tests {
             ["-psn_0_12345", "--port", "47811", "--home", "/tmp/h", "--plugin", "/tmp/a", "--plugin", "/tmp/b"]
                 .into_iter()
                 .map(String::from),
-            true,
         )
         .unwrap();
         assert_eq!(parsed.port, Some(47811));
         assert_eq!(parsed.home, Some(PathBuf::from("/tmp/h")));
         assert_eq!(parsed.plugins, vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
 
-        assert!(Options::parse_args(["-psn_0_12345".to_string()], false).is_err());
-        assert!(Options::parse_args(["--port".to_string(), "not-a-port".to_string()], false).is_err());
+        assert!(Options::parse_args(["--unknown".to_string()]).is_err());
+        assert!(Options::parse_args(["--port".to_string(), "not-a-port".to_string()]).is_err());
     }
 }

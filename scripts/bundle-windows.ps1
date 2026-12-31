@@ -25,7 +25,6 @@ if (-not $SkipBuild) {
     Write-Host 'Building Windows release binaries...'
     & cargo build --release --locked --manifest-path (Join-Path $RootDir 'Cargo.toml') `
         -p tray --bin soraoto-sound-server-tray `
-        -p server --bin soraoto-sound-server `
         -p voicevox --bin soraoto-voicevox `
         -p soraoto-vst3 --bin soraoto-vst3
     if ($LASTEXITCODE -ne 0) {
@@ -41,7 +40,6 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
 $CopyMap = @(
     @{ Source = (Join-Path $OutputDir 'soraoto-sound-server-tray.exe'); Dest = 'SoraotoSoundServer.exe' },
-    @{ Source = (Join-Path $OutputDir 'soraoto-sound-server.exe'); Dest = 'soraoto-sound-server.exe' },
     @{ Source = (Join-Path $OutputDir 'soraoto-voicevox.exe'); Dest = 'soraoto-voicevox.exe' },
     @{ Source = (Join-Path $OutputDir 'soraoto-vst3.exe'); Dest = 'soraoto-vst3.exe' },
     @{ Source = (Join-Path $OutputDir 'Microsoft.Graphics.Canvas.dll'); Dest = 'Microsoft.Graphics.Canvas.dll' },

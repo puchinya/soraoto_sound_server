@@ -27,12 +27,12 @@ impl Drop for Server {
     }
 }
 fn tone_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"))
+    PathBuf::from(env!("CARGO_BIN_EXE_test-server"))
         .with_file_name(format!("tone{}", std::env::consts::EXE_SUFFIX))
 }
 fn run(home: &PathBuf) -> (Child, u16) {
-    let own = PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"));
-    let mut child = Command::new(&own).args(["--port", "0", "--home"]).arg(home).arg("--plugin").arg(tone_path()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let own = PathBuf::from(env!("CARGO_BIN_EXE_test-server"));
+    let mut child = Command::new(&own).args(["--port", "0", "--home"]).arg(home).arg("--plugin").arg(tone_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let port = line.trim().rsplit(':').next().and_then(|p| p.strip_suffix("/v1")).and_then(|p| p.parse().ok()).expect("cargo build first, so that the program tone is there");
@@ -45,21 +45,17 @@ fn start(name: &str) -> Server {
     Server { child, port, home }
 }
 impl Server {
-    fn http(&self, head: &str, body: &str) -> String {
+    fn http(&self, head: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         let head = head.replace("PORT", &self.port.to_string());
-        write!(s, "{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(s, "{head}\r\n\r\n").unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         out
     }
-    fn form(&self) -> (String, String) {
-        let page = self.http("GET /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT", "");
-        let nonce = page.split("value=\"").nth(1).map(|t| t[..32].to_string()).unwrap_or_default();
-        (page, nonce)
-    }
-    fn say(&self, nonce: &str, answer: &str) -> String {
-        self.http("POST /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT\r\norigin: http://127.0.0.1:PORT", &format!("nonce={nonce}&answer={answer}"))
+    /// Answers the site that waits, as the user does.
+    fn say(&self, answer: &str) {
+        writeln!(self.child.stdin.as_ref().unwrap(), "{answer}").unwrap();
     }
     async fn socket(&self, origin: &str) -> Result<Site, String> {
         let mut r = format!("ws://127.0.0.1:{}/v1", self.port).into_client_request().unwrap();
@@ -72,9 +68,8 @@ impl Server {
         let mut s = self.socket(SITE).await.unwrap();
         let hello = s.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
         let e = s.event(event::WAITING).await;
-        let (page, nonce) = self.form();
-        assert!(page.contains(e.get("code").text().unwrap()) && page.contains(SITE));
-        assert!(self.say(&nonce, "yes").starts_with("HTTP/1.1 200"));
+        assert!(e.get("code").text().is_some_and(|c| c.len() == 4 && c.bytes().all(|b| b.is_ascii_digit())));
+        self.say("yes");
         let v = Value::decode(&s.answer(hello).await.unwrap()).unwrap();
         (s, v.get("key").text().unwrap().to_string())
     }
@@ -162,12 +157,10 @@ impl Site {
 #[tokio::test]
 async fn only_an_allowed_site_comes_in() {
     let s = start("door");
-    for head in ["GET /v1 HTTP/1.1\r\nhost: 127.0.0.1:PORT", "GET /allow HTTP/1.1\r\nhost: evil.example:PORT", "POST /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT\r\norigin: https://evil.example", "POST /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT"] {
-        assert!(s.http(head, "").starts_with("HTTP/1.1 403"), "{head}");
+    for (head, status) in [("GET /v1 HTTP/1.1\r\nhost: 127.0.0.1:PORT", 403), ("GET /v1 HTTP/1.1\r\nhost: evil.example:PORT", 403), ("GET /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT", 404), ("POST /allow HTTP/1.1\r\nhost: 127.0.0.1:PORT\r\norigin: http://127.0.0.1:PORT", 404)] {
+        assert!(s.http(head).starts_with(&format!("HTTP/1.1 {status}")), "{head}");
     }
     assert!(s.socket("null").await.is_err());
-    let (page, _) = s.form();
-    assert!(page.contains("frame-ancestors 'none'") && page.contains("x-frame-options: DENY"));
 
     let (_a, key) = s.open().await;
     let config = fs::read_to_string(s.home.join("config.yaml")).unwrap();
@@ -179,11 +172,7 @@ async fn only_an_allowed_site_comes_in() {
     let mut c = s.socket("https://third.example").await.unwrap();
     let call = c.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
     assert_eq!(c.answer(call).await.unwrap_err().0, status::BAD_STATE);
-    let (_, old) = s.form();
-    let (_, nonce) = s.form();
-    assert!(s.say(&old, "yes").starts_with("HTTP/1.1 409"));
-    assert!(s.say(&nonce, "no").starts_with("HTTP/1.1 200"));
-    assert!(s.say(&nonce, "yes").starts_with("HTTP/1.1 409"));
+    s.say("no");
     assert_eq!(b.answer(first).await.unwrap_err().0, status::CANCELLED);
 
     // With its key a site needs nobody, until the user takes the permission back.
@@ -533,7 +522,7 @@ async fn in_process_server_can_answer_waiting_directly() {
     assert!(running.app.answer_waiting(false));
     assert_eq!(denied.answer(call).await.unwrap_err().0, status::CANCELLED);
 
-    // 2. Allow directly via answer_waiting(true) without touching /allow
+    // 2. Allow directly via answer_waiting(true)
     let mut req = format!("ws://127.0.0.1:{port}/v1").into_client_request().unwrap();
     req.headers_mut().insert("origin", SITE.parse().unwrap());
     let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
@@ -546,6 +535,39 @@ async fn in_process_server_can_answer_waiting_directly() {
     assert!(running.app.snapshot().waiting.is_none());
     assert_eq!(running.app.snapshot().sites.len(), 1);
 
+    running.shutdown().await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn without_websocket_no_site_comes_in() {
+    let home = std::env::temp_dir().join(format!("sound-server-off-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let running = server::RunningServer::start(server::Options { port: Some(0), home: Some(home.clone()), plugins: vec![tone_path()], ..Default::default() }).await.unwrap();
+    let app = &running.app;
+    assert!(app.snapshot().websocket && !app.snapshot().webrtc);
+    let (_, key) = app.config.allow(SITE).unwrap();
+    let socket = async || {
+        let mut r = format!("ws://127.0.0.1:{}/v1", app.port).into_client_request().unwrap();
+        r.headers_mut().insert("origin", SITE.parse().unwrap());
+        tokio_tungstenite::connect_async(r).await.map(|(ws, _)| Site { ws, out: Outbox::default(), into: Inbox::new(1 << 30), next: 0, events: Vec::new(), answers: Vec::new() })
+    };
+    let mut inside = socket().await.unwrap();
+    inside.ask(HELLO, map! { "version" => 1u32, "key" => key.as_str() }).await.unwrap();
+    let mut waits = socket().await.unwrap();
+    let call = waits.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
+    waits.event(event::WAITING).await;
+    let mut early = socket().await.unwrap();
+
+    app.set_websocket(false).unwrap();
+    assert_eq!(waits.answer(call).await.unwrap_err().0, status::CANCELLED);
+    timeout(Duration::from_secs(20), async { while inside.step().await {} }).await.expect("the line stays open");
+    let call = early.send(HELLO, 0, map! { "version" => 1u32 }.encode()).await;
+    assert_eq!(early.answer(call).await.unwrap_err().0, status::BAD_STATE);
+    assert!(socket().await.is_err() && app.snapshot().waiting.is_none() && app.snapshot().sites.len() == 1);
+
+    app.set_websocket(true).unwrap();
+    socket().await.unwrap().ask(HELLO, map! { "version" => 1u32, "key" => key }).await.unwrap();
     running.shutdown().await;
     let _ = fs::remove_dir_all(&home);
 }
@@ -703,7 +725,7 @@ async fn dynamic_catalog_toggle_lazy_details_idle_spindown_and_local_flag() {
 
 #[cfg(target_os = "macos")]
 fn au_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"))
+    PathBuf::from(env!("CARGO_BIN_EXE_test-server"))
         .with_file_name(format!("soraoto-au{}", std::env::consts::EXE_SUFFIX))
 }
 
@@ -847,7 +869,7 @@ async fn macos_au_dls_music_device_scans_renders_s24_states_and_cancels() {
 }
 
 fn vst3_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_soraoto-sound-server"))
+    PathBuf::from(env!("CARGO_BIN_EXE_test-server"))
         .with_file_name(format!("soraoto-vst3{}", std::env::consts::EXE_SUFFIX))
 }
 
