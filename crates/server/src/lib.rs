@@ -255,16 +255,6 @@ impl App {
         ConnectionGuard { app: self.clone(), id }
     }
 
-    /// A place in the folder of the server, as the user sees it.
-    pub fn show(&self, name: &str) -> String {
-        let path = self.home.join(name);
-        match std::env::home_dir().and_then(|h| path.strip_prefix(h).ok().map(|p| p.to_path_buf())) {
-            Some(p) if cfg!(windows) => format!("%USERPROFILE%\\{}", p.display()),
-            Some(p) => format!("~/{}", p.display()),
-            None => path.display().to_string(),
-        }
-    }
-
     pub fn program(&self, id: &str) -> Result<Arc<Program>, Failure> {
         self.programs
             .lock()

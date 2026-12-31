@@ -255,7 +255,7 @@ fn hello_of(b: &[u8]) -> Option<(Message, Value)> {
 pub async fn greet(app: &App, phone: &Arc<Phone>, to: &mut impl To, from: &mut impl From) -> Option<Peer> {
     let (m, v) = hello_of(&timeout(GREET, from.next()).await.ok()??)?;
     let answer = right_version(&v).map(|_| {
-        map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => Value::Null, "grant" => phone.grant(), "registration" => app.link.devices.registration(), "codecs" => vec![Value::from("opus")], "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode()
+        map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => Value::Null, "grant" => phone.grant(), "registration" => app.link.devices.registration(), "codecs" => vec![Value::from("opus")] }.encode()
     });
     let good = answer.is_ok();
     let sent = to.send(Message::answer(0, m.call, answer).encode()).await;
@@ -304,7 +304,7 @@ async fn hello(app: &Arc<App>, origin: &str, to: &mut SplitSink<Socket, Frame>, 
             let made = app.config.allow(origin)?;
             (id, key) = (Some(made.0), Some(made.1));
         }
-        Ok(map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => key.take(), "grant" => Value::Null, "registration" => Value::Null, "settings" => app.show("config.yaml"), "resources" => app.show("resources") }.encode())
+        Ok(map! { "version" => protocol::VERSION, "abi" => 1u32, "server" => VERSION, "name" => crate::computer(), "key" => key.take(), "grant" => Value::Null, "registration" => Value::Null }.encode())
     }
     .await;
     let good = answer.is_ok();
@@ -514,16 +514,6 @@ impl Line {
                 done(map! { "answer" => answer })
             }
             ROUTE => done(map! { "route" => phone()?.rtc.route().await.map(|r| r.name()) }),
-            RELAY_STATUS => done(self.app.link.status(&self.app).await),
-            LIST_GRANTS => {
-                let devices = self.app.link.devices.list().into_iter().map(|d| map! { "own" => d.id == self.peer.id, "id" => d.id, "kind" => "device", "name" => d.name, "added" => d.added, "used" => d.used });
-                let all = self.app.config.sites().into_iter().map(|s| map! { "id" => s.id.as_str(), "kind" => "site", "name" => s.origin, "added" => s.added, "used" => s.used, "own" => s.id == self.peer.id });
-                done(map! { "grants" => all.chain(devices).collect::<Vec<_>>() })
-            }
-            REVOKE_GRANT => {
-                self.app.revoke(&text("id")?)?;
-                Ok(Vec::new())
-            }
             _ => Err(Failure::new(status::UNSUPPORTED, "the server does not have this function")),
         }
     }

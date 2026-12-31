@@ -57,7 +57,7 @@ Web Playerと接続した試験は、`soraoto_dsl`の`engine/host/remote.test.ts
 `test-server`は、画面のないサーバーで、このリポジトリと`soraoto_dsl`の自動の試験が使う。配布物には入れない。VST3 / Audio Unitの音源のウィンドウは使えない。
 
 - 標準出力の最初の行に、WebSocketのアドレスを出す。
-- 標準入力の`yes`か`no`の行で、許可を待っているサイトに答える。
+- 標準入力の`yes`か`no`の行で、許可を待っているサイトに答える。`revoke ID`の行で、サイトかデバイスの許可を解除する。IDは`config.yaml`と`devices.json`にある。
 - [起動の引数](#起動の引数)に加えて、次を使える。
 
 | 引数 | 意味 |

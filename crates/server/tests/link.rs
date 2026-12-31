@@ -445,8 +445,11 @@ async fn a_device_pairs_sings_comes_again_and_goes() {
         a.ask(DESTROY, map! { "instance" => au_ed }).await.unwrap();
     }
 
-    let v = a.ask(LIST_GRANTS, Value::Null).await.unwrap();
-    assert!(v.get("grants").list().len() == 1 && v.get("grants").list()[0].get("own").bool() && v.get("grants").list()[0].get("kind").text() == Some("device"));
+    // How the server is managed is for its own window only.
+    assert!(*v.get("settings") == Value::Null && *v.get("resources") == Value::Null);
+    for function in [11, 12, 21] {
+        assert_eq!(a.ask(function, map! { "id" => "x" }).await.unwrap_err().0, status::UNSUPPORTED, "{function}");
+    }
     assert_eq!(a.ask(RENEW_ICE, Value::Null).await.unwrap().get("reason").text(), Some("none"));
 
     // It looks for the ways again, and the line stays.
@@ -475,7 +478,7 @@ async fn a_device_pairs_sings_comes_again_and_goes() {
     assert_eq!(s.info().devices.len(), 2);
     // Without its permission the first one goes at once, and the keys that it knows are worth nothing.
     let id = s.info().devices[0].id.clone();
-    c.ask(REVOKE_GRANT, map! { "id" => id.as_str() }).await.unwrap();
+    s.own.app.revoke(&id).unwrap();
     b.ends().await;
     assert_eq!(come(&s, &key, same).await.err().unwrap(), "unknown");
     assert_eq!(come(&s, &registration, same).await.err().unwrap(), "gone");
