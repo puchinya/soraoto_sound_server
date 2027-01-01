@@ -1,5 +1,5 @@
 //! The engine of VOICEVOX and its voices. All instances share them, as a voice needs much memory.
-use crate::score::Phrase;
+use crate::score::{FRAMES, Phrase};
 use plugin::{Answer, Call, invalid};
 use protocol::{Failure, Value, status};
 use serde_json::{Value as Json, json};
@@ -128,6 +128,10 @@ pub fn sing(home: &Path, model: &Path, singer: u32, teacher: u32, phrase: &Phras
     if let Some((_, m)) = MADE.lock().unwrap().iter().find(|(k, _)| *k == key) {
         return Ok(m.clone());
     }
+    // Without a word that can be sung there is nothing to ask the engine for.
+    if phrase.is_silent() {
+        return Ok(Made { audio: Arc::new(vec![0; phrase.frames() * 256]), rate: FRAMES * 256.0, phonemes: phrase.with_unread(Vec::new()) });
+    }
     call.progress(0.02, "")?;
     let synth = engine(home, model)?;
     call.progress(0.1, "")?;
@@ -159,7 +163,7 @@ pub fn sing(home: &Path, model: &Path, singer: u32, teacher: u32, phrase: &Phras
     let query: FrameAudioQuery = serde_json::from_value(query)?;
     let wav = synth.frame_synthesis(&query, singer).perform().map_err(failed)?;
     let mut made = read(&wav).ok_or_else(|| failed("the engine gave no sound"))?;
-    made.phonemes = phonemes;
+    made.phonemes = phrase.with_unread(phonemes);
     let mut all = MADE.lock().unwrap();
     if all.len() >= KEPT {
         all.remove(0);

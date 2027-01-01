@@ -2,7 +2,7 @@
  "abi_major": 1,
  "abi_minor": 0,
  "id": "voicevox",
- "vendor": "VOICEVOX",
+ "vendor": "Soraoto",
  "name": "VOICEVOX",
  "license": {
   "copyright": "Copyright (c) 2026 puchinya",
@@ -463,6 +463,6 @@
    "queues": []
   }
  ],
- "description": "日本語の歌声。このPCの音源サーバーで歌う。歌詞は、かなで書くか読みを付ける。",
- "homepage": "https://voicevox.hiroshiba.jp/"
+ "description": "VOICEVOXの声で、日本語の歌詞を歌わせることができます。歌詞はひらがなかカタカナで書き、漢字には読みを付けてください。使うには、コンピューターで音源サーバーを動かします。このプラグインはSoraotoが開発したもので、VOICEVOXの公式プラグインではありません。",
+ "homepage": "https://github.com/puchinya/soraoto_sound_server"
 }
