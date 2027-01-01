@@ -19,6 +19,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -28,6 +29,7 @@ use std::{
 use tokio::{
     net::TcpStream,
     sync::{Notify, broadcast, mpsc, oneshot},
+    task::JoinHandle,
     time::{Instant, interval, sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -134,6 +136,8 @@ enum Body {
     /// It would not become smaller.
     Small(Vec<u8>),
     Sound(Kept),
+    /// The instrument is done, but the sound has to become small. The next call need not wait for it.
+    Later(Pin<Box<dyn Future<Output = Answer<Body>> + Send>>),
 }
 struct Line {
     app: Arc<App>,
@@ -372,6 +376,7 @@ impl Line {
             .map_err(Failure::from),
             Ok(Body::Whole(body) | Body::Small(body)) => Ok((body, LAST)),
             Ok(Body::Sound(kept)) => Ok((Arc::unwrap_or_clone(kept.body), kept.flags)),
+            Ok(Body::Later(_)) => unreachable!("`begin` waits for it"),
             Err(e) => Err(e),
         };
         self.finish(match small {
@@ -531,6 +536,8 @@ impl Line {
         let line = Arc::downgrade(self);
         tokio::spawn(async move {
             let (mut files, mut stream) = (Vec::new(), Stream::default());
+            // The sound that becomes small while the instrument makes the next one.
+            let mut packs: Option<JoinHandle<()>> = None;
             while let Some((mut m, job)) = next.recv().await {
                 let Some(line) = line.upgrade() else { return };
                 let answer = match line.unpack(&mut m) {
@@ -544,6 +551,14 @@ impl Line {
                 }
                 if answer.is_ok() && matches!(m.function, instance::START_PROCESSING | instance::STOP_PROCESSING) {
                     line.out.box_.lock().unwrap().play(place.instance, m.function == instance::START_PROCESSING);
+                }
+                if let Ok(Body::Later(body)) = answer {
+                    // One at a time, so that sound does not pile up when it is made faster than it becomes small.
+                    if let Some(before) = packs.take() {
+                        let _ = before.await;
+                    }
+                    packs = Some(tokio::spawn(async move { line.answer(&m, body.await).await }));
+                    continue;
                 }
                 line.answer(&m, answer).await;
             }
@@ -608,7 +623,10 @@ impl Line {
             hex(&h.finalize())
         });
         if let Some(kept) = key.as_ref().and_then(|k| self.app.sounds.get(self.store(), k)) {
-            return self.sing(kept, small).await;
+            return Ok(match small {
+                None if self.peer.compress => Body::Sound(kept),
+                _ => Body::Later(Box::pin(sing(kept, small, self.peer.compress))),
+            });
         }
         let call = program::number();
         *job.at.lock().unwrap() = Some((p.clone(), place, call));
@@ -624,9 +642,23 @@ impl Line {
                 }
             };
             if self.peer.compress || small.is_some() {
-                let kept = tokio::task::spawn_blocking(move || Kept::new(answer)).await?;
-                put(&kept);
-                return self.sing(kept, small).await;
+                let packs = self.peer.compress;
+                return Ok(Body::Later(Box::pin(async move {
+                    let whole = Arc::new(answer);
+                    let own = whole.clone();
+                    let keep = tokio::task::spawn_blocking(move || {
+                        let kept = Kept::new(own.to_vec());
+                        put(&kept);
+                        kept
+                    });
+                    let Some(bitrate) = small else {
+                        let kept = keep.await?;
+                        return if packs { Ok(Body::Sound(kept)) } else { Ok(Body::Whole(Arc::unwrap_or_clone(whole))) };
+                    };
+                    // Both forms are made side by side.
+                    let (little, kept) = tokio::join!(tokio::task::spawn_blocking(move || shrink(&whole, bitrate)), keep);
+                    Ok(smaller(little??, kept?, packs))
+                })));
             }
             // On this computer nobody waits until it is small.
             if keeps {
@@ -643,25 +675,25 @@ impl Line {
         }
         Ok(Body::Whole(answer))
     }
-    /// The answer with a sound, in the form that is asked for.
-    async fn sing(&self, kept: Kept, small: Option<u32>) -> Answer<Body> {
-        let packs = self.peer.compress;
-        if packs && small.is_none() {
-            return Ok(Body::Sound(kept));
-        }
-        tokio::task::spawn_blocking(move || {
-            let whole = kept.plain();
-            Ok(match small {
-                None => Body::Whole(whole),
-                Some(bitrate) => match opus::small(&whole, bitrate).ok_or_else(|| Failure::new(status::INTERNAL, "the sound cannot become small"))? {
-                    // Exact sound may be the smaller one, as when it is very short.
-                    s if packs && s.len() >= kept.body.len() => Body::Sound(kept),
-                    s => Body::Small(s),
-                },
-            })
+}
+
+fn shrink(whole: &[u8], bitrate: u32) -> Answer<Vec<u8>> {
+    opus::small(whole, bitrate).ok_or_else(|| Failure::new(status::INTERNAL, "the sound cannot become small"))
+}
+/// Exact sound may be the smaller one, as when it is very short.
+fn smaller(little: Vec<u8>, kept: Kept, packs: bool) -> Body {
+    if packs && little.len() >= kept.body.len() { Body::Sound(kept) } else { Body::Small(little) }
+}
+/// The answer with a sound that was made before, in the form that is asked for.
+async fn sing(kept: Kept, small: Option<u32>, packs: bool) -> Answer<Body> {
+    tokio::task::spawn_blocking(move || {
+        let whole = kept.plain();
+        Ok(match small {
+            None => Body::Whole(whole),
+            Some(bitrate) => smaller(shrink(&whole, bitrate)?, kept, packs),
         })
-        .await?
-    }
+    })
+    .await?
 }
 
 /// Returns `true` if nothing of an encoded `protocol::sound::Sound` can be heard, in any of its outputs.
