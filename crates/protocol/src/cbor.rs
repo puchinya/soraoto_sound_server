@@ -1,4 +1,4 @@
-//! The CBOR of soraotoDSL (spec §61.1): sorted keys, the shortest heads, and Float64 only.
+//! The CBOR of Soraoto DSL (spec §61.1): sorted keys, the shortest heads, and Float64 only.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {

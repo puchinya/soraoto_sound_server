@@ -2,7 +2,7 @@
 
 変更する場所を探すための索引。フォルダごとの役割は[開発](development.md#フォルダの構成)、各ファイルの詳しい役割は、ソースの先頭の`//!`コメントにある。動作は[仕様書](specs/README.md)、しくみと理由は[設計書](design/README.md)にある。
 
-「§」は、soraotoDSLの仕様の節である。§71は[音源サーバーの仕様](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)。
+「§」は、Soraoto DSLの仕様の節である。§71は[音源サーバーの仕様](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)。
 
 ## 全体の流れ
 

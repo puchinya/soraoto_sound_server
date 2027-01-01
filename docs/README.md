@@ -16,4 +16,4 @@
 | [コードマップ](code-map.md) | 変更する場所と試験の索引 |
 | [開発](development.md) | ビルド、フォルダの構成、試験、配布物、リリース |
 
-Web Playerとの通信は、soraotoDSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)にある。
+Web Playerとの通信は、Soraoto DSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)にある。

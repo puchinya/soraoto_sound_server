@@ -1,4 +1,4 @@
-//! The instrument of the tests. `process` is Example Tone of soraotoDSL, so its sound can be compared. `render` is a
+//! The instrument of the tests. `process` is Example Tone of Soraoto DSL, so its sound can be compared. `render` is a
 //! simple voice, and some words let the tests see what a faulty program does.
 use plugin::{Answer, Begin, Call, Instrument, Samples, SlotFile, Sound, block::Event, invalid, unsupported, window};
 use protocol::{Value, map};
