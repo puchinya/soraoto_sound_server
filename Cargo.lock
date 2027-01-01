@@ -891,7 +891,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "elwindui"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "elwindui-backend-appkit",
  "elwindui-backend-winui3",
@@ -903,7 +903,7 @@ dependencies = [
 [[package]]
 name = "elwindui-backend-appkit"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "block2",
  "dispatch2",
@@ -922,7 +922,7 @@ dependencies = [
 [[package]]
 name = "elwindui-backend-winui3"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "cc",
  "elwindui-core",
@@ -938,7 +938,7 @@ dependencies = [
 [[package]]
 name = "elwindui-codegen"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -948,7 +948,7 @@ dependencies = [
 [[package]]
 name = "elwindui-core"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "elwindui-macros",
  "flo_curves",
@@ -958,7 +958,7 @@ dependencies = [
 [[package]]
 name = "elwindui-custom-controls"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "elwindui-core",
  "elwindui-macros",
@@ -967,7 +967,7 @@ dependencies = [
 [[package]]
 name = "elwindui-i18n"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "fluent-bundle",
  "unic-langid",
@@ -976,7 +976,7 @@ dependencies = [
 [[package]]
 name = "elwindui-macros"
 version = "0.1.0"
-source = "git+https://github.com/puchinya/elwindui.git?rev=9c21d87b2cdb2a66b16a2fbe55add34aedca8340#9c21d87b2cdb2a66b16a2fbe55add34aedca8340"
+source = "git+https://github.com/puchinya/elwindui.git?rev=cf7e454608645f73cb463794651d3c6f655182b7#cf7e454608645f73cb463794651d3c6f655182b7"
 dependencies = [
  "elwindui-codegen",
  "proc-macro-crate",
