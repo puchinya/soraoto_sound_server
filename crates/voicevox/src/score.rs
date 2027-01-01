@@ -44,6 +44,8 @@ pub struct Phrase {
     pub notes: Vec<Note>,
     /// The words of each note, one sound each.
     sounds: Vec<Vec<String>>,
+    /// The words that cannot be sung, by their note. It has no sounds, and neither have the notes that hold it.
+    unread: Vec<(usize, String)>,
     lanes: Vec<(u32, Lane)>,
 }
 
@@ -62,13 +64,13 @@ fn vowel(sound: &str) -> Option<&'static str> {
     let last = sound.chars().last()?;
     VOWELS.iter().find(|(_, all)| all.contains(last)).map(|(v, _)| *v)
 }
-/// One text for each sound. Signs around the words do not sound.
-fn sounds(reading: &str) -> Answer<Vec<String>> {
+/// One text for each sound, or nothing where the words cannot be sung. Signs around the words do not sound.
+fn sounds(reading: &str) -> Option<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for c in reading.chars().map(katakana) {
         match c {
             'ー' | '〜' | '~' => {
-                let v = out.last().and_then(|s| vowel(s)).ok_or_else(|| invalid(format!("「{reading}」は歌えません。のばす音の前に、かなが要ります")))?;
+                let v = out.last().and_then(|s| vowel(s))?;
                 out.push(v.into());
             }
             'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' if !out.is_empty() => out.last_mut().unwrap().push(c),
@@ -78,14 +80,11 @@ fn sounds(reading: &str) -> Answer<Vec<String>> {
                 'ヲ' => "オ".into(),
                 c => c.to_string(),
             }),
-            c if c.is_alphanumeric() => return Err(invalid(format!("「{reading}」は歌えません。かなで書くか、読みを付けてください(例: 歌{{うた}})"))),
+            c if c.is_alphanumeric() => return None,
             _ => {}
         }
     }
-    for s in &out {
-        serde_json::from_value::<voicevox_core::Note>(json!({ "key": 60, "frame_length": 1, "lyric": s })).map_err(|_| invalid(format!("「{s}」は歌えません")))?;
-    }
-    Ok(out)
+    out.iter().all(|s| serde_json::from_value::<voicevox_core::Note>(json!({ "key": 60, "frame_length": 1, "lyric": s })).is_ok()).then_some(out)
 }
 
 impl Phrase {
@@ -94,9 +93,9 @@ impl Phrase {
         let rate = request.get("sample_rate").number().filter(|r| *r >= 8000.0).ok_or_else(wrong)?;
         let length = request.get("length").int().ok_or_else(wrong)? as usize;
         let frame = |v: &Value| v.number().map(|s| (s / rate * FRAMES).round().max(0.0) as usize).ok_or_else(wrong);
-        let mut phrase = Phrase { rate, length, notes: Vec::new(), sounds: Vec::new(), lanes: Vec::new() };
+        let mut phrase = Phrase { rate, length, notes: Vec::new(), sounds: Vec::new(), unread: Vec::new(), lanes: Vec::new() };
         // What is left of a word for the notes that hold it.
-        let mut word: Vec<String> = Vec::new();
+        let (mut word, mut silent): (Vec<String>, bool) = (Vec::new(), false);
         for n in request.get("notes").list() {
             let (from, to) = (frame(n.get("start"))?, frame(n.get("end"))?);
             if let Some(last) = phrase.notes.last_mut() {
@@ -108,11 +107,14 @@ impl Phrase {
             let lyric = n.get("lyric");
             let (index, count) = (lyric.get("index").int().unwrap_or(0), lyric.get("count").int().unwrap_or(1));
             if index == 0 {
-                word = match lyric.get("reading").text() {
-                    None => vec!["ラ".into()],
-                    Some(r) => sounds(r)?,
-                };
-                if word.is_empty() {
+                let reading = lyric.get("reading").text().unwrap_or("ラ");
+                let read = sounds(reading);
+                silent = read.is_none();
+                if silent {
+                    phrase.unread.push((phrase.notes.len(), reading.into()));
+                }
+                word = read.unwrap_or_default();
+                if word.is_empty() && !silent {
                     word.push("ラ".into());
                 }
                 word.reverse();
@@ -125,7 +127,7 @@ impl Phrase {
                     break;
                 }
             }
-            if own.is_empty() {
+            if own.is_empty() && !silent {
                 let before = phrase.sounds.last().and_then(|s| s.last()).and_then(|s| vowel(s)).unwrap_or("ア");
                 own.push(before.into());
             }
@@ -178,7 +180,8 @@ impl Phrase {
     pub fn score(&self, shift: f64) -> Json {
         let rest = |n: usize| json!({ "key": null, "frame_length": n, "lyric": "" });
         let (mut out, mut at) = (vec![rest(BEFORE)], 0);
-        for (note_idx, (n, sounds)) in self.notes.iter().zip(&self.sounds).enumerate() {
+        // A note that cannot be sung is a rest.
+        for (note_idx, (n, sounds)) in self.notes.iter().zip(&self.sounds).enumerate().filter(|(_, (_, s))| !s.is_empty()) {
             if n.from > at {
                 out.push(rest(n.from - at));
             }
@@ -190,8 +193,34 @@ impl Phrase {
             }
             at = n.to;
         }
-        out.push(rest(AFTER));
+        out.push(rest(self.frames() - BEFORE - at));
         json!({ "notes": out })
+    }
+    /// How long the score is.
+    pub fn frames(&self) -> usize {
+        BEFORE + self.notes.last().map_or(0, |n| n.to) + AFTER
+    }
+    /// Nothing of it can be sung.
+    pub fn is_silent(&self) -> bool {
+        self.sounds.iter().all(Vec::is_empty)
+    }
+    /// Puts the words that were not read among the phonemes, each over its whole note (spec §31.16).
+    pub fn with_unread(&self, mut phonemes: Vec<Value>) -> Vec<Value> {
+        for (note, words) in &self.unread {
+            let [from, to] = [self.notes[*note].from, self.notes[*note].to].map(|f| self.sample_of(f + BEFORE));
+            let at = phonemes.iter().position(|p| p.get("note").int() > Some(*note as i128)).unwrap_or(phonemes.len());
+            phonemes.insert(at, map! {
+                "note" => *note as u32,
+                "index" => 0u32,
+                "phoneme" => words.as_str(),
+                "start" => from,
+                "end" => to,
+                "base_start" => from,
+                "base_end" => to,
+                "unread" => true,
+            });
+        }
+        phonemes
     }
     fn sample_of(&self, frame: usize) -> i32 {
         ((frame as f64 - BEFORE as f64) / FRAMES * self.rate).round() as i32
@@ -358,10 +387,22 @@ mod tests {
         assert!(sounds("っん、ヴァ!").unwrap() == ["ッ", "ン", "ヴァ"]);
     }
     #[test]
-    fn what_cannot_be_sung_is_told() {
+    fn what_cannot_be_sung_is_silent_and_told() {
         for word in ["hello", "歌", "ー"] {
-            assert!(phrase(vec![note(0.0, 1.0, 60.0, Some((word, 0, 1)))]).is_err(), "{word}");
+            let p = phrase(vec![note(0.0, 0.32, 60.0, Some(("さ", 0, 1))), note(0.32, 0.64, 60.0, Some((word, 0, 2))), note(0.64, 0.96, 60.0, Some((word, 1, 2))), note(0.96, 1.28, 60.0, Some(("く", 0, 1)))]).unwrap();
+            assert_eq!(sung(&p), "47 サ30 60 ク30 24", "{word}");
+            let other = |note: u32| map! { "note" => note, "index" => 0u32, "phoneme" => "a" };
+            let all = p.with_unread(vec![other(0), other(3)]);
+            assert_eq!(all.iter().map(|x| x.get("note").int().unwrap()).collect::<Vec<_>>(), [0, 1, 3], "{word}");
+            assert_eq!(all[1].get("phoneme").text(), Some(word));
+            assert_eq!(all[1].get("unread"), &Value::from(true));
+            assert_eq!([all[1].get("start").int(), all[1].get("end").int()], [Some(15360), Some(30720)]);
+            assert!(!p.is_silent());
         }
+        // At the end, the length stays.
+        let p = phrase(vec![note(0.0, 0.32, 60.0, Some(("さ", 0, 1))), note(0.32, 0.64, 60.0, Some(("歌", 0, 1)))]).unwrap();
+        assert_eq!(sung(&p), "47 サ30 54");
+        assert!(phrase(vec![note(0.0, 1.0, 60.0, Some(("歌", 0, 1)))]).unwrap().is_silent());
         assert!(phrase(vec![note(0.0, 1.0, 60.0, None), note(0.0, 1.0, 64.0, None)]).is_err());
     }
     #[test]
