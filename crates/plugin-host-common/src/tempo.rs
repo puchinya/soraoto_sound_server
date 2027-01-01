@@ -1,4 +1,4 @@
-//! The tempo, the meter and the place in the song that a plugin sees while a phrase is made (soraotoDSL §31.16).
+//! The tempo, the meter and the place in the song that a plugin sees while a phrase is made (Soraoto DSL §31.16).
 use protocol::Value;
 
 /// What a plugin needs of the song, as `renderer.timeline` of its descriptor says it.

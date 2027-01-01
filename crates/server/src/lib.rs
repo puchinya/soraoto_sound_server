@@ -1,4 +1,4 @@
-//! A server on this computer that lets the Web Player of soraotoDSL use its instruments.
+//! A server on this computer that lets the Web Player of Soraoto DSL use its instruments.
 mod awake;
 pub mod catalog;
 pub mod config;

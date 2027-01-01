@@ -13,7 +13,7 @@
 
 ## 通信の仕様との関係
 
-Web Playerとの通信は、soraotoDSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)が定める。「§」は、soraotoDSLの仕様の節を指す。
+Web Playerとの通信は、Soraoto DSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md)が定める。「§」は、Soraoto DSLの仕様の節を指す。
 
 - メッセージの形、暗号、Web Playerの動作は、§71だけに書く。ここには、このサーバーが決めることと、サーバーの外から見える動作を書く。
 - §71と食い違うときは、§71に従う。

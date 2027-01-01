@@ -1,6 +1,6 @@
 # AI Agent Guidelines (`soraoto_sound_server`)
 
-soraotoDSLのWeb Playerから、このコンピューターの音源を使うためのサーバー（Rust、macOS / Windows）。AIエージェント向けの決まりはこのファイルにまとめる。`CLAUDE.md`と`GEMINI.md`はこのファイルを読み込むだけなので、決まりを書き足さない。
+Soraoto DSLのWeb Playerから、このコンピューターの音源を使うためのサーバー（Rust、macOS / Windows）。AIエージェント向けの決まりはこのファイルにまとめる。`CLAUDE.md`と`GEMINI.md`はこのファイルを読み込むだけなので、決まりを書き足さない。
 
 ## ドキュメントマップ
 
@@ -15,7 +15,7 @@ soraotoDSLのWeb Playerから、このコンピューターの音源を使うた
 | 動作（何をするか） | [docs/specs/README.md](docs/specs/README.md)から、対象の仕様書 | 同じ仕様書 |
 | 内部のしくみ（どう作るか） | [docs/design/README.md](docs/design/README.md)から、対象の設計書 | 同じ設計書 |
 | VOICEVOXの音源の説明 | [crates/voicevox/archive/docs/guide.md](crates/voicevox/archive/docs/guide.md) | 同じ文書 |
-| 通信 | soraotoDSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md) | 仕様は`soraoto_dsl`にある。食い違うなら、利用者に確認する |
+| 通信 | Soraoto DSLの[仕様§71](https://github.com/puchinya/soraoto_dsl/blob/main/docs/specs/soraotoDSL/spec/12-sound-server.md) | 仕様は`soraoto_dsl`にある。食い違うなら、利用者に確認する |
 
 - 仕様書には外から見える動作（WHAT）、設計書には作り方と理由（HOW）を書く。書き方は、それぞれの`README.md`に従う。
 - 動作を変えたら、同じ変更で仕様書を直す。

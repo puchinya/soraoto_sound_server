@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/puchinya/soraoto_sound_server)](https://github.com/puchinya/soraoto_sound_server/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[soraotoDSL](https://github.com/puchinya/soraoto_dsl)のWeb Playerから、このコンピューターの音源を使うためのサーバーです。macOSのメニューバー、またはWindowsのシステムトレイに常駐します。
+[Soraoto DSL](https://github.com/puchinya/soraoto_dsl)のWeb Playerから、このコンピューターの音源を使うためのサーバーです。macOSのメニューバー、またはWindowsのシステムトレイに常駐します。
 
 ![Web PlayerのVOICEVOXの画面](docs/gui/3-voicevox.png)
 
