@@ -538,6 +538,22 @@ async fn a_device_gets_small_sound() {
     let tiny = map! { "sample_rate" => 48000.0, "length" => 40u32, "notes" => vec![note("la")] }.encode();
     assert!(a.raw(RENDER_SMALL, x, small(96_000, &tiny)).await.body[12] != 4);
 
+    // A device may ask for the next phrases before the answers. Each one gets its own sound, and a failure stays with its call.
+    let long = |pitch: f64, word: &str| map! { "sample_rate" => 48000.0, "length" => 480_000u32, "notes" => vec![map! { "start" => 0u32, "end" => 480_000u32, "pitch" => pitch, "velocity" => 1.0, "lyric" => map! { "reading" => word } }] }.encode();
+    let mut ahead = Vec::new();
+    for body in [long(60.0, "la"), long(64.0, "la"), long(60.0, "fail"), long(67.0, "la")] {
+        ahead.push((a.send(RENDER_SMALL, x, small(96_000, &body)).await, body));
+    }
+    let mut made = Vec::new();
+    for (call, body) in ahead {
+        made.push((a.answer(call).await, body));
+    }
+    assert!(made[2].0.is_err() && made.iter().filter(|(m, _)| m.is_ok()).count() == 3);
+    assert!(made[0].0 != made[1].0 && made[1].0 != made[3].0);
+    for (m, body) in made.into_iter().filter(|(m, _)| m.is_ok()) {
+        assert!(a.tell(RENDER_SMALL, x, small(96_000, &body)).await == m);
+    }
+
     // Block by block, as somebody plays.
     let y = a.create(48000.0, "realtime").await;
     let go = async |a: &mut Device, y: u32| {
